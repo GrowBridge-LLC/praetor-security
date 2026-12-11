@@ -326,3 +326,5 @@ design decision (most likely `unbounded_depth` plus a stack-guard crate, itself 
 needing this same ADR-001 amendment process). **Not wired into the live CLI** — `rust/praetor/src/main.rs`
 still refuses to scan, which is what keeps these two gaps from mattering today. Do not wire this
 port into any live path before they're closed.
+
+**Pin moved, 2026-12-11.** The exact pin moved from `=1.0.151` to `=1.0.157` for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. Default features are unchanged. The `cargo tree` re-measure lists 11 crate names, and no crate name was added or removed.
