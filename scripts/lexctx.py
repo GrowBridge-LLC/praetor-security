@@ -196,6 +196,21 @@ def _docstring_start_lines(text: str) -> set:
     return starts
 
 
+def _odd_trailing_backslash_run(raw: str) -> bool:
+    """True when `raw`, after one trailing CR, ends in an odd run of backslashes.
+
+    The caller treats an odd run as a splice. An even run is a literal
+    backslash and is not one.
+    """
+    text = raw[:-1] if raw.endswith("\r") else raw
+    run = 0
+    i = len(text) - 1
+    while i >= 0 and text[i] == "\\":
+        run += 1
+        i -= 1
+    return run % 2 == 1
+
+
 def classify_lines(text: str, file_identity: str) -> list:
     """
     Return a per-line context label for `text` (1 label per line, index 0 = line 1).
@@ -204,6 +219,26 @@ def classify_lines(text: str, file_identity: str) -> list:
     single-line comment introducer, plus Python's own docstrings (found with
     ast) for Python files only. Unparseable files get none. A line that needs
     a richer grammar is CODE and its finding is kept rather than suppressed.
+
+    Deliberate safe over-approximation for every file type that has a comment
+    introducer. A CODE line whose text, after one trailing carriage return is
+    removed, ends in an odd run of backslash characters. The next physical
+    line is then labelled CODE whatever it contains. A line labelled that way
+    which itself ends in an odd run chains the same way. A COMMENT or
+    DOCSTRING does not splice: a comment ends at the newline. An even run is
+    a literal backslash and does not join.
+
+    In Python source a hash at the start of a continued line is still a
+    comment unless the continuation is inside a string; this lexer does not
+    know that, so it keeps the finding anyway. The same holds for a YAML
+    plain scalar that ends in a backslash. A code line with a trailing
+    comment that ends in a backslash is also read as a splice, and that
+    finding is kept. Each of these keeps a finding that a precise lexer
+    would filter. None drops one.
+
+    One limit this does not cover: a multi-line quoted string that is not
+    continued by a backslash, for example a YAML double-quoted scalar folded
+    without a backslash, is still read line by line.
 
     ⚠️ Approximate by construction, in the SAFE direction: anything it cannot
     confidently prove is inert is labelled CODE, so an unclear case is KEPT
@@ -219,12 +254,34 @@ def classify_lines(text: str, file_identity: str) -> list:
     labels, in_triple, delim = [], False, None
     in_docstring = False
     in_template = False
+    prev_raw = None
 
     # 🔴 split_lines, never str.splitlines. This list is indexed BY LINE NUMBER
     # by the caller, so a disagreement about what a line is relabels live code as
     # a comment or docstring -- and callers suppress on that label. See
     # core.split_lines for the concrete bypass.
     for lineno, raw in enumerate(split_lines(text), start=1):
+        # 🔴 Deliberate safe over-approximation for every file type that has a
+        # comment introducer. A CODE line ending in an odd run of backslashes
+        # labels the next line CODE, and the finding is kept.
+        # In Python source a hash at the start of a continued line is still a
+        # comment unless the continuation is inside a string. This lexer does
+        # not know that, so it keeps the finding anyway. The same holds for a
+        # YAML plain scalar that ends in a backslash. A code line with a
+        # trailing comment that ends in a backslash is also read as a splice,
+        # and that finding is kept. Each of these keeps a finding a precise
+        # lexer would filter. None drops one.
+        # Only a CODE line splices: a comment ends at the newline, and an even
+        # run does not join. Triple-quote, docstring and template state are
+        # decided below, unchanged.
+        continued = (
+            bool(labels)
+            and labels[-1] == CODE
+            and prev_raw is not None
+            and _odd_trailing_backslash_run(prev_raw)
+        )
+        prev_raw = raw
+
         if in_triple:
             labels.append(DOCSTRING if in_docstring else CODE)
             if delim in raw:
@@ -291,7 +348,7 @@ def classify_lines(text: str, file_identity: str) -> list:
             labels.append(CODE)
             continue
         if token and token[0] == "comment" and not raw[:token[2]].strip():
-            labels.append(COMMENT)
+            labels.append(CODE if continued else COMMENT)
             continue
 
         labels.append(CODE)
