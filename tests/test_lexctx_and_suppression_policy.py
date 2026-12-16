@@ -150,7 +150,8 @@ def test_trailing_comment_does_not_suppress_live_shell():
 def test_quote_like_triple_inside_string_is_not_a_docstring():
     src = 'SEP = "\'\'\'"\n' + 'run ' + _PIPE + '\n'
     assert lexctx.context_of(src, 2, "subject.py") == lexctx.CODE
-    assert lexctx.context_of('    """doc\n', 1, "subject.py") == lexctx.DOCSTRING
+    # Closed quotes keep this valid Python; an unparseable file gets no docstring labels.
+    assert lexctx.context_of('def f():\n    """doc\n    """\n', 2, "subject.py") == lexctx.DOCSTRING
 
 
 def test_triple_like_text_in_comment_does_not_open_docstring():
@@ -169,3 +170,84 @@ def test_single_line_template_then_comment_remains_comment_aware():
     src = "const text = `hello`;\n// real comment\n"
     assert lexctx.context_of(src, 1, "subject.js") == lexctx.CODE
     assert lexctx.context_of(src, 2, "subject.js") == lexctx.COMMENT
+
+
+def test_call_argument_multiline_string_is_code():
+    """A multi-line string used as a call argument is not a docstring."""
+    src = (
+        'subprocess.run("""\n'
+        f'    {_PIPE}\n'
+        '    # not a comment\n'
+        '    """, shell=True)\n'
+    )
+    labels = lexctx.classify_lines(src, "sample.py")
+    assert labels[1] == lexctx.CODE
+    assert labels[2] == lexctx.CODE
+    assert labels[3] == lexctx.CODE
+    one_line = 'subprocess.run("""' + _PIPE + '""", shell=True)\n'
+    assert lexctx.classify_lines(one_line, "sample.py")[0] == lexctx.CODE
+
+
+def test_real_docstrings_label_every_line_of_the_block():
+    """Module, class, and function docstrings are Python's own, line by line."""
+    src = (
+        '"""module\n'
+        'docs\n'
+        '"""\n'
+        'class C:\n'
+        '    """class doc\n'
+        '    more\n'
+        '    """\n'
+        '    def m(self):\n'
+        '        """func doc\n'
+        '        more\n'
+        '        """\n'
+        '        return 1\n'
+    )
+    labels = lexctx.classify_lines(src, "sample.py")
+    for n in (1, 2, 3, 5, 6, 7, 9, 10, 11):
+        assert labels[n - 1] == lexctx.DOCSTRING, n
+    for n in (4, 8, 12):
+        assert labels[n - 1] == lexctx.CODE, n
+    one = 'def f():\n    """func doc"""\n    return 1\n'
+    one_labels = lexctx.classify_lines(one, "sample.py")
+    assert one_labels[1] == lexctx.DOCSTRING
+    assert one_labels[0] == lexctx.CODE
+    assert one_labels[2] == lexctx.CODE
+
+
+def test_syntax_error_labels_no_docstring():
+    src = (
+        'def f(\n'
+        '    """\n'
+        '    not parsed\n'
+        '    """\n'
+        '# still a comment\n'
+    )
+    labels = lexctx.classify_lines(src, "sample.py")
+    assert lexctx.DOCSTRING not in labels
+    assert labels[1] == lexctx.CODE
+    assert labels[2] == lexctx.CODE
+    assert labels[3] == lexctx.CODE
+    assert labels[4] == lexctx.COMMENT
+
+
+def test_bare_carriage_return_labels_no_docstring():
+    src = '"""module doc"""\r' + _PIPE + '\n'
+    labels = lexctx.classify_lines(src, "sample.py")
+    assert labels == [lexctx.CODE]
+
+
+def test_remote_code_pipe_in_call_argument_string_stays_active(monkeypatch):
+    src = (
+        'import subprocess\n'
+        'subprocess.run("""\n'
+        f'    {_PIPE}\n'
+        '    """, shell=True)\n'
+    )
+    finding = _F("aisec", "EXFIL", 3)
+    finding.rule_id = "remote-code-pipe"
+    _run([finding], monkeypatch, src)
+    assert not finding.filtered, (
+        "a remote-code-pipe inside a call-argument string is live code and must stay active"
+    )

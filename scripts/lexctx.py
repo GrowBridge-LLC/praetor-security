@@ -10,7 +10,9 @@ every one of 47 self-scan findings was of this kind (references/SELF-SCAN-BASELI
 
 This module answers one narrow question -- what KIND of text is this line? --
 and nothing else. It is pure: text in, label out, no file I/O and no policy.
-The decision about which contexts justify suppression lives with the caller,
+Docstrings are Python's own docstrings (found with ast), and unparseable
+files get none. The decision about which contexts justify suppression lives
+with the caller,
 because that decision differs per engine and is the dangerous half.
 
 🔴 THE DISTINCTION THAT MAKES THIS SAFE, AND IT IS NOT SYMMETRIC
@@ -36,11 +38,13 @@ in tools/classify_baseline.py and does not come here.
 
 from __future__ import annotations
 
+import ast
 import re
 
-# The ONLY import, and it is deliberate: `split_lines` is the toolchain's single
-# definition of a line. This module stays pure -- text in, label out, no I/O and
-# no policy -- and importing a pure helper does not change that.
+# `split_lines` is the toolchain's single definition of a line. This module
+# stays pure -- text in, label out, no I/O and no policy -- and importing that
+# pure helper does not change that. `ast.parse` only locates Python's own
+# docstrings; it does not execute scanned text.
 from core import split_lines
 
 CODE = "code"
@@ -48,6 +52,9 @@ COMMENT = "comment"
 DOCSTRING = "docstring"
 
 _TRIPLES = ('"""', "'''")
+# A bare CR is a line break for ast and not for split_lines. Line numbers would
+# disagree, so a file that contains one gets no docstring labels.
+_BARE_CR = re.compile(r"\r(?!\n)")
 
 
 def _strip_inline_strings(line: str) -> str:
@@ -157,14 +164,46 @@ def comment_text(line: str, file_identity: str) -> str:
     return "" if first is None else bare[first:]
 
 
+def _docstring_start_lines(text: str) -> set:
+    """1-based start lines of Python's own docstrings, or an empty set.
+
+    Fail safe: a syntax error, a value error, a recursion error, or a bare
+    carriage return means this file has no docstring lines. Anything else
+    propagates.
+    """
+    if _BARE_CR.search(text):
+        return set()
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return set()
+    starts = set()
+    for node in ast.walk(tree):
+        if not isinstance(
+            node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            continue
+        body = node.body
+        if not body:
+            continue
+        first = body[0]
+        if (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            starts.add(first.value.lineno)
+    return starts
+
+
 def classify_lines(text: str, file_identity: str) -> list:
     """
     Return a per-line context label for `text` (1 label per line, index 0 = line 1).
 
     Handles the structures the file type can support safely: its proven
-    single-line comment introducer, plus triple-quoted docstrings for Python
-    files only. A line that needs a richer grammar is CODE and its finding is
-    kept rather than suppressed.
+    single-line comment introducer, plus Python's own docstrings (found with
+    ast) for Python files only. Unparseable files get none. A line that needs
+    a richer grammar is CODE and its finding is kept rather than suppressed.
 
     ⚠️ Approximate by construction, in the SAFE direction: anything it cannot
     confidently prove is inert is labelled CODE, so an unclear case is KEPT
@@ -175,18 +214,21 @@ def classify_lines(text: str, file_identity: str) -> list:
     comment_prefixes = comment_introducers(file_identity)
     allow_docstrings = _extension(file_identity) in _PYTHON_EXTENSIONS
     slash_comments = "//" in comment_prefixes
+    # Computed once per call. Non-Python files never label a docstring.
+    docstring_lines = _docstring_start_lines(text) if allow_docstrings else set()
     labels, in_triple, delim = [], False, None
+    in_docstring = False
     in_template = False
 
     # 🔴 split_lines, never str.splitlines. This list is indexed BY LINE NUMBER
     # by the caller, so a disagreement about what a line is relabels live code as
     # a comment or docstring -- and callers suppress on that label. See
     # core.split_lines for the concrete bypass.
-    for raw in split_lines(text):
+    for lineno, raw in enumerate(split_lines(text), start=1):
         if in_triple:
-            labels.append(DOCSTRING)
+            labels.append(DOCSTRING if in_docstring else CODE)
             if delim in raw:
-                in_triple, delim = False, None
+                in_triple, delim, in_docstring = False, None, False
             continue
 
         stripped = raw.strip()
@@ -232,13 +274,15 @@ def classify_lines(text: str, file_identity: str) -> list:
             opened = token[1]
 
         if opened is not None:
-            # A triple-quote that opens and closes on the same line is a
-            # one-line docstring/string; it does not change block state.
+            # A triple-quote that opens and closes on the same line does not
+            # change block state. It is a docstring only when this line is one
+            # of Python's own docstring starts and the quotes open the line.
+            is_doc = lineno in docstring_lines and stripped.startswith(opened)
             if raw.count(opened) >= 2:
-                labels.append(DOCSTRING if stripped.startswith(opened) else CODE)
+                labels.append(DOCSTRING if is_doc else CODE)
                 continue
-            labels.append(DOCSTRING if stripped.startswith(opened) else CODE)
-            in_triple, delim = True, opened
+            labels.append(DOCSTRING if is_doc else CODE)
+            in_triple, delim, in_docstring = True, opened, is_doc
             continue
 
         # A line is inert only when the comment introducer starts the line

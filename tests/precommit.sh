@@ -245,7 +245,26 @@ fi
 # ⚠️ The filtered count FELL and that is not an improvement -- those findings
 # became ACTIVE. Active falling while filtered also falls is the failure this
 # pinned PAIR exists to catch.
-EXPECT_ACTIVE=50
+# 2026-12-15: 50 -> 58 active, 29 -> 21 filtered. A PURE RE-BUCKETING AGAIN:
+# 50+29 = 79 and 58+21 = 79. EIGHT findings moved from `filtered` to `active`.
+# Nothing was newly detected on this tree and nothing was lost.
+#
+# CAUSE: lexctx labelled a docstring from the shape of the line alone, so a
+# triple-quoted string passed as a call argument was read as a docstring. A
+# payload written inside such a string was then suppressed as documentation.
+# lexctx now asks the parser: only the first statement of a module, function
+# or class counts, and unparseable source labels no docstring. Unproven means
+# KEEP.
+#
+# THE EIGHT are all in references/test-corpus/_generate_corpus.py, lines 152,
+# 179-182, 198, 203 and 213. They are fixture text that the file writes out
+# through w(path, '''...''') calls. They are call arguments, not docstrings,
+# so they stay active. The corpus generator is the only file affected.
+#
+# The filtered count FELL and that is not an improvement. The same pinned PAIR
+# is the control: active rose by exactly the number that filtered fell.
+# references/SELF-SCAN-BASELINE.json was NOT regenerated.
+EXPECT_ACTIVE=58
 # 2026-08-12: 45 -> 53, deliberately, and NOT because false positives improved.
 # The two causes were measured separately by reverting each change on its own:
 #   +3  the dedup fix stopped DISCARDING findings. A filtered finding could win
@@ -263,7 +282,7 @@ EXPECT_ACTIVE=50
 # comment. Reintroducing only that unsafe Markdown mapping returned exactly
 # 12 active / 53 filtered (one finding moved back); file-type-aware syntax keeps
 # the agent-facing heading active. The regression baseline was NOT regenerated.
-EXPECT_FILTERED=29
+EXPECT_FILTERED=21
 # 🔴 SCOPE DECISION, stated next to the code because it is one.
 # The self-scan pin must measure what PRAETOR SHIPS. Gate 5 already defines the
 # shipping set as tracked + untracked-but-not-ignored; this scan walks the tree
