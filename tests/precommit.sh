@@ -264,7 +264,26 @@ fi
 # The filtered count FELL and that is not an improvement. The same pinned PAIR
 # is the control: active rose by exactly the number that filtered fell.
 # references/SELF-SCAN-BASELINE.json was NOT regenerated.
-EXPECT_ACTIVE=58
+# 2026-12-15: 58 -> 64 active, 21 -> 15 filtered. A PURE RE-BUCKETING AGAIN:
+# 58+21 = 79 and 64+15 = 79. SIX findings moved from `filtered` to
+# `active`. Nothing was newly detected and nothing was lost.
+#
+# CAUSE: the reachability pass called a string literal inert whenever any
+# enclosing call was a regex call. A literal is now inert only when it IS the
+# pattern argument and the call result is thrown away or is a sub, subn or
+# findall value. A compiled pattern keeps its text (`.pattern`), so a stored,
+# returned or tupled `re.compile(...)` result is not proof. Unproven means KEEP.
+#
+# THE SIX are in scripts/engine_aisec.py, lines 427 (two), 432, 448, 453 and 458:
+# module-level rule definitions, each a `re.compile(r"...")` held in a tuple
+# of a list. They genuinely ARE importable. The precision to say "importable,
+# but nothing in this scan reads .pattern" needs a cross-file view; that is
+# tracked as staged work, not approximated here.
+#
+# The filtered count FELL and that is not an improvement. The same pinned PAIR
+# is the control: active rose by exactly the number that filtered fell.
+# references/SELF-SCAN-BASELINE.json was NOT regenerated.
+EXPECT_ACTIVE=64
 # 2026-08-12: 45 -> 53, deliberately, and NOT because false positives improved.
 # The two causes were measured separately by reverting each change on its own:
 #   +3  the dedup fix stopped DISCARDING findings. A filtered finding could win
@@ -282,7 +301,7 @@ EXPECT_ACTIVE=58
 # comment. Reintroducing only that unsafe Markdown mapping returned exactly
 # 12 active / 53 filtered (one finding moved back); file-type-aware syntax keeps
 # the agent-facing heading active. The regression baseline was NOT regenerated.
-EXPECT_FILTERED=21
+EXPECT_FILTERED=15
 # 🔴 SCOPE DECISION, stated next to the code because it is one.
 # The self-scan pin must measure what PRAETOR SHIPS. Gate 5 already defines the
 # shipping set as tracked + untracked-but-not-ignored; this scan walks the tree

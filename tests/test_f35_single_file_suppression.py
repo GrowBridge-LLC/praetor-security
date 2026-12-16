@@ -195,7 +195,9 @@ def test_f35_real_scan_matches_file_and_directory_target_outcome(
         ),
         (
             praetor._apply_reachability,
-            'import re\nPATTERN = re.compile("sample")\n',
+            # Assigned compile stores the pattern object. An expression
+            # statement throws that result away, so this fixture stays inert.
+            'import re\nre.compile("sample")\n',
             _finding(category="EXFIL", line=2),
         ),
     ],

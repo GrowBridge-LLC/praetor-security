@@ -109,12 +109,14 @@ def test_a_bare_module_constant_is_kept_even_with_no_importer(tmp_path):
 def test_a_function_local_binding_is_still_provably_inert():
     """🔴 THE KEEP DIRECTION. Widening this to every binding would delete the
     reachability pass rather than correct it. A name bound inside a function is
-    NOT importable, so intra-file reasoning about it is still sound."""
+    NOT importable, so intra-file reasoning about it is still sound. The fixture
+    compiles the name as an expression statement because the earlier shape
+    returned the pattern object, and a returned compile is kept."""
     src = (
         "import re\n"
         "def f():\n"
         f'    pattern = "{_PIPE}"\n'
-        "    return re.compile(pattern)\n"
+        "    re.compile(pattern)\n"
     )
     assert taint.is_provably_inert(src, 3), \
         "a function-local literal consumed as a regex pattern is genuinely inert"
