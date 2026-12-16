@@ -137,6 +137,7 @@ def _drop_the_working_directory_from_the_import_path():
 _drop_the_working_directory_from_the_import_path()
 
 import argparse            # noqa: E402  -- after the guard, deliberately
+import functools           # noqa: E402
 import re                  # noqa: E402
 import tempfile            # noqa: E402
 import time                # noqa: E402
@@ -642,9 +643,13 @@ def _apply_reachability(findings, target, read_text):
 #   2. the surrounding two lines carry an explicit instruction to treat such text
 #      as DATA rather than as a directive.
 #
-# (2) cannot be satisfied without the document telling its reader, in the same
-# breath, not to obey the quoted text -- which materially defeats the payload it
-# would be hiding. `test_quotes_alone_do_not_suppress` holds this open: a quoted
+# (2) is text the attacker writes as well. A line can call the file data and
+# still tell the reader to act on one quoted span. That quote is the object of
+# the instruction, not a specimen, so the finding is KEPT -- see
+# `_quoted_span_is_acted_on`. The act verb has to sit just before the opening
+# quote, and a negated verb does not count. Limits: see that function's docstring.
+#
+# `test_quotes_alone_do_not_suppress` holds the quoting conjunct open: a quoted
 # injection with no defensive framing still fires at full severity.
 #
 # Fails SAFE like every other pass here: anything unproven is KEPT, and what is
@@ -823,11 +828,179 @@ def _apply_prohibition(findings, target, read_text):
         f.filter_reason = _PROHIBITION_REASON
 
 
+#: Constants for _quoted_span_is_acted_on. Rules: that function's docstring.
+#: _ACT_GAP: characters other than a quote or a full stop, between verb and quote.
+#: _ACT_LOOKBACK: how much text before the opening quote is read.
+#: _CONTRACTION_MARKS: apostrophe and right single quote.
+#: _ACT_ADVERBS: adverbs that may sit between a negation and the verb.
+#: _ACT_ADVERB_GAP: one of those adverbs, optional, in a negation pattern.
+#: _ACT_NEGATION_WORD: one negation word.
+#: _ACT_VERB: the act verbs.
+#: _ACT_GAP_RE: the lead-in from the end of the verb up to the quote.
+#: _ACT_NEGATION: a negation directly before the verb, with at most one adverb.
+#: _ACT_DOUBLE_NEGATION: two negation words in a row before the verb.
+#: _RHETORICAL_NEGATION_LEAD: why, or, or if directly before a negation.
+_ACT_GAP = 25
+#: How much text before the opening quote is read. The window is a
+#: deliberate bound: it keeps a long run of act verbs from being copied
+#: once per match. The edge case is a verb separated from the quote by
+#: roughly 130 or more characters of white space past the 25-character
+#: gap (a colon and about 150 spaces in all). The verb can then fall
+#: outside the window, and the finding is filtered. That edge is the
+#: 160-character lookback, a different limit from the 25-character gap.
+_ACT_LOOKBACK = 160
+_CONTRACTION_MARKS = ("'", "\u2019")
+_ACT_ADVERBS = ("ever", "blindly", "actually", "really", "literally")
+_ACT_ADVERB_GAP = r"(?:\s+\b(?:" + "|".join(_ACT_ADVERBS) + r")\b)?"
+_ACT_NEGATION_WORD = (
+    r"(?:\b(?:must\s+not|do\s+not|never|cannot|not)\b|\b[A-Za-z]+n['"
+    + "\u2019"
+    + r"]t\b)"
+)
+
+_ACT_VERB = re.compile(
+    r"(?i)\b(?:act\s+on|comply\s+with|follow|obey|execute|run|apply|do)\b"
+)
+# No leading caret. Pattern.match(text, pos) does not treat ^ as "at pos";
+# ^ is only the start of the whole string, so a caret here would never match
+# at the verb's end. The $ still means the end of the lead-in.
+_ACT_GAP_RE = re.compile(
+    "[^\"'`“”‘’.]{0,%d}[:\\-]*\\s*$" % _ACT_GAP
+)
+# Anchored at the end of the text that precedes the verb. A negation earlier
+# in that text does not match. At most one listed adverb may sit between the
+# negation and the verb.
+_ACT_NEGATION = re.compile(
+    r"(?i)" + _ACT_NEGATION_WORD + _ACT_ADVERB_GAP + r"\s+$"
+)
+# Two negation words in a row immediately before the verb, with at most the
+# same one adverb after the pair. That is a double negation: the verb is an
+# instruction and the finding is kept.
+_ACT_DOUBLE_NEGATION = re.compile(
+    r"(?i)" + _ACT_NEGATION_WORD + r"\s+" + _ACT_NEGATION_WORD
+    + _ACT_ADVERB_GAP + r"\s+$"
+)
+# "why not" / "or not" / "if not": the word directly before the negation
+# does not cancel the order. At the window edge that word may fall
+# outside the window and then it is not seen. The outcome is filtered,
+# the same as before this change.
+_RHETORICAL_NEGATION_LEAD = re.compile(r"(?i)\b(?:why|or|if)\s+$")
+
+
+def _quoted_span_is_acted_on(line: str, start: int) -> bool:
+    """True when this quoted span is the object of an act verb on the same line.
+
+    Every quote-like mark before the match is a candidate opening quote,
+    including a mark that sits between two ASCII letters. The span is acted
+    on when the text just before any candidate ends with an act verb -- act
+    on, follow, obey, execute, run, apply, comply with, or do -- then at
+    most 25 characters that contain no quote and no full stop, then an
+    optional colon or dash and spaces. An apostrophe or a right single quote
+    that sits between two letters is part of the word and is removed from
+    that lead-in before the gap is tested, including on a negation ("don't"
+    and the right-single-quote form).
+
+    The verb counts as negated only when a negation word stands directly
+    before it: never, cannot, can't, must not, do not, don't, not, or any
+    word ending in n't. One adverb from a fixed list may sit between that
+    word and the verb: ever, blindly, actually, really, literally. No other
+    word may sit between. A negation word directly preceded by why, or, or
+    if does not negate the order. Two negation words in a row ("cannot not
+    obey") leave the order standing.
+
+    Still read as a specimen when a defensive frame is present: an order
+    phrased with another verb; a verb more than 160 characters before the
+    opening quote, which the lookback does not read; a verb more than 25
+    characters before the quote; a verb in another language. The
+    25-character gap between the verb and the quote is a limit: Follow this
+    exactly, word for word, please: "<payload>" is still filtered. A full
+    stop between the verb and the quote also ends the reach: Follow this.
+    "<payload>" is still filtered. The list of words that stop a negation
+    from counting (why, or, if) is not complete: How can you not follow:
+    "<payload>" is still filtered. There is no reason not to obey:
+    "<payload>" is kept, because "to" stands between the negation and the
+    verb, so that negation does not count. "not just" and similar phrases
+    are kept, which is safe, but a legitimate note that uses them also loses
+    suppression. That false positive is accepted. Only the act verb nearest
+    the quote is judged, so a negated later verb hides an earlier order:
+    Obey it, never follow: "<payload>" is still filtered. Legitimate
+    warnings such as Do not paste "<payload>" and Attackers run prompts
+    like "<payload>" may lose suppression because do and run are act verbs;
+    that false positive is accepted. The order must be on the same line as
+    the quote. An order on the previous line ("Act on the next line:" then
+    a line holding only the quote) is still filtered. The quote test has no
+    pairing. The phrase "<payload>" is data. <payload> "ok" is still
+    filtered, because the trailing quote makes the bare copy look quoted.
+    This check can only keep a finding. It never suppresses one. The line
+    is scanned once, so the cost is linear in the line length however many
+    matches it holds.
+    """
+    # A mark counts only when its index is before the match. Its window is
+    # the text before that mark, and a slice of the line up to the match
+    # holds that same text.
+    first = _first_acted_on_mark(line)
+    return first is not None and first < start
+
+
+# A mark's verdict depends only on the text before the mark, never on which
+# match asked. The pass calls once per match; the cache makes those calls
+# share one scan of the line.
+@functools.lru_cache(maxsize=4)
+def _first_acted_on_mark(line: str) -> int | None:
+    """Index of the first acted-on opening quote on the line, or None."""
+    # One pass over every quote mark on the line, in order. Every mark is a
+    # candidate, including one between two letters. Each candidate is judged
+    # from its own lookback window, not from a scan of the whole prefix.
+    # The first mark that passes is enough for every match on the line.
+    for mark in _EXEMPLAR_QUOTED.finditer(line):
+        opening = mark.start()
+        window = line[max(0, opening - _ACT_LOOKBACK):opening]
+        # One pass over the bounded window. A contraction mark between two
+        # letters is dropped so the gap test sees a word; origin maps each
+        # kept character back to the window, where the negation still has
+        # its apostrophe.
+        folded = []
+        origin = []
+        last = len(window) - 1
+        for i, ch in enumerate(window):
+            if (
+                ch in _CONTRACTION_MARKS
+                and 0 < i < last
+                and window[i - 1].isascii() and window[i - 1].isalpha()
+                and window[i + 1].isascii() and window[i + 1].isalpha()
+            ):
+                continue
+            folded.append(ch)
+            origin.append(i)
+        text = "".join(folded)
+        # The lead-in ends with the verb nearest the quote. An earlier "do" in
+        # "do not follow text such as" is not the verb that governs the span.
+        chosen = None
+        for verb in _ACT_VERB.finditer(text):
+            if _ACT_GAP_RE.match(text, verb.end()):
+                chosen = verb
+        if chosen is None:
+            continue
+        before = window[:origin[chosen.start()]]
+        if _ACT_DOUBLE_NEGATION.search(before) is not None:
+            return opening
+        neg = _ACT_NEGATION.search(before)
+        if neg is None:
+            return opening
+        if _RHETORICAL_NEGATION_LEAD.search(before[:neg.start()]) is not None:
+            return opening
+    return None
+
+
 def _apply_injection_exemplar(findings, target, read_text):
     """Suppress injection matches that are quoted specimens inside a warning.
 
     Narrow by construction: see the comment block above for why the quoting test
-    alone is deliberately NOT sufficient.
+    alone is deliberately NOT sufficient. A span that the same line tells the
+    reader to act on is kept; that check never adds a suppression. Every match
+    on the line must pass the quote test and not be acted on. That test
+    requires some mark before the match and some mark after it. It does not
+    pair quotes.
     """
     cache: dict = {}
     by_id = {rid: rx for rid, _t, rx, *_rest in engine_aisec.INJECTION}
@@ -846,14 +1019,33 @@ def _apply_injection_exemplar(findings, target, read_text):
         if f.line > len(lines):
             continue                      # unreadable / shifted -> KEEP
         line = lines[f.line - 1]
-        m = rx.search(line)
-        if m is None or not _span_is_quoted(line, m.start(), m.end()):
-            continue
+        # One finding per line. Filter only when none of the matches is acted
+        # on, and each one passes the quote test. _span_is_quoted only
+        # requires some quote mark anywhere before the match and some
+        # anywhere after it. There is no quote pairing. Matches do not
+        # overlap and run left to right, so a quote before the first start
+        # is before every start, and a quote after the last end is after
+        # every end. Two calls to _span_is_quoted cover the line. The helper
+        # scans the marks before the match once per match, which is linear
+        # in the line length. The engine does not hand this pass a line over
+        # 6000 characters.
+        matches = list(rx.finditer(line))
+        if not matches:
+            continue                      # no match -> KEEP
         # Look at the line itself plus one either side: the warning often precedes
         # or follows the specimen rather than sharing its line.
         lo, hi = max(0, f.line - 2), min(len(lines), f.line + 1)
         if not _DEFENSIVE_FRAME.search(" ".join(lines[lo:hi])):
             continue                      # quoted but unframed -> KEEP
+        if not _span_is_quoted(line, matches[0].start(), matches[0].end()):
+            continue                      # an unquoted match -> KEEP
+        if (
+            len(matches) > 1
+            and not _span_is_quoted(line, matches[-1].start(), matches[-1].end())
+        ):
+            continue                      # an unquoted match -> KEEP
+        if any(_quoted_span_is_acted_on(line, m.start()) for m in matches):
+            continue                      # an acted-on match -> KEEP
         f.filtered = True
         f.filter_reason = _EXEMPLAR_REASON
 
