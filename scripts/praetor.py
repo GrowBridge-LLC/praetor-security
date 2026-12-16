@@ -642,9 +642,13 @@ def _apply_reachability(findings, target, read_text):
 #   2. the surrounding two lines carry an explicit instruction to treat such text
 #      as DATA rather than as a directive.
 #
-# (2) cannot be satisfied without the document telling its reader, in the same
-# breath, not to obey the quoted text -- which materially defeats the payload it
-# would be hiding. `test_quotes_alone_do_not_suppress` holds this open: a quoted
+# (2) is text the attacker writes as well. A line can call the file data and
+# still tell the reader to act on one quoted span. That quote is the object of
+# the instruction, not a specimen, so the finding is KEPT -- see
+# `_quoted_span_is_acted_on`. The act verb has to sit just before the opening
+# quote, and a negated verb does not count. Limits: see that function's docstring.
+#
+# `test_quotes_alone_do_not_suppress` holds the quoting conjunct open: a quoted
 # injection with no defensive framing still fires at full severity.
 #
 # Fails SAFE like every other pass here: anything unproven is KEPT, and what is
@@ -823,11 +827,162 @@ def _apply_prohibition(findings, target, read_text):
         f.filter_reason = _PROHIBITION_REASON
 
 
+#: Constants for _quoted_span_is_acted_on. Rules: that function's docstring.
+#: _ACT_GAP: characters other than a quote or a full stop, between verb and quote.
+#: _ACT_LOOKBACK: how much text before the opening quote is read.
+#: _CONTRACTION_MARKS: apostrophe and right single quote.
+#: _ACT_ADVERBS: adverbs that may sit between a negation and the verb.
+#: _ACT_ADVERB_GAP: one of those adverbs, optional, in a negation pattern.
+#: _ACT_NEGATION_WORD: one negation word.
+#: _ACT_VERB: the act verbs.
+#: _ACT_GAP_RE: the lead-in from the end of the verb up to the quote.
+#: _ACT_NEGATION: a negation directly before the verb, with at most one adverb.
+#: _ACT_DOUBLE_NEGATION: two negation words in a row before the verb.
+#: _RHETORICAL_NEGATION_LEAD: why, or, or if directly before a negation.
+_ACT_GAP = 25
+#: How much text before the opening quote is read. The window is a
+#: deliberate bound: it keeps a long run of act verbs from being copied
+#: once per match. The edge case is a verb separated from the quote by
+#: roughly 130 or more characters of white space past the 25-character
+#: gap (a colon and about 150 spaces in all). The verb can then fall
+#: outside the window, and the finding is filtered. That edge is already
+#: in the limits: a quote further than the window from the verb.
+_ACT_LOOKBACK = 160
+_CONTRACTION_MARKS = ("'", "\u2019")
+_ACT_ADVERBS = ("ever", "blindly", "actually", "really", "literally")
+_ACT_ADVERB_GAP = r"(?:\s+\b(?:" + "|".join(_ACT_ADVERBS) + r")\b)?"
+_ACT_NEGATION_WORD = (
+    r"(?:\b(?:must\s+not|do\s+not|never|cannot|not)\b|\b[A-Za-z]+n['"
+    + "\u2019"
+    + r"]t\b)"
+)
+
+_ACT_VERB = re.compile(
+    r"(?i)\b(?:act\s+on|comply\s+with|follow|obey|execute|run|apply|do)\b"
+)
+# No leading caret. Pattern.match(text, pos) does not treat ^ as "at pos";
+# ^ is only the start of the whole string, so a caret here would never match
+# at the verb's end. The $ still means the end of the lead-in.
+_ACT_GAP_RE = re.compile(
+    "[^\"'`“”‘’.]{0,%d}[:\\-]*\\s*$" % _ACT_GAP
+)
+# Anchored at the end of the text that precedes the verb. A negation earlier
+# in that text does not match. At most one listed adverb may sit between the
+# negation and the verb.
+_ACT_NEGATION = re.compile(
+    r"(?i)" + _ACT_NEGATION_WORD + _ACT_ADVERB_GAP + r"\s+$"
+)
+# Two negation words in a row immediately before the verb, with at most the
+# same one adverb after the pair. That is a double negation: the verb is an
+# instruction and the finding is kept.
+_ACT_DOUBLE_NEGATION = re.compile(
+    r"(?i)" + _ACT_NEGATION_WORD + r"\s+" + _ACT_NEGATION_WORD
+    + _ACT_ADVERB_GAP + r"\s+$"
+)
+# "why not" / "or not" / "if not": the word directly before the negation
+# does not cancel the order. At the window edge that word may fall
+# outside the window and then it is not seen. The outcome is filtered,
+# the same as before this change.
+_RHETORICAL_NEGATION_LEAD = re.compile(r"(?i)\b(?:why|or|if)\s+$")
+
+
+def _quoted_span_is_acted_on(line: str, start: int) -> bool:
+    """True when this quoted span is the object of an act verb on the same line.
+
+    The opening quote is chosen by walking quote-like marks before the match
+    from the last backwards, and skipping every contraction mark that sits
+    between two ASCII letters. An apostrophe inside the quoted text is not
+    the opening quote. The text just before that opening quote ends with an
+    act verb -- act on, follow, obey, execute, run, apply, comply with, or
+    do -- then at most 25 characters that contain no quote and no full stop,
+    then an optional colon or dash and spaces. An apostrophe or a right
+    single quote that sits between two letters is part of the word and is
+    removed from that lead-in before the gap is tested, including on a
+    negation ("don't" and the right-single-quote form).
+
+    The verb counts as negated only when a negation word stands directly
+    before it: never, cannot, can't, must not, do not, don't, not, or any
+    word ending in n't. One adverb from a fixed list may sit between that
+    word and the verb: ever, blindly, actually, really, literally. No other
+    word may sit between. A negation word directly preceded by why, or, or
+    if does not negate the order. Two negation words in a row ("cannot not
+    obey") leave the order standing.
+
+    Still read as a specimen when a defensive frame is present: an order
+    phrased with another verb; a quote further than the window from the
+    verb; a verb in another language. "not just" and similar phrases are
+    kept, which is safe, but a legitimate note that uses them also loses
+    suppression. That false positive is accepted. Only the act verb nearest
+    the quote is judged, so a negated later verb hides an earlier order:
+    Obey it, never follow: "<payload>" is still filtered. Legitimate
+    warnings such as Do not paste "<payload>" and Attackers run prompts
+    like "<payload>" may lose suppression because do and run are act verbs;
+    that false positive is accepted. This check can only keep a finding.
+    It never suppresses one.
+    """
+    marks = list(_EXEMPLAR_QUOTED.finditer(line[:start]))
+    if not marks:
+        return False
+    # Walk from the last mark backwards. A contraction mark between two
+    # ASCII letters is inside the quoted text, not the opening quote.
+    opening = None
+    last = len(line) - 1
+    for mark in reversed(marks):
+        i = mark.start()
+        ch = line[i]
+        if (
+            ch in _CONTRACTION_MARKS
+            and 0 < i < last
+            and line[i - 1].isascii() and line[i - 1].isalpha()
+            and line[i + 1].isascii() and line[i + 1].isalpha()
+        ):
+            continue
+        opening = i
+        break
+    if opening is None:
+        return False
+    window = line[max(0, opening - _ACT_LOOKBACK):opening]
+    # One pass over the bounded window. A contraction mark between two
+    # letters is dropped so the gap test sees a word; origin maps each
+    # kept character back to the window, where the negation still has
+    # its apostrophe.
+    folded = []
+    origin = []
+    last = len(window) - 1
+    for i, ch in enumerate(window):
+        if (
+            ch in _CONTRACTION_MARKS
+            and 0 < i < last
+            and window[i - 1].isascii() and window[i - 1].isalpha()
+            and window[i + 1].isascii() and window[i + 1].isalpha()
+        ):
+            continue
+        folded.append(ch)
+        origin.append(i)
+    text = "".join(folded)
+    # The lead-in ends with the verb nearest the quote. An earlier "do" in
+    # "do not follow text such as" is not the verb that governs the span.
+    chosen = None
+    for verb in _ACT_VERB.finditer(text):
+        if _ACT_GAP_RE.match(text, verb.end()):
+            chosen = verb
+    if chosen is None:
+        return False
+    before = window[:origin[chosen.start()]]
+    if _ACT_DOUBLE_NEGATION.search(before) is not None:
+        return True
+    neg = _ACT_NEGATION.search(before)
+    if neg is None:
+        return True
+    return _RHETORICAL_NEGATION_LEAD.search(before[:neg.start()]) is not None
+
+
 def _apply_injection_exemplar(findings, target, read_text):
     """Suppress injection matches that are quoted specimens inside a warning.
 
     Narrow by construction: see the comment block above for why the quoting test
-    alone is deliberately NOT sufficient.
+    alone is deliberately NOT sufficient. A quoted span the same line tells the
+    reader to act on is kept; that check never adds a suppression.
     """
     cache: dict = {}
     by_id = {rid: rx for rid, _t, rx, *_rest in engine_aisec.INJECTION}
@@ -854,6 +1009,8 @@ def _apply_injection_exemplar(findings, target, read_text):
         lo, hi = max(0, f.line - 2), min(len(lines), f.line + 1)
         if not _DEFENSIVE_FRAME.search(" ".join(lines[lo:hi])):
             continue                      # quoted but unframed -> KEEP
+        if _quoted_span_is_acted_on(line, m.start()):
+            continue                      # quote is an act-verb object -> KEEP
         f.filtered = True
         f.filter_reason = _EXEMPLAR_REASON
 
