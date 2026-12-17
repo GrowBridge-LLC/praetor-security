@@ -283,7 +283,26 @@ fi
 # The filtered count FELL and that is not an improvement. The same pinned PAIR
 # is the control: active rose by exactly the number that filtered fell.
 # references/SELF-SCAN-BASELINE.json was NOT regenerated.
-EXPECT_ACTIVE=64
+# 2026-12-16: 64 -> 66 active, 15 -> 13 filtered. A PURE RE-BUCKETING AGAIN:
+# 64+15 = 79 and 66+13 = 79. TWO findings moved from `filtered` to `active`.
+# Nothing was newly detected and nothing was lost.
+#
+# CAUSE: lexctx labelled a line DOCSTRING for every docstring. A docstring is
+# labelled DOCSTRING only when nothing reads it. A decorated owner publishes
+# its text, and a file that reads its docstring can pass that text to a shell.
+# That is what moved these two findings. Unproven means KEEP.
+#
+# Known limits of that read check: `_docstring_start_lines`.
+#
+# THE TWO are `remote-code-pipe` findings in scripts/lexctx.py, lines 7 and 25.
+# They sit in that file's own module docstring. The file contains both trigger
+# words in its own text, so the rule drops every docstring label in it. A file
+# that only mentions those words loses the docstring suppression too.
+#
+# The filtered count FELL and that is not an improvement. The same pinned PAIR
+# is the control: active rose by exactly the number that filtered fell.
+# references/SELF-SCAN-BASELINE.json was NOT regenerated.
+EXPECT_ACTIVE=66
 # 2026-08-12: 45 -> 53, deliberately, and NOT because false positives improved.
 # The two causes were measured separately by reverting each change on its own:
 #   +3  the dedup fix stopped DISCARDING findings. A filtered finding could win
@@ -301,7 +320,7 @@ EXPECT_ACTIVE=64
 # comment. Reintroducing only that unsafe Markdown mapping returned exactly
 # 12 active / 53 filtered (one finding moved back); file-type-aware syntax keeps
 # the agent-facing heading active. The regression baseline was NOT regenerated.
-EXPECT_FILTERED=15
+EXPECT_FILTERED=13
 # 🔴 SCOPE DECISION, stated next to the code because it is one.
 # The self-scan pin must measure what PRAETOR SHIPS. Gate 5 already defines the
 # shipping set as tracked + untracked-but-not-ignored; this scan walks the tree

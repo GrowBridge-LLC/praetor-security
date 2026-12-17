@@ -164,8 +164,72 @@ def comment_text(line: str, file_identity: str) -> str:
     return "" if first is None else bare[first:]
 
 
+def _contains_doc_read_mark(value):
+    """Case-sensitive: the parsed text contains __doc__ or getdoc."""
+    return isinstance(value, str) and ("__doc__" in value or "getdoc" in value)
+
+
+def _node_reads_docstring(node):
+    """True when this parsed node stores a string that contains a docstring mark.
+
+    `ast.parse` has already rewritten identifiers to NFKC and decoded
+    escapes in string constants, so the text here is not the raw source.
+    One walk is used for every node kind. Each field that is a string is checked
+    for both marks, and so is each string inside a list or tuple field. A
+    constant's value is a string, so that case is covered here and has no
+    branch of its own. A value that is not a string is ignored. Matching a
+    string that is not itself a read only keeps the finding, and that is the
+    safe direction.
+    """
+    for _field_name, value in ast.iter_fields(node):
+        if isinstance(value, str):
+            if _contains_doc_read_mark(value):
+                return True
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, str) and _contains_doc_read_mark(item):
+                    return True
+    return False
+
+
 def _docstring_start_lines(text: str) -> set:
-    """1-based start lines of Python's own docstrings, or an empty set.
+    """1-based start lines of inert Python docstrings, or an empty set.
+
+    A start line is included only when both of these hold. The docstring
+    belongs to a module, class, or function that has no decorator and is not
+    nested inside a decorated class or function (an async function too: its
+    decorator list is checked the same way). And the file does not read a
+    docstring. The read check is the raw source containing the substring
+    __doc__ or the substring getdoc, or the same text in a string the parser
+    stored on a node. Each field that is a string is checked for both marks,
+    and so is each string inside a list or tuple field. The match is
+    case-sensitive. Parsing has already normalised identifiers and decoded
+    escapes in constants, so a constant's value is covered by that same
+    check. A value that is not a string is ignored. An extra match only
+    keeps the finding, which is the safe direction. A decorator hands the
+    docstring to whoever registered the function, and a class decorator can
+    collect the docstrings nested inside it, so those lines are read. A file
+    that reads its docstring can pass that text to a shell or a parser.
+    Either way the lines are not inert, so they are omitted here and later
+    labelled code.
+
+    This list is the known limits, not a proof that no other spelling
+    exists. A function registered without decorator syntax is still labelled
+    DOCSTRING: a call such as register(f) or mcp.tool()(f), a
+    from_function(f) constructor, or a tools=[f] argument. A class whose
+    base class is a framework type that reads the class docstring as a
+    schema or a tool description has no decorator, so it is still labelled
+    DOCSTRING. A name built from parts at run time ("__" + "doc__") is not
+    detected. A read through exec or eval of a string built at run time is
+    not detected. A read in another file is not detected: a library or a
+    sibling module reads the docstring, and this check looks at this file
+    only. A read of the source file is not detected.
+
+    Any decorator at all (property, staticmethod, classmethod, overload and
+    so on) removes the docstring from the inert set, and so does every
+    function or class nested inside that decorated node. That raises false
+    positives in scanned code and is accepted, because the direction is
+    safe: a finding is kept, never dropped.
 
     Fail safe: a syntax error, a value error, a recursion error, or a bare
     carriage return means this file has no docstring lines. Anything else
@@ -177,22 +241,52 @@ def _docstring_start_lines(text: str) -> set:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError):
         return set()
+    # Raw text first: a cheap file-wide case-sensitive test. Any hit drops
+    # every docstring label. The visit then uses this same tree. An
+    # identifier is already normalised there, and a string escape is already
+    # decoded. Each string field is checked, and each string in a list or
+    # tuple field; a constant's value is one of those strings. The visit
+    # records inert starts, notices a read, and carries whether an ancestor
+    # is decorated. A second parse is not used. An over-match keeps the
+    # finding, which is the safe way.
+    if "__doc__" in text or "getdoc" in text:
+        return set()
     starts = set()
-    for node in ast.walk(tree):
-        if not isinstance(
+    reads = False
+
+    def visit(node, nested_in_decorated):
+        nonlocal reads
+        if reads:
+            return
+        if _node_reads_docstring(node):
+            reads = True
+            return
+        # A module has no decorator list. Any entry on this node, or on an
+        # ancestor, means this docstring and every nested one are published.
+        decorated_here = nested_in_decorated or bool(getattr(node, "decorator_list", ()))
+        if not decorated_here and isinstance(
             node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         ):
-            continue
-        body = node.body
-        if not body:
-            continue
-        first = body[0]
-        if (
-            isinstance(first, ast.Expr)
-            and isinstance(first.value, ast.Constant)
-            and isinstance(first.value.value, str)
-        ):
-            starts.add(first.value.lineno)
+            body = node.body
+            if body:
+                first = body[0]
+                if (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)
+                ):
+                    starts.add(first.value.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child, decorated_here)
+            if reads:
+                return
+
+    try:
+        visit(tree, False)
+    except RecursionError:
+        return set()
+    if reads:
+        return set()
     return starts
 
 
@@ -202,8 +296,15 @@ def classify_lines(text: str, file_identity: str) -> list:
 
     Handles the structures the file type can support safely: its proven
     single-line comment introducer, plus Python's own docstrings (found with
-    ast) for Python files only. Unparseable files get none. A line that needs
-    a richer grammar is CODE and its finding is kept rather than suppressed.
+    ast) for Python files only. A docstring line is labelled DOCSTRING only
+    when its owner has no decorator, no ancestor of that owner is decorated,
+    and the file does not read a docstring. The read check and its known
+    limits are recorded on `_docstring_start_lines`. Otherwise those lines are
+    CODE. A decorator hands the text to whoever registered the function, and
+    a class decorator can collect the docstrings nested inside it, so that
+    text is read. A file that reads its docstring can pass that text to a
+    shell or a parser. Unparseable files get none. A line that needs a
+    richer grammar is CODE and its finding is kept rather than suppressed.
 
     ⚠️ Approximate by construction, in the SAFE direction: anything it cannot
     confidently prove is inert is labelled CODE, so an unclear case is KEPT
