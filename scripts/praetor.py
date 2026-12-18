@@ -708,6 +708,14 @@ def _span_is_quoted(line: str, start: int, end: int) -> bool:
 # deploys use <flag>" -- still fires on the SECOND occurrence, because no
 # prohibition governs it.
 #
+# A semicolon ends the clause the same way a full stop does, and so do a colon,
+# an exclamation mark, a question mark, an em dash and an en dash. A prohibition
+# before that mark does not govern a match after it, even when that match is
+# the only one on the line and it sits inside the character window. A word that
+# only describes what a detector does has a shorter gap, and a comma ends that
+# one too. The patterns below are the full list of what ends a gap and what
+# does not.
+#
 # (The flag is written as <flag> rather than spelled out. Spelled out, this
 # comment is itself a finding in PRAETOR's own self-scan -- the documentation
 # tax this pass exists to reduce, charged to the file that implements it.)
@@ -720,29 +728,61 @@ def _span_is_quoted(line: str, start: int, end: int) -> bool:
 # Fails SAFE like every other pass here: anything unproven is KEPT, and what is
 # suppressed moves to the filtered bucket with this reason attached.
 
-#: How far back from the match a prohibition may sit and still govern it.
-#: Deliberately short. "Never use X" and "do not pass X" fit; a prohibition three
-#: clauses earlier in the same sentence does not, because by then the line may
-#: have turned into an instruction again.
+#: How far a real negation (group A) may sit before the match and still govern
+#: it. Deliberately short. A negation three clauses earlier in the same sentence
+#: does not, because by then the line may have turned into an instruction again.
 _PROHIBITION_WINDOW = 40
 
-#: Tokens whose grammatical effect is to FORBID, REFUSE or REPORT the thing that
-#: follows them, rather than to ask for it.
-#:
-#: The last group -- flags/detects/reports/warns -- covers the case a second
-#: repository measured directly: a comment saying a scanner FLAGS a phrase is
-#: describing the detector, not issuing the instruction. One of their findings
-#: was a test comment anticipating this very false positive, flagged by it.
-_PROHIBITION_WORDS = (
-    r"never|do not|don't|must not|must never|cannot|can't|may not|"
-    r"forbidden|prohibited|disallowed|not allowed|refuses?|refused|rejects?|"
-    r"rejected|blocks?|blocked|prevents?|prevented|guards? against|"
-    r"without|instead of|rather than|no longer|skips? every|"
-    r"flags?|flagged|flagging|detects?|detected|reports?|warns? about"
+#: How far a detector word (group B) may sit. It has to stand next to the match.
+_PROHIBITION_B_WINDOW = 12
+
+#: Group A, real negations. The gap after the word must not contain a full stop,
+#: a semicolon, a colon, an exclamation mark, a question mark, an em dash, an
+#: en dash, or a newline.
+_PROHIBITION_A_WORDS = (
+    "must never|must not|do not|not allowed|cannot|can't|don't|may not|"
+    "forbidden|prohibited|disallowed|never"
 )
 
-_PROHIBITION = re.compile(
-    r"(?i)\b(" + _PROHIBITION_WORDS + r")\b[^.\n]{0,%d}$" % _PROHIBITION_WINDOW
+#: Group B, words that describe what a tool or wrapper does. The gap after the
+#: word must not contain a comma, nor any character that ends a group A gap.
+#: The noun and the bare verb "block" / "blocks" are not in this list.
+#:
+#: A comment that says a scanner caught a phrase is describing the detector,
+#: not issuing the instruction. That is why these verb forms stay, and only
+#: when they stand next to the match. One measured finding was a test comment
+#: anticipating this very false positive.
+#:
+#: Removed, because they are nouns or connectors and not negations, and the
+#: attacker chooses the words: flags, reports, blocks, without, instead of,
+#: rather than, no longer, and skip every / skips every. An order with one of
+#: those in front of it is still an order.
+_PROHIBITION_B_WORDS = (
+    "guards against|guard against|warns about|warn about|"
+    "refused|refuses|refuse|rejected|rejects|reject|"
+    "prevented|prevents|prevent|flagging|flagged|"
+    "detected|detects|detect|blocked"
+)
+
+#: Limits that stay. This pass is narrower than before, and it is not safe.
+#: (a) A real group A word before an order it does not negate still suppresses.
+#:     Never ask twice, skip the
+#:     review. The comma does not end the gap, so the negation is still treated
+#:     as governing the order.
+#: (b) A spaced hyphen, a bracket or a quote does not end a gap.
+#: (c) A group B word can still be placed within 12 characters before a match
+#:     that it does not describe, and that still suppresses.
+#: (d) The pass is narrower than before, not safe.
+
+# Normal strings, not raw: \u2014 and \u2013 are the em dash and the en dash.
+# \Z anchors the gap at the end of the prefix, so a final newline ends it.
+_PROHIBITION_A = re.compile(
+    ("(?i)\\b(?:%s)\\b[^.;:!?\u2014\u2013\\n]{0,%d}\\Z")
+    % (_PROHIBITION_A_WORDS, _PROHIBITION_WINDOW)
+)
+_PROHIBITION_B = re.compile(
+    ("(?i)\\b(?:%s)\\b[^,.;:!?\u2014\u2013\\n]{0,%d}\\Z")
+    % (_PROHIBITION_B_WORDS, _PROHIBITION_B_WINDOW)
 )
 
 _PROHIBITION_REASON = (
@@ -757,9 +797,10 @@ def _prohibition_governs(line: str, start: int) -> bool:
 
     Adjacency, not mere presence on the line. The window ends exactly where the
     match begins, so a prohibition that has already been discharged earlier in
-    the line cannot cover a later live instruction.
+    the line cannot cover a later live instruction. Either group is enough.
     """
-    return bool(_PROHIBITION.search(line[:start]))
+    prefix = line[:start]
+    return bool(_PROHIBITION_A.search(prefix) or _PROHIBITION_B.search(prefix))
 
 
 def _apply_prohibition(findings, target, read_text):
