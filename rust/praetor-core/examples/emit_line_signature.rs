@@ -15,15 +15,16 @@
 //!
 //!     cargo run -q -p praetor-core --example emit_line_signature
 //!
-//! Output is six lines, in the same `key value` shape as the committed
+//! Output is seven lines, in the same `key value` shape as the committed
 //! expectation files, so the runner parses one format rather than two:
 //!
 //!     cases 23
 //!     signature 2:a;b 2:a;b 1:solo ...
 //!     secrets_cases 25
 //!     secrets_signature secrets|rule|path|line ...
-//!     mcp_cases 42
+//!     mcp_cases 53
 //!     mcp_signature aisec|rule|path|line ...
+//!     mcp_known_difference_cases 3
 
 use praetor_core::{aisec, secrets, text};
 
@@ -50,4 +51,32 @@ fn main() {
         "mcp_signature {}",
         aisec::differential::signature(MCP_CORPUS)
     );
+    let known_difference = aisec::differential::known_difference_cases(MCP_CORPUS);
+    for (label, path, manifest) in &known_difference {
+        let findings = aisec::scan_mcp(manifest, path);
+        if label == "lone-surrogate-two-key-merge"
+            || label == "lone-surrogate-two-key-merge-txt"
+        {
+            if !findings.iter().any(|finding| {
+                finding.rule_id == "mcp-manifest-unparsed"
+                    && (finding.title
+                        == "MCP manifest parsed; server entries may have merged"
+                        || finding.snippet
+                            == "lone surrogate in an object key was replaced; server entries may have merged")
+            }) {
+                eprintln!(
+                    "known-difference case {label} did not emit the key-merge disclosure"
+                );
+                std::process::exit(1);
+            }
+            continue;
+        }
+        if findings.is_empty() {
+            eprintln!(
+                "known-difference case {label} returned no finding and no disclosure"
+            );
+            std::process::exit(1);
+        }
+    }
+    println!("mcp_known_difference_cases {}", known_difference.len());
 }

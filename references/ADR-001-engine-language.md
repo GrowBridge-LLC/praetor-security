@@ -327,4 +327,43 @@ needing this same ADR-001 amendment process). **Not wired into the live CLI** �
 still refuses to scan, which is what keeps these two gaps from mattering today. Do not wire this
 port into any live path before they're closed.
 
+**Progress, 2026-12-19.** The two HIGH gaps from the 2026-09-04 review are no
+longer silent. Lone UTF-16 surrogate escapes are rewritten before the Rust
+parse. **Superseded by the 2026-12-20 text:** a rewrite inside an object
+key can merge distinct entries, so a real server entry can still be
+dropped; that case is disclosed, not closed. `_scan_mcp` emits
+`mcp-manifest-unparsed` on both sides for a parse failure of a named
+manifest or of a `.json` / `.jsonc` / `.json5` file; a Markdown or source
+file that merely mentions the key stays silent. A real scan never opens a
+`.json5` file, and never opens a file named exactly `.json`, `.jsonc` or
+`.json5`, so those parse failures produce no finding on the CLI.
+A leading UTF-8 BOM is stripped before parse on both sides. `serde_json`'s
+default recursion limit is unchanged: past that limit Rust discloses and
+Python still emits the real findings. The differential corpus is 51 cases.
+**Not wired into the live CLI** — `rust/praetor/src/main.rs` still refuses to
+scan.
+
+**Progress, 2026-12-20.** Lone surrogates can no longer blind the Rust port
+silently. In a value they are replaced and findings are kept. In a key,
+entries may merge. Whenever the surrogate pre-pass rewrote inside an
+object key and `scan_mcp` went on to scan servers in that document, the
+scan discloses that, whatever the file name. The file-type scope stays
+only for the parse-failure disclosure. This key-merge case is not closed.
+`_scan_mcp` treats a file named exactly `.json`, `.jsonc` or `.json5` as
+in scope on both sides for a parse failure. A real scan never opens those
+names. Known Python/Rust differences: the
+nesting-depth band (the Python `json.loads` limit varies by version and
+build; measured here, CPython 3.14.11 parsed 20000 nested arrays and
+the RecursionError start depth varied across runs, while CPython 3.12.3
+raised it at depth 9998; the gap band is therefore version-dependent);
+`NaN`, `Infinity` and `-Infinity` (Python accepts them, `serde_json`
+rejects them, so Rust discloses where Python finds); the lone-surrogate
+key merge; after a key rewrite, a non-object top level or a missing
+`mcpServers` object (Rust emits the key-merge disclosure, Python returns
+nothing); and IEEE-754 overflow such as `1e999`. The list cannot cover
+unmeasured parser differences or fields the identity set does not
+compare. The identical-set differential corpus is 53 cases.
+**Not wired into the live CLI** — `rust/praetor/src/main.rs` still refuses to
+scan.
+
 **Pin moved, 2026-12-11.** The exact pin moved from `=1.0.151` to `=1.0.157` for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. Default features are unchanged. The `cargo tree` re-measure lists 11 crate names, and no crate name was added or removed.

@@ -10,6 +10,95 @@ Because PRAETOR is a security scanner, entries say what a change means for
 **detection** — a bug here is not a broken feature, it is a scanner reporting
 "nothing found" while something is there.
 
+## Unreleased
+
+### Fixed — an MCP manifest that could not be parsed was reported as clean
+
+`_scan_mcp` returned no finding when JSON parsing failed. A truncated named
+manifest, or a document nested past the parser's limit, therefore looked the
+same as a file with no MCP servers. The Python engine now emits one
+`mcp-manifest-unparsed` COVERAGE finding in that case. The same disclosure
+is on the Rust port. `_scan_mcp` also discloses empty text for a named
+manifest, but a real scan skips empty files before that function runs, so
+the CLI does not report an empty named manifest. A real scan also never
+opens a `.json5` file, because `.json5` is not in the walker text-extension
+list, and never opens a file named exactly `.json`, `.jsonc` or `.json5`,
+because the walker takes no extension from a bare dot-name. Those parse
+failures therefore produce no finding in a real scan.
+
+The disclosure fires only when a loader would read the file as a manifest:
+the basename is one of the known manifest names, or the suffix is
+`.json`, `.jsonc` or `.json5`. In a real scan the walker opens named
+manifests such as `.mcp.json`, and files whose extension is `.json` or
+`.jsonc`. A Markdown or source file that merely mentions the quoted key
+and does not parse stays silent, matching the previous behaviour. A
+leading UTF-8 BOM is stripped before parse on both sides, so a BOM cannot
+hide a real server or change a disclosure.
+
+A `.json` file with comments that contains `"mcpServers"` now gets that
+INFO finding. `--fail-on INFO` therefore turns exit 0 into exit 1 for
+such a file.
+
+On the Rust port, a lone UTF-16 surrogate escape can no longer blind the
+scan silently. In a string value the escape is replaced and the real
+findings are kept. In an object key, distinct entries may merge after the
+replacement. Whenever the surrogate pre-pass rewrote inside an object key
+and the scan went on to scan servers in that document, the scan emits a
+COVERAGE / INFO finding as well, whatever the file name. The file-type
+scope stays only for the parse-failure disclosure: a Markdown or source
+file that does not parse stays quiet. The rule id stays
+`mcp-manifest-unparsed`: a distinct id is not clearer for this known
+difference, and the identical-set corpus does not compare these cases.
+The title and text say the file parsed and that server entries may have
+merged. That key-merge case is disclosed, not closed: Python still keeps
+both keys.
+
+`_scan_mcp` treats a file named exactly `.json`, `.jsonc` or `.json5` as
+in scope on both sides. A real scan never opens those names, so the CLI
+does not report them. The unparsed-file fix text now names comments,
+trailing commas, non-standard constants, invalid JSON and nesting that is
+too deep.
+
+The Rust corpus loader skips a known-difference case only when its label
+is on the same fixed allow-list as the Python runner
+(`lone-surrogate-two-key-merge`, `lone-surrogate-two-key-merge-txt`,
+`nan-with-real-server`). An unknown label fails. Rust reports the
+key-merge disclosure on each key-merge known-difference case; a remaining
+benign finding alone does not pass. Other allow-listed known-difference
+cases still require at least one finding, a real finding or the
+disclosure.
+
+Known Python/Rust differences, each disclosed or kept out of the
+identical-set corpus:
+- Nesting depth. Past `serde_json`'s default recursion limit the port
+  emits the disclosure; Python can still emit the real MCP findings.
+  The Python `json.loads` limit varies by interpreter version and
+  build; on CPython 3.14 it also depends on the C stack size. The gap
+  band is therefore version-dependent. Measured on this tree: CPython
+  3.14.11 parsed 20000 nested arrays. Three consecutive measurements
+  of a bare nested-array document on that interpreter started raising
+  RecursionError at depths 57925, 57933 and 57968. CPython 3.12.3
+  parsed 2998 nested arrays, and RecursionError started at depth 9998
+  for the bare construction (9997 for the wrapped construction).
+- `NaN`, `Infinity` and `-Infinity`. Python `json.loads` accepts them;
+  `serde_json` rejects them, so Rust discloses where Python finds.
+- Lone-surrogate object keys, as above.
+- After a key rewrite, a non-object top level or a missing `mcpServers`
+  object: Rust emits the key-merge disclosure; Python returns nothing.
+- Numbers that overflow IEEE-754, such as `1e999`. Python accepts them
+  as infinity; `serde_json` rejects them, so Rust discloses where Python
+  finds.
+Content-level gaps that need not flip a rule id: large integers can
+stringify differently, and nested arrays or objects in `command`/`args`
+render as JSON text on the Rust side rather than Python `repr`. This list
+cannot cover parser differences nobody has measured, future parser
+changes, or fields the differential identity set does not compare
+(snippet, description, severity).
+
+The port is still not wired into the live CLI.
+
+Self-scan pin unchanged (66 active / 13 filtered).
+
 ## 1.1.1 — correct PyPI installation documentation
 
 ### Fixed — the published package said it was not published
