@@ -364,6 +364,9 @@ def parse_args(argv):
     p.add_argument("--no-redact", action="store_true",
                    help="(Discouraged) do not redact matched secrets. Off by default.")
     p.add_argument("--quiet", action="store_true", help="Suppress progress messages on stderr.")
+    p.add_argument("--honor-inline-ignores", action="store_true",
+                   help="The scanned tree's own `nosec` / `nosemgrep` / `praetor:ignore` comments "
+                        "filter findings only when this flag is given; use it only on a tree you own.")
     p.add_argument("--version", action="version", version=f"praetor {VERSION}")
     return p.parse_args(argv)
 
@@ -413,12 +416,13 @@ def _finding_source_path(target: str, finding_file: str) -> str:
 #:
 #: Unlike `_LEXCTX_ENGINES`/`_REACHABILITY_ENGINES`, which are ALLOWLISTS that
 #: already exclude `model` by simply never naming it, `_apply_inline_ignores`
-#: below has NO allowlist -- it runs for every engine's findings by design (a
-#: human's `# nosec` next to a hardcoded secret must be able to suppress it,
-#: so `secrets` is deliberately NOT exempted there the way it is from lexctx/
-#: reachability). That makes `model` a special case needing its OWN explicit
-#: exemption, or `_apply_inline_ignores` would call `read_text()` on a binary
-#: pickle/ZIP/HDF5/npy file and:
+#: below has NO allowlist -- it inspects every engine's findings by design (an
+#: operator who owns the tree may still choose to honour `# nosec` next to a
+#: hardcoded secret, so `secrets` is deliberately NOT exempted there the way it
+#: is from lexctx/reachability). Filtering still happens only when
+#: `--honor-inline-ignores` is given. That makes `model` a special case needing
+#: its OWN explicit exemption, or `_apply_inline_ignores` would call
+#: `read_text()` on a binary pickle/ZIP/HDF5/npy file and:
 #:   1. very likely RAISE -- `core.read_text` raises on an invalid UTF-8 start
 #:      byte by design (see its own docstring), and a binary model file is
 #:      essentially arbitrary bytes, so this is the COMMON case, not an edge
@@ -439,13 +443,18 @@ def _finding_source_path(target: str, finding_file: str) -> str:
 _BINARY_STREAM_ENGINES = ("model",)
 
 
-def _apply_inline_ignores(findings, target, read_text):
+def _apply_inline_ignores(findings, target, read_text, *, honor=False):
     """
-    Mark findings filtered when their flagged source line carries an inline ignore
-    marker. This is an explicit, auditable suppression visible in the source --
-    the opposite of a scanner silently exempting files from itself.
+    Count findings whose flagged source line carries an inline ignore marker.
+
+    The scanned tree writes its own comments, so a marker is not proof the
+    operator asked to hide the finding. Markers filter only when `honor` is
+    true (`--honor-inline-ignores`); otherwise every finding is left unchanged.
+    The comment and whole-word test is the same in both modes. Returns the
+    count of findings whose flagged line carries a marker.
     """
     cache: dict = {}
+    marker_findings = 0
     for f in findings:
         if getattr(f, "category", "") == "COVERAGE":
             continue
@@ -468,8 +477,11 @@ def _apply_inline_ignores(findings, target, read_text):
             # grow a second, divergent idea of comment syntax.
             comment = lexctx.comment_text(lines[f.line - 1], f.file)
             if comment and _IGNORE_WORD_RE.search(comment):
-                f.filtered = True
-                f.filter_reason = "suppressed by inline ignore marker on the flagged line"
+                marker_findings += 1
+                if honor:
+                    f.filtered = True
+                    f.filter_reason = "suppressed by inline ignore marker on the flagged line"
+    return marker_findings
 
 
 # Engines whose findings may be suppressed by lexical context.
@@ -1469,6 +1481,7 @@ def main(argv=None):
                     # letting the engine re-read the constant is what keeps the two
                     # components agreeing about scope under --no-default-skips.
                     skip_dirs=scan_skip_dirs,
+                    honor_inline_ignores=bool(args.honor_inline_ignores),
                     # 0 means "not given"; the engine's own default (or the env var)
                     # then applies. Passing it explicitly would freeze the default at
                     # import time and defeat PRAETOR_SEMGREP_TIMEOUT.
@@ -1543,9 +1556,12 @@ def main(argv=None):
         engine_meta["model"] = {"status": "disabled", "detail": "not selected"}
 
     # -- inline suppression ---------------------------------------------------
-    # Honor auditable, in-source ignore markers on the flagged line
-    # (# nosec / # nosemgrep / # praetor:ignore, and // variants). Suppressed
-    # findings are marked filtered WITH a reason -- never silently dropped.
+    # Count findings whose flagged line carries an in-source ignore marker
+    # (# nosec / # nosemgrep / # praetor:ignore, and // variants). The scanned
+    # tree writes those comments, so they filter a finding only when the
+    # operator passed --honor-inline-ignores. Without that flag the finding
+    # stays active. Filtered findings keep a stated reason -- never silently
+    # dropped.
     # 🔴 DISCLOSE EVERY FILE THE WALKER REFUSED FOR SIZE. A breaker audit padded
     # a source file past --max-file-size and PRAETOR reported a complete, clean
     # scan over a live-shaped credential: the drop left no trace in the text
@@ -1636,7 +1652,8 @@ def main(argv=None):
                 fix="Scan a narrower subtree, or raise crossfile.MAX_FILES.",
             ))
 
-    _apply_inline_ignores(all_findings, target, read_text)
+    marker_findings = _apply_inline_ignores(
+        all_findings, target, read_text, honor=bool(args.honor_inline_ignores))
     _apply_lexical_context(all_findings, target, read_text)
     _apply_injection_exemplar(all_findings, target, read_text)
     _apply_prohibition(all_findings, target, read_text)
@@ -1754,6 +1771,14 @@ def main(argv=None):
         "nul_text_file_count": len(nul_text_files),
         "engines": engine_meta,
         "min_severity": args.min_severity,
+        # Always present, including when the count is 0. `honored` records
+        # whether --honor-inline-ignores was given; `marker_findings` counts
+        # raw findings (before de-duplication) whose flagged line carried a
+        # marker, whether or not those markers were allowed to filter.
+        "inline_ignores": {
+            "honored": bool(args.honor_inline_ignores),
+            "marker_findings": marker_findings,
+        },
     }
 
     # -- output ---------------------------------------------------------------

@@ -645,7 +645,8 @@ def test_model_findings_do_not_pollute_the_text_unreadable_accumulator(tmp_path)
     """
     (tmp_path / "danger.pkl").write_bytes(pickle.dumps(_DangerousReduce(), protocol=4))
     rc, doc = _run_cli([str(tmp_path), "--format", "json", "--quiet",
-                        "--engines", "model", "--fail-on", "CRITICAL"])
+                        "--engines", "model", "--fail-on", "CRITICAL",
+                        "--honor-inline-ignores"])
     assert rc == 1
     assert doc["meta"]["scope"]["unreadable_files"] == 0, (
         "a model finding leaked into the TEXT unreadable-file accumulator"
