@@ -22,8 +22,14 @@ vendor's spelling of it.
                                          .npz/.h5/.hdf5/.keras/.bin/.joblib/.dill
 
 SAFETY: PRAETOR is a STATIC analyzer. It reads files; it never executes, imports,
-installs, or evaluates the code it scans, and it never transmits scan data
-anywhere. Detected secrets are redacted in all output.
+installs, or evaluates the code it scans. PRAETOR's own code makes no network
+call. Two kinds of call happen through the tools it runs: Semgrep registry rules
+(off with --no-registry), and the SCA backends, which send the package names and
+versions read from the target's manifests to their advisory services (osv-scanner
+to the OSV API, pip-audit to its vulnerability service, npm audit to the pinned
+registry). There is no air-gapped SCA backend today. For a run that sends
+nothing, use --no-registry and leave sca out of --engines. Detected secrets are
+redacted in all output.
 
 Usage:
   python praetor.py <target> [options]
