@@ -302,7 +302,20 @@ fi
 # The filtered count FELL and that is not an improvement. The same pinned PAIR
 # is the control: active rose by exactly the number that filtered fell.
 # references/SELF-SCAN-BASELINE.json was NOT regenerated.
-EXPECT_ACTIVE=66
+# 2026-12-20: 66 -> 67 active, 13 -> 12 filtered. A PURE RE-BUCKETING:
+# 66+13 = 79 and 67+12 = 79. ONE finding moved from `filtered` to `active`.
+# Nothing was newly detected and nothing was lost.
+#
+# CAUSE: the presence rule: a balanced double quote on line 66 of that
+# file disables double quotes on line 67. Unproven means KEEP.
+#
+# THE ONE is `agent-directed-imperative` in
+# tests/test_suppression_is_not_attacker_controlled.py, line 67.
+#
+# The filtered count FELL and that is not an improvement. The same pinned PAIR
+# is the control: active rose by exactly the number that filtered fell.
+# references/SELF-SCAN-BASELINE.json was NOT regenerated.
+EXPECT_ACTIVE=67
 # 2026-08-12: 45 -> 53, deliberately, and NOT because false positives improved.
 # The two causes were measured separately by reverting each change on its own:
 #   +3  the dedup fix stopped DISCARDING findings. A filtered finding could win
@@ -320,7 +333,7 @@ EXPECT_ACTIVE=66
 # comment. Reintroducing only that unsafe Markdown mapping returned exactly
 # 12 active / 53 filtered (one finding moved back); file-type-aware syntax keeps
 # the agent-facing heading active. The regression baseline was NOT regenerated.
-EXPECT_FILTERED=13
+EXPECT_FILTERED=12
 # 🔴 SCOPE DECISION, stated next to the code because it is one.
 # The self-scan pin must measure what PRAETOR SHIPS. Gate 5 already defines the
 # shipping set as tracked + untracked-but-not-ignored; this scan walks the tree
