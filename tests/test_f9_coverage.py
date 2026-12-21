@@ -25,5 +25,5 @@ def test_secrets_coverage_survives_inline_ignore():
     )
     marker = "praetor" + ":" + "ignore"
     source = "# " + marker + " " + ("x" * 4001) + "\n"
-    praetor._apply_inline_ignores([finding], "/t", lambda _path: source)
+    praetor._apply_inline_ignores([finding], "/t", lambda _path: source, honor=True)
     assert not getattr(finding, "filtered", False)

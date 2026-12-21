@@ -124,7 +124,9 @@ def test_ignore_marker_on_an_unrelated_line_cannot_suppress_a_finding():
     assert _MARK not in core.split_lines(text)[1], "fixture: the real line 2 must be clean"
 
     findings = [_one_finding(2)]
-    praetor._apply_inline_ignores(findings, "/target", lambda _p: text)
+    # Honour mode: without it the pass filters nothing, and this assertion
+    # would pass even if the line-shift bypass returned.
+    praetor._apply_inline_ignores(findings, "/target", lambda _p: text, honor=True)
 
     assert not findings[0].filtered, (
         "SUPPRESSION BYPASS: a finding was filtered by an ignore marker sitting on a "
@@ -140,7 +142,7 @@ def test_a_real_ignore_marker_on_the_flagged_line_still_suppresses():
     """
     text = "clean line" + _NL + "payload " + _MARK + _NL
     findings = [_one_finding(2)]
-    praetor._apply_inline_ignores(findings, "/target", lambda _p: text)
+    praetor._apply_inline_ignores(findings, "/target", lambda _p: text, honor=True)
 
     assert findings[0].filtered, (
         "the inline ignore marker stopped working on the line it actually annotates -- "

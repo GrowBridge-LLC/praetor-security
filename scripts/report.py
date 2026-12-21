@@ -55,6 +55,8 @@ from core import (Severity, engine_blind_spots, ENGINE_OK, ENGINE_NOT_APPLICABLE
 #: 5.0 adds the `no-coverage` engine status. This is a MAJOR bump because a
 #: consumer exhaustively matching status words must handle the named gap rather
 #: than treating an unknown word as success.
+#: 5.1 adds `meta.inline_ignores` (`honored`, `marker_findings`). Additive;
+#: a 5.0 consumer ignores it.
 #:
 #: 🔴 THE KEY SHIPPED BEFORE THIS NUMBER MOVED, AND THAT IS THE DEFECT WORTH
 #: RECORDING. `walked_nothing` was added in commit 3e8bc0f while
@@ -64,7 +66,7 @@ from core import (Severity, engine_blind_spots, ENGINE_OK, ENGINE_NOT_APPLICABLE
 #: the gate catches this: `test_the_schema_version_is_major_minor` checks the
 #: SHAPE of the number, and no test relates a new report key to a bump.
 #: ⇒ **Adding a key to the report means editing this line in the same commit.**
-SCHEMA_VERSION = "5.0"
+SCHEMA_VERSION = "5.1"
 
 _SEV_ORDER = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO]
 
@@ -189,6 +191,18 @@ def render_text(result: dict, meta: dict, redacted: bool = True) -> str:
     counts = "  ".join(f"{s.label}={summary.get(s.label,0)}" for s in _SEV_ORDER)
     out.append(f"Findings (active): {result['total_active']}    {counts}")
     out.append(f"Filtered (likely FP / low-signal, shown separately): {result['total_filtered']}")
+    _ii = meta.get("inline_ignores") or {}
+    _mf = int(_ii.get("marker_findings") or 0)
+    if _mf > 0:
+        if _ii.get("honored"):
+            out.append(
+                f"{_mf} raw finding(s) on inline-ignore marker lines were filtered (--honor-inline-ignores)."
+            )
+        else:
+            out.append(
+                f"{_mf} raw finding(s) sit on a line with an inline ignore marker; "
+                "markers are not honoured without --honor-inline-ignores."
+            )
     out.append("")
 
     if not active:

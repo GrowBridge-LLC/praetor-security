@@ -67,11 +67,11 @@ def test_reachability_CANNOT_distinguish_an_unused_credential_from_a_pattern():
     re.compile of a literal, which stores a pattern object, so that literal
     is kept.
     """
-    # praetor:ignore -- the fixture MUST look like a credential assignment; that is
-    # the scenario under test. Assembling the token from parts defeats value-based
-    # detection but not the name-shaped `API_KEYS = [...]` rule, so this needs the
-    # explicit marker rather than a cleverer fixture.
-    secret_src = 'API_KEYS = ["' + _KEYPFX + "a" * 24 + '"]\n'  # praetor:ignore
+    # The fixture MUST look like a credential assignment; that is the scenario
+    # under test. Assembling the token from parts is enough: a self-scan of this
+    # repository reports no finding on these fixture lines, in either inline-
+    # ignore mode.
+    secret_src = 'API_KEYS = ["' + _KEYPFX + "a" * 24 + '"]\n'
     regex_src = 'import re\nPAT = re.compile("some-pattern")\n'
 
     # Module-scope now: NOT provably inert, because it is importable.
@@ -97,7 +97,7 @@ def test_a_function_local_credential_is_still_called_inert():
     _NL = chr(10)
     local_src = (
         "def load():" + _NL
-        + '    key = "' + _KEYPFX + "a" * 24 + '"' + _NL  # praetor:ignore
+        + '    key = "' + _KEYPFX + "a" * 24 + '"' + _NL
         + "    return 1" + _NL
     )
     assert taint.is_provably_inert(local_src, 2) is True
@@ -114,7 +114,7 @@ class _F:
 # A credential declared here and used in another module: never reaches a sink in
 # THIS file, so reachability calls it inert. Assembled from parts so the file
 # carries no whole token.
-_UNUSED_CREDENTIAL_SRC = 'API_KEYS = ["' + "sk-" + "ant-" + "a" * 24 + '"]\n'  # praetor:ignore
+_UNUSED_CREDENTIAL_SRC = 'API_KEYS = ["' + "sk-" + "ant-" + "a" * 24 + '"]\n'
 
 
 def test_secrets_finding_is_NOT_suppressed_BY_THE_REAL_PIPELINE(monkeypatch):
