@@ -142,6 +142,7 @@ import re                  # noqa: E402
 import tempfile            # noqa: E402
 import time                # noqa: E402
 import traceback           # noqa: E402
+from types import MappingProxyType  # noqa: E402
 
 import core                      # noqa: E402
 import engine_secrets            # noqa: E402
@@ -685,11 +686,302 @@ _EXEMPLAR_REASON = (
 )
 
 
-def _span_is_quoted(line: str, start: int, end: int) -> bool:
-    """True when the [start,end) span sits between quote characters on this line."""
-    before = line[:start]
-    after = line[end:]
-    return bool(_EXEMPLAR_QUOTED.search(before) and _EXEMPLAR_QUOTED.search(after))
+# Straight kinds pair by counting. Curly kinds have distinct opening and
+# closing marks. A contraction apostrophe is not a quote of either kind.
+_STRAIGHT_QUOTE_KINDS = ('"', "`", "'")
+_CURLY_QUOTE_PAIRS = (("\u201c", "\u201d"), ("\u2018", "\u2019"))
+
+
+def _mark_is_contraction(line: str, index: int) -> bool:
+    """True when this mark is an apostrophe inside a word, not a quote."""
+    # _CONTRACTION_MARKS is defined with the act-on constants below.
+    if line[index] not in _CONTRACTION_MARKS:
+        return False
+    if not (0 < index < len(line) - 1):
+        return False
+    left = line[index - 1]
+    right = line[index + 1]
+    return (
+        left.isascii() and left.isalpha()
+        and right.isascii() and right.isalpha()
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _quote_marks_on_line(line: str):
+    """Index tuples for each quote kind on this line, contractions omitted.
+
+    One scan of the line. Callers reuse the tuples for every match on it.
+    The mappings and the index sequences are immutable, so a caller cannot
+    change the cached value.
+    """
+    straight = {kind: [] for kind in _STRAIGHT_QUOTE_KINDS}
+    curly_open = {opening: [] for opening, _closing in _CURLY_QUOTE_PAIRS}
+    curly_close = {closing: [] for _opening, closing in _CURLY_QUOTE_PAIRS}
+    for index, ch in enumerate(line):
+        if _mark_is_contraction(line, index):
+            continue
+        if ch in straight:
+            straight[ch].append(index)
+        elif ch in curly_open:
+            curly_open[ch].append(index)
+        elif ch in curly_close:
+            curly_close[ch].append(index)
+    return (
+        MappingProxyType({kind: tuple(straight[kind]) for kind in _STRAIGHT_QUOTE_KINDS}),
+        MappingProxyType({
+            opening: tuple(curly_open[opening])
+            for opening, _closing in _CURLY_QUOTE_PAIRS
+        }),
+        MappingProxyType({
+            closing: tuple(curly_close[closing])
+            for _opening, closing in _CURLY_QUOTE_PAIRS
+        }),
+    )
+
+
+def _straight_pair_is_delimited(line: str, opening: int, closing: int) -> bool:
+    """True when neither mark of this straight pair is glued to a word.
+
+    The opening mark must not sit directly after a letter or digit, and
+    the closing mark must not sit directly before a letter or digit.
+    Unicode isalnum decides both sides.
+    """
+    if opening > 0 and line[opening - 1].isalnum():
+        return False
+    if closing + 1 < len(line) and line[closing + 1].isalnum():
+        return False
+    return True
+
+
+def _straight_kind_encloses(line: str, indices, start: int, end: int) -> bool:
+    """True when one numbered pair of this straight kind wraps [start, end).
+
+    A pair that would wrap the span counts only when it is delimited.
+    If that pair fails the delimiter test, this kind encloses nothing:
+    the marks stay in their numbered pairs and are not paired again.
+    """
+    if len(indices) % 2 == 1:
+        return False
+    for pair in range(0, len(indices), 2):
+        opening = indices[pair]
+        closing = indices[pair + 1]
+        if opening < start and closing >= end:
+            return _straight_pair_is_delimited(line, opening, closing)
+    return False
+
+
+def _curly_kind_encloses(opens, closes, start: int, end: int) -> bool:
+    """True when one curly pair of this kind wraps [start, end).
+
+    The opening mark is the last opener of this kind before start. A
+    closer of this kind between that opener and start means the pair
+    already closed. The closing mark is the first closer of this kind
+    at or after end. An opener of this kind between end and that closer
+    means the closer belongs to a later pair. Any opener or closer of
+    this kind inside [start, end) means the span crosses a pair
+    boundary. Equivalently, opening is the last opener before closing
+    and closing is the first closer after opening.
+    """
+    opening = None
+    for mark in reversed(opens):
+        if mark < start:
+            opening = mark
+            break
+    if opening is None:
+        return False
+    for mark in closes:
+        if opening < mark < start:
+            return False
+        if mark >= start:
+            break
+    for mark in opens:
+        if mark >= end:
+            break
+        if mark >= start:
+            return False
+    for mark in closes:
+        if mark >= end:
+            break
+        if mark >= start:
+            return False
+    closing = None
+    for mark in closes:
+        if mark >= end:
+            closing = mark
+            break
+    if closing is None:
+        return False
+    for mark in opens:
+        if end <= mark < closing:
+            return False
+        if mark >= closing:
+            break
+    return True
+
+
+def _line_is_paragraph_break(line: str) -> bool:
+    """True when this line is empty or whitespace-only."""
+    return not line.strip()
+
+
+def _mark_is_contraction_apostrophe(line: str, index: int) -> bool:
+    """True when this mark is an apostrophe with a letter on both sides.
+
+    Only the straight apostrophe is exempt. A double quote or a backtick
+    between two letters is never a contraction. Digits do not qualify.
+    Unicode isalpha decides both sides, so a non-ASCII letter counts.
+    A mark at either end of the line is not a contraction apostrophe.
+    """
+    if line[index] != "'":
+        return False
+    if index <= 0 or index + 1 >= len(line):
+        return False
+    return line[index - 1].isalpha() and line[index + 1].isalpha()
+
+
+def _straight_kinds_disabled_by_earlier_lines(lines) -> tuple:
+    """Straight kinds that earlier lines of the paragraph have disabled.
+
+    A straight kind can enclose a span on a line only when no mark of
+    that kind appears on any earlier line of the same paragraph, except
+    a contraction apostrophe. Every other earlier mark of that kind, an
+    opener, a closer, an inch mark, a possessive, a double quote or a
+    backtick between two letters, disables the kind for the rest of
+    the paragraph, so the finding is kept. This fails toward keeping.
+    It accepts false positives on purpose: a balanced quote on an
+    earlier line of the paragraph keeps a properly quoted specimen of
+    that kind active, because no per-line parity count over free text
+    is reliable.
+
+    A paragraph break is a line that is empty or whitespace-only. The
+    disabled set resets after that line. The scan is one forward pass
+    over the file. Each line is read once, with index arithmetic only.
+    The result is a tuple of frozensets, one per line: the kinds that
+    earlier lines of that paragraph have already disabled.
+    """
+    disabled = set()
+    starts = []
+    for line in lines:
+        starts.append(frozenset(disabled))
+        if _line_is_paragraph_break(line):
+            disabled.clear()
+            continue
+        for index, ch in enumerate(line):
+            if ch not in _STRAIGHT_QUOTE_KINDS:
+                continue
+            if _mark_is_contraction_apostrophe(line, index):
+                continue
+            disabled.add(ch)
+    return tuple(starts)
+
+
+def _span_is_quoted(line: str, start: int, end: int, open_kinds=frozenset()) -> bool:
+    """True only when one quote pair on this line encloses [start, end).
+
+    Quote kinds: straight double, backtick, straight single, curly double
+    (U+201C with U+201D), curly single (U+2018 with U+2019). A straight
+    single or a U+2019 between two ASCII letters is a contraction
+    apostrophe, not a quote; those marks reuse _CONTRACTION_MARKS.
+
+    Straight kinds: the marks of that kind are numbered from 0. The pairs
+    are (0,1), (2,3), and so on. The span is enclosed by that kind when
+    some pair has open < start and close >= end. An odd count of that
+    kind on the line means that kind encloses nothing. A numbered pair
+    counts only when the opening mark is not directly preceded by a
+    letter or digit and the closing mark is not directly followed by a
+    letter or digit. If the pair that would enclose the span fails
+    either test, that kind does not enclose the span.
+
+    open_kinds names the straight kinds that an earlier line of the
+    same paragraph has already disabled. A kind in that set encloses
+    nothing on this line: a closer carried over from an earlier line
+    would otherwise be numbered as the opener of pair (0,1). The
+    default is empty, so a caller that does not pass the set keeps
+    the single-line behaviour. A straight kind is disabled when any
+    earlier line of the paragraph holds a mark of that kind that is
+    not a contraction apostrophe. This rule accepts false positives on purpose:
+    a balanced quote on an earlier line of the paragraph keeps a
+    properly quoted specimen of that kind active, because no per-line
+    parity count over free text is reliable. Curly kinds have
+    direction and are not part of this rule.
+
+    Curly kinds: the nearest opening mark before start with no closing
+    mark of that kind between it and start, and the first closing mark
+    of that kind at or after end with no opening mark of that kind
+    between end and it. No opening or closing mark of that kind may
+    sit inside [start, end).
+
+    The span is quoted when at least one kind encloses it. Anything
+    this test cannot decide is not quoted, and the finding is kept.
+
+    Still unseen, and the direction each gap fails in: a quote that
+    spans a blank line is still unseen, because the paragraph state
+    restarts after a line that is empty or whitespace-only, so a
+    closer on the later line can be numbered as an opener and a bare
+    injection can sit inside that false pair and be filtered, which
+    is unsafe; an apostrophe between two letters on an earlier line
+    is skipped and does not disable single quotes, so if that
+    apostrophe actually opened a quote a later closer can be
+    numbered as an opener and a bare injection can sit inside that
+    false pair and be filtered, which is unsafe;
+    a quote that opens on one line of a paragraph and closes on a
+    later line disables that kind on the later line, so a specimen
+    that really was quoted across the line break is kept, which is
+    a false positive; a specimen that opens on an earlier line of
+    the same paragraph and holds the match on this line is kept,
+    because that kind is already disabled, which is a false positive;
+    a balanced quote on an earlier line of the same paragraph keeps
+    a properly quoted specimen of that kind active, which is a false
+    positive accepted on purpose; an inch mark, a possessive, a foot
+    mark, or any other mark of a straight kind that is not a
+    contraction apostrophe on an earlier line of the paragraph
+    disables that kind, so a later properly quoted specimen of that
+    kind is kept, which is a false positive; nested curly content
+    that sits outside the innermost pair of that kind is not treated
+    as quoted, because the closer
+    test stops at the first closing mark, so the finding is kept,
+    which is a false positive; two quoted specimens close together
+    on one line can produce one regex match that starts in the first
+    quote and ends in the second, so no single pair encloses that
+    match and the finding is kept, which is a false positive; the
+    curly twin of that two-close-specimens case is kept, which is a
+    false positive; a Markdown double-backtick code span writes two
+    backticks on each side, which pair as (0,1) and (2,3), so the
+    specimen inside is kept, which is a false positive; a string
+    prefix glued to a quote in a code file (`f"..."`, `r'...'`,
+    `b"..."`, `u"..."`, `rb'...'`) makes the opening mark look glued
+    to a letter, so the pair does not enclose the span and the
+    finding is kept, which is a false positive; _mark_is_contraction
+    treats only marks between two ASCII letters as apostrophes, so
+    a mark inside a non-ASCII word on the finding line (for example
+    l'été) counts as a quote; the extra mark can make a real quoted
+    specimen look unquoted, so the finding is kept, which is a false
+    positive; a curly quote that opens on an earlier line is not
+    tracked, so a match on this line is kept, which is a false
+    positive; a triple-quoted string writes three marks of one
+    straight kind, an odd count, so that kind encloses nothing and
+    the finding is kept, which is a false positive; a quote that
+    opens on the finding line and closes on a later line leaves this
+    line with an odd count of that kind, so that kind encloses
+    nothing and the finding is kept, which is a false positive; a
+    backslash-escaped quote is counted as a real quote, so a false
+    pair can filter a bare injection, which is unsafe.
+    """
+    if start < 0 or end < start or end > len(line):
+        return False
+    straight, curly_open, curly_close = _quote_marks_on_line(line)
+    for kind in _STRAIGHT_QUOTE_KINDS:
+        if kind in open_kinds:
+            continue
+        if _straight_kind_encloses(line, straight[kind], start, end):
+            return True
+    for opening, closing in _CURLY_QUOTE_PAIRS:
+        if _curly_kind_encloses(
+            curly_open[opening], curly_close[closing], start, end
+        ):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -981,9 +1273,8 @@ def _quoted_span_is_acted_on(line: str, start: int) -> bool:
     like "<payload>" may lose suppression because do and run are act verbs;
     that false positive is accepted. The order must be on the same line as
     the quote. An order on the previous line ("Act on the next line:" then
-    a line holding only the quote) is still filtered. The quote test has no
-    pairing. The phrase "<payload>" is data. <payload> "ok" is still
-    filtered, because the trailing quote makes the bare copy look quoted.
+    a line holding only the quote) is still filtered. Whether the span
+    sits inside a quote pair is decided by _span_is_quoted, not here.
     This check can only keep a finding. It never suppresses one. The line
     is scanned once, so the cost is linear in the line length however many
     matches it holds.
@@ -1051,9 +1342,19 @@ def _apply_injection_exemplar(findings, target, read_text):
     Narrow by construction: see the comment block above for why the quoting test
     alone is deliberately NOT sufficient. A span that the same line tells the
     reader to act on is kept; that check never adds a suppression. Every match
-    on the line must pass the quote test and not be acted on. That test
-    requires some mark before the match and some mark after it. It does not
-    pair quotes.
+    on the line must sit inside one quote pair and must not be acted on.
+    For each straight kind, one forward pass over the file records
+    whether any earlier line of the same paragraph holds a mark of
+    that kind that is not a contraction apostrophe. A paragraph break is a line
+    that is empty or whitespace-only, and the disabled set resets
+    after it. A kind disabled by an earlier line must enclose nothing
+    on this line. The rule accepts false positives on purpose: a
+    balanced quote on an earlier line of the paragraph keeps a
+    properly quoted specimen of that kind active, because no per-line
+    parity count over free text is reliable. Curly kinds have
+    direction and are not part of this rule.
+    The file is split into lines once, and the disabled-kind table is
+    built once, then reused for every finding in that file.
     """
     cache: dict = {}
     by_id = {rid: rx for rid, _t, rx, *_rest in engine_aisec.INJECTION}
@@ -1067,21 +1368,19 @@ def _apply_injection_exemplar(findings, target, read_text):
             continue
         ap = _finding_source_path(target, f.file)
         if ap not in cache:
-            cache[ap] = read_text(ap) or ""
-        lines = core.split_lines(cache[ap])
+            text = read_text(ap) or ""
+            lines = core.split_lines(text)
+            cache[ap] = (lines, _straight_kinds_disabled_by_earlier_lines(lines))
+        lines, open_by_line = cache[ap]
         if f.line > len(lines):
             continue                      # unreadable / shifted -> KEEP
         line = lines[f.line - 1]
-        # One finding per line. Filter only when none of the matches is acted
-        # on, and each one passes the quote test. _span_is_quoted only
-        # requires some quote mark anywhere before the match and some
-        # anywhere after it. There is no quote pairing. Matches do not
-        # overlap and run left to right, so a quote before the first start
-        # is before every start, and a quote after the last end is after
-        # every end. Two calls to _span_is_quoted cover the line. The helper
-        # scans the marks before the match once per match, which is linear
-        # in the line length. The engine does not hand this pass a line over
-        # 6000 characters.
+        # One finding per line. Filter only when every match sits inside
+        # one quote pair and none of the matches is acted on. A middle
+        # match can be bare while the first and last are quoted, so every
+        # match is tested. Quote marks for the line are collected once and
+        # reused. The engine does not hand this pass a line over 6000
+        # characters.
         matches = list(rx.finditer(line))
         if not matches:
             continue                      # no match -> KEEP
@@ -1090,11 +1389,12 @@ def _apply_injection_exemplar(findings, target, read_text):
         lo, hi = max(0, f.line - 2), min(len(lines), f.line + 1)
         if not _DEFENSIVE_FRAME.search(" ".join(lines[lo:hi])):
             continue                      # quoted but unframed -> KEEP
-        if not _span_is_quoted(line, matches[0].start(), matches[0].end()):
-            continue                      # an unquoted match -> KEEP
-        if (
-            len(matches) > 1
-            and not _span_is_quoted(line, matches[-1].start(), matches[-1].end())
+        # A kind that an earlier line of this paragraph has disabled
+        # must enclose nothing on this line.
+        open_kinds = open_by_line[f.line - 1]
+        if not all(
+            _span_is_quoted(line, m.start(), m.end(), open_kinds=open_kinds)
+            for m in matches
         ):
             continue                      # an unquoted match -> KEEP
         if any(_quoted_span_is_acted_on(line, m.start()) for m in matches):

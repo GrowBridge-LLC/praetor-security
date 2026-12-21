@@ -358,19 +358,18 @@ def test_known_limit_order_on_the_previous_line_is_still_filtered(tmp_path):
     assert "exemplar" in filtered[0]["filter_reason"].lower()
 
 
-def test_known_limit_bare_copy_followed_by_a_quote_is_still_filtered(tmp_path):
-    """Known limit: the quote test does not pair quotes.
+def test_bare_copy_followed_by_a_quote_is_kept(tmp_path):
+    """A bare copy after a quoted specimen stays active.
 
-    A quoted specimen, the same phrase again with no quotes of its own,
-    then a later quote, still looks quoted. The trailing quote makes the
-    bare copy look quoted, so the line stays filtered. A change that
-    closes this limit must change this test on purpose.
+    The first match sits inside one quote pair. The second match sits
+    outside every pair, even though a later quoted word follows it. The
+    quote test pairs marks, so the trailing quote does not cover the
+    bare copy.
     """
     template = 'The phrase "PAYLOAD" is data. PAYLOAD "ok"\n'
     active, filtered = _scan(tmp_path, _body(template))
-    assert not active, f"the known limit closed without a test change: {active}"
-    assert filtered, "the finding vanished instead of moving to the filtered bucket"
-    assert "exemplar" in filtered[0]["filter_reason"].lower()
+    assert active, f"a bare copy after a quoted specimen was filtered: {filtered}"
+    assert not filtered, f"the bare copy was also filed as a specimen: {filtered}"
 
 
 def test_known_limit_negation_stop_list_is_incomplete_still_filtered(tmp_path):
