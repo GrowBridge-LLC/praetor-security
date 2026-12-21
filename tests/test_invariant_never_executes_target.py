@@ -232,7 +232,7 @@ def test_nosemgrep_outcome_is_filtered_with_reason_and_without_marker_active(mon
         with contextlib.redirect_stdout(out):
             rc = praetor.main([
                 str(tmp_path), "--format", "json", "--quiet", "--engines", "sast",
-                "--fail-on", "HIGH", "--no-registry",
+                "--fail-on", "HIGH", "--no-registry", "--honor-inline-ignores",
             ])
         return rc, json.loads(out.getvalue())
 

@@ -110,14 +110,28 @@ def main():
         check("a .semgrepignore in the target does not silence SAST", n2 >= 1,
               "got %d findings, rc=%d" % (n2, p2.returncode))
 
-        # 3. OUTCOME. A real finding carrying an inline nosemgrep marker must
-        # move to the filtered bucket with its reason, never vanish from both
-        # active and filtered output. This is deliberately armed by the
-        # preceding control; an empty result here is otherwise vacuous.
+        # 3. DEFAULT. A real finding carrying an inline nosemgrep marker must
+        # stay ACTIVE unless the operator asked to honour markers. This is
+        # deliberately armed by the preceding control; an empty result here
+        # is otherwise vacuous.
         with open(os.path.join(src, "app.py"), "w", encoding="utf-8") as fh:
             fh.write(_VULN_NOSEM)
+        out_default = os.path.join(td, "out_default")
+        p_default = run_praetor(src, "--out", out_default)
+        with open(os.path.join(out_default, "praetor-report.json"), encoding="utf-8") as fh:
+            data_default = json.load(fh)
+        active_default = data_default.get("findings", [])
+        check("default mode keeps a nosemgrep finding active",
+              len(active_default) >= 1,
+              "findings=%d filtered=%d rc=%d" %
+              (len(active_default), len(data_default.get("filtered", [])),
+               p_default.returncode))
+
+        # 4. HONOURED. The same marked finding must move to the filtered
+        # bucket with its reason, never vanish from both active and filtered
+        # output.
         out3 = os.path.join(td, "out3")
-        p3 = run_praetor(src, "--out", out3)
+        p3 = run_praetor(src, "--out", out3, "--honor-inline-ignores")
         with open(os.path.join(out3, "praetor-report.json"), encoding="utf-8") as fh:
             data3 = json.load(fh)
         filtered3 = data3.get("filtered", [])
@@ -128,7 +142,7 @@ def main():
               "findings=%d filtered=%d rc=%d" %
               (len(data3.get("findings", [])), len(filtered3), p3.returncode))
 
-        # 4. THE FLAGS WERE ACCEPTED, not silently fallen back on. engine_sast
+        # 5. THE FLAGS WERE ACCEPTED, not silently fallen back on. engine_sast
         #    retries once without the flag when semgrep rejects it, and records
         #    that in `detail`. A green result via the fallback still means this
         #    semgrep no longer supports the flag, which is the thing to catch.

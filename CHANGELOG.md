@@ -10,6 +10,42 @@ Because PRAETOR is a security scanner, entries say what a change means for
 **detection** — a bug here is not a broken feature, it is a scanner reporting
 "nothing found" while something is there.
 
+## Unreleased
+
+### Changed — BREAKING: inline ignore markers need `--honor-inline-ignores`
+
+A comment on a flagged line that holds `nosec`, `nosemgrep`, `praetor:ignore`
+or `praetor-ignore` used to move the finding to FILTERED on every scan. The
+scanned tree is often not owned by the operator — a downloaded package, a pull
+request from a stranger, an agent skill — and that tree writes its own
+comments. One marker could hide a real finding, and `--fail-on` then exited 0.
+
+Markers now filter only when the operator passes `--honor-inline-ignores`.
+Without the flag the finding stays active, unchanged. In both modes the JSON
+report carries `meta.inline_ignores` (`honored`, `marker_findings`), and the
+text report names the count when it is greater than zero. `marker_findings`
+counts raw findings before de-duplication. Use the flag only on a tree you
+own. `schema_version` is now `5.1` because that key was added.
+
+If Semgrep rejects `--disable-nosem`, Semgrep itself drops every finding on a
+`nosemgrep` line. A default scan is then an engine malfunction: the SAST
+engine reports `error`, and the process exits 3 even with no `--fail-on`,
+unless `--allow-degraded` is given. With `--honor-inline-ignores` the previous
+retry behaviour is unchanged.
+
+`.pre-commit-hooks.yaml` users who rely on `# nosec` / `nosemgrep` /
+`praetor:ignore` in their own repository should add `--honor-inline-ignores`
+to `args:`.
+
+The GitHub Action input `honor-inline-ignores` defaults to `"false"` and
+passes `--honor-inline-ignores` only when set to `"true"`. A pull-request
+author controls those comments, so keep the input off for untrusted pull
+requests. The flag needs a PRAETOR release that has it (the first release
+after 1.1.1), or `praetor-version: ""` with a `praetor-ref` at or after this
+commit. With the default 1.1.1 pin, markers are ALWAYS honoured whatever this
+input says, and setting it to `"true"` makes the run fail with an
+unrecognized argument.
+
 ## 1.1.1 — correct PyPI installation documentation
 
 ### Fixed — the published package said it was not published

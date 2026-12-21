@@ -65,6 +65,18 @@ inputs:
     description: Python version to run PRAETOR under.
     required: false
     default: "3.14"
+  honor-inline-ignores:
+    description: >-
+      Pass --honor-inline-ignores so the scanned tree's own nosec / nosemgrep /
+      praetor:ignore comments filter findings. A pull-request author controls
+      those comments, so keep this off for untrusted pull requests.
+      The flag needs a PRAETOR release that has it (the first release after
+      1.1.1), or praetor-version: "" with a praetor-ref at or after this
+      commit. With the default 1.1.1 pin, markers are ALWAYS honoured whatever
+      this input says, and setting it to "true" makes the run fail with an
+      unrecognized argument.
+    required: false
+    default: "false"
 
 outputs:
   exit-code:
@@ -132,6 +144,9 @@ runs:
         fi
         if [ "${{ inputs.allow-degraded }}" = "true" ]; then
           args+=(--allow-degraded)
+        fi
+        if [ "${{ inputs.honor-inline-ignores }}" = "true" ]; then
+          args+=(--honor-inline-ignores)
         fi
         if [ -n "${{ inputs.exclude }}" ]; then
           # accept comma- or newline-separated, forward each as its own --exclude
