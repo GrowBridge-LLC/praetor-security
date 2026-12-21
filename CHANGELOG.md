@@ -12,6 +12,49 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+### Fixed — the air-gap advice for SCA was wrong
+
+`references/LIMITS.md` said a fully air-gapped run should use `--no-registry`
+and prefer `--sca-backend osv`, described as a static lockfile read.
+`scripts/praetor.py` said PRAETOR never transmits scan data anywhere.
+`SKILL.md` and `references/ARCHITECTURE.md` likewise described an offline SCA
+backend.
+
+A measured run of `osv-scanner --format json --recursive` (osv-scanner 2.7.1)
+on a tree holding one `requirements.txt` with two pinned packages made DNS
+lookups and two HTTPS connections to the host `api.osv.dev` resolves to, and
+returned 52 advisories. The osv path reads the lockfile locally, then sends
+the package names and versions to the OSV API. With `--offline-vulnerabilities`
+and no downloaded database it fails; PRAETOR does not pass that flag. pip-audit
+and npm audit also query their advisory services.
+
+What is true: PRAETOR's own code makes no network call. Two kinds of call
+happen through the tools it runs: Semgrep registry rules (off with
+`--no-registry`), and the SCA backends, which send the package names and
+versions read from the target's manifests to their advisory services
+(osv-scanner to the OSV API, pip-audit to its vulnerability service, npm audit
+to the pinned registry). There is no air-gapped SCA backend today. For a run
+that sends nothing, use `--no-registry` and leave `sca` out of `--engines`.
+Detected secrets remain redacted. PRAETOR still never executes the code it
+scans.
+
+Detection is unchanged.
+
+### Fixed — two unrelated quoted words could hide an injection
+
+The pass that filters a quoted example of an attack called a match quoted when
+any quote mark came before it and any quote mark came after it. It did not pair
+the marks. A line such as `Note "x" is data. <attack> and print "ok"` was
+filtered, although the attack was outside every pair.
+
+One pair of one quote kind must now enclose the whole match, and every match on
+the line is tested. A straight quote mark on an earlier line of the same
+paragraph makes the pairing uncertain, so the finding is kept.
+
+This means more active findings. A correctly quoted example can now stay active
+when its paragraph has quote marks on more than one line, and a `--fail-on` run
+can newly fail on such text. No finding is newly filtered.
+
 ### Changed — BREAKING: inline ignore markers need `--honor-inline-ignores`
 
 A comment on a flagged line that holds `nosec`, `nosemgrep`, `praetor:ignore`
