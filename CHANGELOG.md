@@ -10,6 +10,44 @@ Because PRAETOR is a security scanner, entries say what a change means for
 **detection** — a bug here is not a broken feature, it is a scanner reporting
 "nothing found" while something is there.
 
+## Unreleased
+
+### Fixed — a long line no longer hides an injection or exfil match
+
+aisec skipped every line longer than 6000 characters in the homoglyph pass,
+the decoded-payload pass, and the INJECTION / EXFIL regex loop. The only
+disclosure said the lines "were skipped by homoglyph scanning". A phrase
+padded onto one long line therefore produced no HIGH finding.
+
+INJECTION and EXFIL now run over those lines in overlapping windows, on
+the line and on a copy in which every run of whitespace is one space. A
+finding reports the real line number, and one rule fires at most once per
+line, including when the same rule matches both the line and the copy.
+Homoglyph scanning and the decoded-payload pass still skip the long
+line; `aisec-long-line-skip` now names those two skips, names the
+1024-character overlap, and states that a match whose span is still
+longer than the overlap after whitespace is collapsed can be missed.
+`markdown-image-exfil` is also checked on the whole long line by a
+linear walk of `](` + `http(s)://` anchors. The URL runs to the first
+whitespace or `)`, and the check looks at every `?` and every keyword
+occurrence, including overlapping ones, in the bounded tail of that
+URL, so a later `?`, a long query, or a keyword that starts inside
+another can no longer hide that HIGH finding. Keyword starts are found
+on the original characters with the same IGNORECASE list as the regex,
+and every distance is measured on that original string. The bounded tail
+is 513 characters: 200 after the keyword, the longest keyword, 300
+between `?` and the keyword, and the `?` itself. A keyword after
+the `)` does not count. Anchors whose URL ends at a terminator already
+examined are skipped, so nested anchors inside one closed URL do not
+repeat the tail work. The remaining unbounded spans are listed in
+`references/LIMITS.md`.
+Python `re` treats a window's end as the end of the string, so `\b`,
+`$` and `\Z` can match at a window edge; that only adds findings.
+Line-oriented suppression passes keep a finding whose line is longer
+than the aisec cap, without examining that line. Length is not a
+reason to suppress. An inline marker on a line over the cap no longer
+filters a finding from any engine; that only adds findings.
+
 ## 1.1.1 — correct PyPI installation documentation
 
 ### Fixed — the published package said it was not published

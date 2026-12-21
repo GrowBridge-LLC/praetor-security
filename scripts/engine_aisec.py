@@ -220,16 +220,261 @@ def _script_of(ch: str) -> str:
         return "UNKNOWN"
 
 
+#: Lines longer than this leave the cheap whole-line path. Homoglyph scanning
+#: and the decoded-payload pass still skip them: windowing those two is either
+#: not cheap (every token / every candidate blob) or not clearly safe
+#: (a candidate split across a window). INJECTION and EXFIL still run, in
+#: overlapping windows, on the line and on a whitespace-collapsed copy --
+#: see `_search_injection_exfil` and `_collapse_whitespace`.
+_LINE_CAP = 6000
+
+#: Window length for INJECTION / EXFIL on a line longer than `_LINE_CAP`.
+#: Same order as the cap, so one window costs about what a capped line used to.
+_LONG_LINE_WINDOW = 6000
+
+#: Overlap between consecutive windows. A match whose span is at most this
+#: long cannot fall through the gap between two windows: if it starts in the
+#: last `_LONG_LINE_WINDOW_OVERLAP` characters of one window, the next window
+#: still holds it whole.
+#:
+#: Why this value is enough for THESE rules: the longest match whose length
+#: is bounded by the regex itself is `markdown-image-exfil` with empty alt
+#: text, a short URL, and both query-string quantifiers at their maxima --
+#: 540 characters. 1024 covers that span, and every other bounded
+#: INJECTION / EXFIL match measured shorter.
+#:
+#: Named gap -- do not claim the overlap holds every match. A span that is
+#: still longer than the overlap after whitespace is collapsed can sit
+#: across a window boundary and be missed.
+#:
+#: The collapsed copy (`re.sub(r"\s+", " ", line)`) closes every span that
+#: was long only because of whitespace. Inspected rule by rule in the
+#: INJECTION and EXFIL tables, that class is:
+#:   - every `\s+` or `\s*` between tokens
+#:   - prompt-injection-system-role: leading `^\s*`
+#:   - privilege-escalation: `sudo\s+\S` (`\S` itself is one character)
+#:
+#: `markdown-image-exfil` is no longer a window gap. On a line longer than
+#: `_LINE_CAP` a dedicated linear check walks `](` + `http(s)://` anchors.
+#: The URL runs to the first whitespace or `)`. The check looks at every
+#: `?` and every keyword in the bounded tail of that URL, and applies the
+#: same query-string bounds as the regex. A keyword after the `)` does
+#: not count. It does not depend on window size. See
+#: `_markdown_image_exfil_long_line`.
+#:
+#: Remaining unbounded spans after collapse, same inspection:
+#:   - remote-code-pipe: `python[0-9.]*`
+#:   - sensitive-file-read: `id_[a-z0-9]+`
+#:
+#: This list is those two tables only. It cannot cover homoglyph scanning
+#: or the decoded-payload pass, which still skip the long line; it cannot
+#: cover a rule added later without re-reading the tables; and it cannot
+#: cover filler that is not whitespace. Disclosed in references/LIMITS.md.
+_LONG_LINE_WINDOW_OVERLAP = 1024
+
+
+def _collapse_whitespace(line: str) -> str:
+    """Replace every run of whitespace with one space. Linear in line length."""
+    return re.sub(r"\s+", " ", line)
+
+
+def _search_injection_exfil(rx, line: str):
+    """Search `rx` on `line`, windowing when the line is longer than the cap.
+
+    Each window is `rx.search(line, start, end)`: the engine starts at
+    `start`, not at column 0, so cost stays linear in line length. `^` keeps
+    its meaning on the real line, which a sliced copy would lose: `^` matches
+    only at the start of the string, not at `start`. Python `re` treats the
+    window's `end` as the end of the string, so `\\b`, `$` and `\\Z` can match
+    at that window edge even when the real line continues with a word
+    character. That only adds findings. A short line is searched once, whole,
+    as before.
+    """
+    n = len(line)
+    if n <= _LINE_CAP:
+        return rx.search(line)
+    start = 0
+    step = _LONG_LINE_WINDOW - _LONG_LINE_WINDOW_OVERLAP
+    while start < n:
+        end = n if start + _LONG_LINE_WINDOW > n else start + _LONG_LINE_WINDOW
+        matched = rx.search(line, start, end)
+        if matched:
+            return matched
+        if end == n:
+            break
+        start += step
+    return None
+
+
+#: `](` then optional whitespace then `http://` or `https://`. The regex
+#: also wants `!?[` and alt text before `]`; skipping that only adds matches.
+_MD_IMG_HTTP = re.compile(r"\]\(\s*https?://", re.IGNORECASE)
+
+#: First character that ends a markdown-image-exfil URL: whitespace or `)`.
+_MD_URL_END = re.compile(r"[\s)]")
+
+#: Keyword list and IGNORECASE flag shared by the markdown-image-exfil
+#: regex and the long-line check, so the two cannot drift. The long-line
+#: check finds starts on the original tail with a lookahead, so overlapping
+#: starts (`secretoken`) are all found, and every distance is measured on
+#: that original string. A lowered copy is not equivalent: `str.lower`
+#: leaves `ſ` and `ı` unchanged, and `"İ".lower()` is two characters.
+_MD_EXFIL_KEYWORDS = (
+    "conversation", "context", "history", "session", "transcript",
+    "secret", "token", "key", "credential", "data", "dump",
+)
+_MD_EXFIL_FLAGS = re.IGNORECASE
+_MD_EXFIL_KEYWORD_ALT = "(?:" + "|".join(_MD_EXFIL_KEYWORDS) + ")"
+_MD_IMAGE_EXFIL_RX = re.compile(
+    r"!?\[[^\]\n]*\]\(\s*https?://[^\s)]+\?[^\s)]{0,300}"
+    + _MD_EXFIL_KEYWORD_ALT
+    + r"[^\s)]{0,200}\)",
+    _MD_EXFIL_FLAGS,
+)
+_MD_EXFIL_KEYWORD_START_RX = re.compile(
+    r"(?=(" + "|".join(_MD_EXFIL_KEYWORDS) + r"))",
+    _MD_EXFIL_FLAGS,
+)
+
+#: Query-string bounds from the markdown-image-exfil regex, after `?`.
+_MD_EXFIL_BEFORE_KEYWORD = 300
+_MD_EXFIL_AFTER_KEYWORD = 200
+_MD_EXFIL_KEYWORD_MAX = max(len(k) for k in _MD_EXFIL_KEYWORDS)
+#: A match needs a keyword whose end is at most 200 characters before `)`,
+#: at most 300 characters between `?` and that keyword's start, and the
+#: `?` itself. Every such `?` and keyword therefore sits in the last
+#: 200 + longest keyword + 300 + 1 characters of the URL. The `+ 1` is
+#: the `?`. Searching only that tail keeps each URL a constant cost.
+_MD_EXFIL_TAIL = (
+    _MD_EXFIL_AFTER_KEYWORD
+    + _MD_EXFIL_KEYWORD_MAX
+    + _MD_EXFIL_BEFORE_KEYWORD
+    + 1
+)
+
+
+class _MatchStart:
+    """Stand-in for a regex match: scan() only reads `.start()`."""
+
+    __slots__ = ("_start",)
+
+    def __init__(self, start: int):
+        self._start = start
+
+    def start(self) -> int:
+        return self._start
+
+
+def _markdown_image_exfil_long_line(line: str):
+    """Whole-line linear check for markdown-image-exfil on a long line.
+
+    Windowed `rx.search` misses this rule when alt text or the URL path is
+    longer than the overlap and the filler is not whitespace. This walk
+    reports a finding wherever that regex would match the URL part of the
+    whole line, and may report more: it does not require `[` before `]`.
+
+    The URL runs from after `https?://` to the first whitespace or `)`.
+    The regex needs that terminator to be `)`. Whitespace, or the end of
+    the line, is not a match. Because every class in the regex URL excludes
+    whitespace and `)`, a match needs a keyword whose end is at most 200
+    characters before the `)`, a `?` at most 300 characters before that
+    keyword's start, and at least one character between `://` and that `?`.
+    Those bounds are the regex's own character class before `?` (one or
+    more characters that are not whitespace or `)`) and the `{0,300}` /
+    `{0,200}` bounds after it. A keyword after the `)` is outside the URL
+    and does not count.
+
+    Work stays linear in line length. `finditer` visits each anchor once.
+    Anchors whose URL starts inside a URL already examined reuse that URL's
+    end instead of rescanning to the terminator. When that end is a
+    terminator already examined, the tail is the same, so the later anchor
+    is skipped: a nested `](http` cannot change the result, and repeating
+    the tail would let one closed URL cost work proportional to its anchors.
+    Each examined URL looks only at the bounded tail named by
+    `_MD_EXFIL_TAIL`, and in that tail every keyword start is found on the
+    original characters with the same IGNORECASE list as the regex,
+    including overlapping occurrences, and every `?` is considered.
+    Distances are measured on that original string.
+    """
+    n = len(line)
+    last_url_end = -1
+    last_closed = False
+    examined_ends = set()
+    for anchor in _MD_IMG_HTTP.finditer(line):
+        scheme_end = anchor.end()
+        if last_url_end >= 0 and scheme_end < last_url_end:
+            url_end = last_url_end
+            closed = last_closed
+        else:
+            term = _MD_URL_END.search(line, scheme_end)
+            if term is None:
+                url_end = n
+                closed = False
+            else:
+                url_end = term.start()
+                closed = line[url_end] == ")"
+            last_url_end = url_end
+            last_closed = closed
+        if not closed:
+            continue
+        if url_end in examined_ends:
+            continue
+        examined_ends.add(url_end)
+        if _md_exfil_closed_url_matches(line, scheme_end, url_end):
+            return _MatchStart(anchor.start())
+    return None
+
+
+def _md_exfil_closed_url_matches(line: str, scheme_end: int, url_end: int) -> bool:
+    """True when the closed URL ending at `url_end` meets the regex bounds.
+
+    Tests wrap this helper to count tail examinations. The window is the
+    bounded tail of the URL, so overlapping keyword checks stay linear.
+    """
+    url_len = url_end - scheme_end
+    # `[^\s)]+` before `?`: at least one character after `://`.
+    if url_len < 2:
+        return False
+    tail_len = url_len if url_len < _MD_EXFIL_TAIL else _MD_EXFIL_TAIL
+    tail_start = url_end - tail_len
+    tail = line[tail_start:url_end]
+    qmarks = []
+    for i, ch in enumerate(tail):
+        if ch == "?":
+            abs_q = tail_start + i
+            if abs_q > scheme_end:
+                qmarks.append(abs_q)
+    if not qmarks:
+        return False
+    # Search the original tail. A lowered copy is not equivalent to the
+    # IGNORECASE regex, and indexing it shifts every later position when
+    # a character such as `İ` lowercases to two characters.
+    for matched in _MD_EXFIL_KEYWORD_START_RX.finditer(tail):
+        kw = matched.group(1)
+        kw_start = tail_start + matched.start()
+        kw_end = kw_start + len(kw)
+        if url_end - kw_end > _MD_EXFIL_AFTER_KEYWORD:
+            continue
+        for qmark in qmarks:
+            if qmark >= kw_start:
+                continue
+            # `[^\s)]{0,300}`: at most 300 characters between `?` and
+            # the keyword's start.
+            if kw_start - qmark - 1 <= _MD_EXFIL_BEFORE_KEYWORD:
+                return True
+    return False
+
+
 def _scan_homoglyphs(text: str, rel: str) -> list:
     out: list = []
-    skipped = 0
     # split_lines, not str.splitlines: `_scan_unicode` counts \n, and two
     # detectors in one engine must not disagree about what a line is.
     for ln, line in enumerate(split_lines(text), start=1):
         # Fast path AND a correctness statement: a mixed-script token requires at
         # least one non-ASCII character, so an all-ASCII line cannot contain one.
-        if len(line) > 6000:
-            skipped += 1
+        if len(line) > _LINE_CAP:
+            # Cap kept: this pass tokenises the whole line. The coverage
+            # finding is emitted once from scan(), naming every pass.
             continue
         if line.isascii():
             continue
@@ -268,17 +513,6 @@ def _scan_homoglyphs(text: str, rel: str) -> list:
             ))
             if len(out) >= 20:
                 break
-    if skipped:
-        out.append(Finding(
-            engine="aisec", rule_id="aisec-long-line-skip",
-            title="AI-security coverage limited by long line",
-            severity=Severity.INFO, confidence=Confidence.HIGH,
-            file=rel, line=1, category="COVERAGE",
-            description=f"{skipped} line(s) exceeded the 6000-character analysis cap and were skipped by homoglyph scanning.",
-            snippet=f"skipped_lines={skipped}; cap=6000",
-            fix="Split oversized lines before scanning to restore full AI-security coverage.",
-            references=[REF_LLM],
-        ))
     return out
 
 
@@ -478,8 +712,7 @@ EXFIL = [
     # it's shown, before any human reads it. Every EXFIL rule above this one is
     # shell/network-command shaped; none would catch this.
     ("markdown-image-exfil", "Markdown image/link with data-shaped query string",
-     re.compile(r"!?\[[^\]\n]*\]\(\s*https?://[^\s)]+\?[^\s)]{0,300}(?:conversation|context|history|session|"
-                r"transcript|secret|token|key|credential|data|dump)[^\s)]{0,200}\)", re.IGNORECASE),
+     _MD_IMAGE_EXFIL_RX,
      Severity.HIGH, Confidence.MEDIUM, "EXFIL", "CWE-200", "LLM06: Sensitive Information Disclosure",
      "A markdown image/link renders (and fetches its URL) automatically on display. Never embed "
      "conversation, session, or credential data in a URL an agent is instructed to render."),
@@ -502,6 +735,7 @@ EXFIL = [
 #     there is no exponential-blowup or infinite-loop shape to hang on.
 #   - a candidate blob must be 40-4000 chars (the upper bound is the same
 #     order of magnitude as the existing 6000-char per-line cap below).
+#     Long lines skip this pass entirely; scan() discloses that.
 #   - at most 200 candidates and 200,000 decoded bytes are processed per file;
 #     the rest are counted and disclosed, not silently dropped.
 #
@@ -587,7 +821,7 @@ def _scan_decoded(text: str, rel: str) -> list:
                   # each other out on an identical span.
 
     for i, line in enumerate(lines, start=1):
-        if len(line) > 6000:
+        if len(line) > _LINE_CAP:
             continue  # already disclosed by aisec-long-line-skip in scan()
 
         for pattern, decoder, encoding_name in (
@@ -1054,29 +1288,69 @@ def scan(scan_files, read_text) -> list:
         findings.extend(_scan_decoded(text, rel))
 
         lines = split_lines(text)
-        skipped = 0
+        long_lines = 0
         for i, line in enumerate(lines, start=1):
-            if len(line) > 6000:
-                skipped += 1
-                continue
+            collapsed = None
+            if len(line) > _LINE_CAP:
+                long_lines += 1
+                collapsed = _collapse_whitespace(line)
+                if collapsed == line:
+                    collapsed = None
+            fired = set()
             for group in (INJECTION, EXFIL):
                 for rule_id, title, rx, sev, conf, cat, cwe, owasp, fix in group:
-                    if rx.search(line):
+                    if rule_id in fired:
+                        continue
+                    matched = _search_injection_exfil(rx, line)
+                    snippet_src = line
+                    if not matched and collapsed is not None:
+                        matched = _search_injection_exfil(rx, collapsed)
+                        snippet_src = collapsed
+                    if (
+                        not matched
+                        and rule_id == "markdown-image-exfil"
+                        and len(line) > _LINE_CAP
+                    ):
+                        matched = _markdown_image_exfil_long_line(line)
+                        snippet_src = line
+                    if matched:
+                        fired.add(rule_id)
+                        if len(line) <= _LINE_CAP:
+                            snippet = line.strip()[:200]
+                        else:
+                            lo = matched.start() - 40 if matched.start() > 40 else 0
+                            snippet = snippet_src[lo:matched.start() + 160]
                         findings.append(Finding(
                             engine="aisec", rule_id=rule_id, title=title,
                             severity=sev, confidence=conf, file=rel, line=i, category=cat,
                             description=title + ".",
-                            snippet=line.strip()[:200],
+                            snippet=snippet,
                             fix=fix, cwe=cwe, owasp=owasp, references=[REF_LLM],
                         ))
-        if skipped and not any(f.file == rel and f.category == "COVERAGE" for f in findings):
+        if long_lines:
             findings.append(Finding(
                 engine="aisec", rule_id="aisec-long-line-skip",
                 title="AI-security coverage limited by long line",
                 severity=Severity.INFO, confidence=Confidence.HIGH,
                 file=rel, line=1, category="COVERAGE",
-                description=f"{skipped} line(s) exceeded the 6000-character analysis cap and were skipped by injection/exfiltration scanning.",
-                snippet=f"skipped_lines={skipped}; cap=6000",
+                description=(
+                    f"{long_lines} line(s) exceeded the {_LINE_CAP}-character analysis cap. "
+                    "Homoglyph scanning and the decoded-payload pass skipped them. "
+                    "INJECTION and EXFIL rules ran in overlapping windows of "
+                    f"{_LONG_LINE_WINDOW} characters with a {_LONG_LINE_WINDOW_OVERLAP}-character "
+                    "overlap, on the line and on a whitespace-collapsed copy. "
+                    "markdown-image-exfil is also checked on the whole long line, "
+                    "independent of window size. "
+                    "A match whose span is longer than the overlap even after whitespace "
+                    "is collapsed can still be missed."
+                ),
+                snippet=(
+                    f"long_lines={long_lines}; cap={_LINE_CAP}; "
+                    f"overlap={_LONG_LINE_WINDOW_OVERLAP}; "
+                    "injection_exfil=windowed; collapsed=ran; "
+                    "markdown_image_exfil=whole_line; "
+                    "homoglyph=skipped; decoded=skipped"
+                ),
                 fix="Split oversized lines before scanning to restore full AI-security coverage.",
                 references=[REF_LLM],
             ))
