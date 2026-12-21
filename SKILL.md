@@ -85,7 +85,10 @@ python <skill_dir>/scripts/praetor.py /path/to/repo --fail-on HIGH --format json
 Key options (see `--help` for all): `--engines`, `--format {text,json,both}`,
 `--out DIR`, `--min-severity`, `--fail-on`, `--allow-degraded`,
 `--sca-backend {auto,osv,pip-audit,npm}`,
-`--semgrep-runtime {auto,native,wsl,docker}`, `--no-registry`, `--exclude REGEX`.
+`--semgrep-runtime {auto,native,wsl,docker}`, `--no-registry`, `--exclude REGEX`,
+`--honor-inline-ignores` (off by default; the scanned tree's own `nosec` /
+`nosemgrep` / `praetor:ignore` comments filter findings only when this flag is
+given, and only on a tree you own).
 
 Exit codes: `0` no active findings at or above `--fail-on` — **`NO FINDING`, never `SAFE`**, `1` findings
 at/above `--fail-on`, `2` usage/internal error, `3` **the scan was not
