@@ -74,13 +74,16 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   is unpinned/unresolvable, PRAETOR reports SCA `status: error` (results
   incomplete) and **never** falls back to a resolving mode. Prefer **osv-scanner**
   (a pure static lockfile read) as the safest SCA backend for untrusted code.
+  That preference is about never executing the target. osv-scanner still sends
+  the package names and versions it read to the OSV API.
 - **npm audit** reads the lockfile with the registry pinned on the command line,
   but a target-controlled **`.npmrc`** can still influence it via scoped-registry
   (`@scope:registry=`) entries and `${ENV}` auth-token expansion. This is a
   network/exfil consideration (no code execution). For a hostile Node project,
   review its `.npmrc` first or run SCA via osv-scanner instead.
-- These tools make **network** calls to advisory/registry databases; that is the
-  only outbound traffic in an SCA run.
+- These tools send the package names and versions read from the target's
+  manifests to their advisory services; that is the only outbound traffic in an
+  SCA run. There is no air-gapped SCA backend today.
 
 ### aisec
 - **Pattern-based.** A determined adversary can rephrase a prompt-injection or
@@ -213,11 +216,15 @@ Gating on reduced coverage is the operator's decision; `--allow-degraded` and
 - Running against **untrusted code is safe**: no engine builds, runs, imports, or
   evaluates the target's code (the SCA `pip-audit` path uses `--disable-pip`
   specifically so a hostile `requirements.txt` cannot trigger a build -- see the
-  SCA boundary above). The only outbound traffic is Semgrep's registry fetch and
-  the osv/pip-audit/npm advisory lookups; for a fully air-gapped run use
-  `--no-registry` and prefer `--sca-backend osv` (a static lockfile read). A
-  hostile `.npmrc` is the one residual network/exfil consideration on the npm
-  path (documented above); it cannot execute code.
+  SCA boundary above). PRAETOR's own code makes no network call. Two kinds of
+  call happen through the tools it runs: Semgrep registry rules (off with
+  `--no-registry`), and the SCA backends, which send the package names and
+  versions read from the target's manifests to their advisory services
+  (osv-scanner to the OSV API, pip-audit to its vulnerability service, npm audit
+  to the pinned registry). There is no air-gapped SCA backend today. For a run
+  that sends nothing, use `--no-registry` and leave `sca` out of `--engines`. A
+  hostile `.npmrc` is a residual network/exfil consideration on the npm path
+  (documented above); it cannot execute code.
 - PRAETOR does not replace a human security review, a penetration test, or a
   threat model. It is a fast, repeatable first pass that catches a large fraction
   of common mistakes and frees a reviewer to focus on the rest.

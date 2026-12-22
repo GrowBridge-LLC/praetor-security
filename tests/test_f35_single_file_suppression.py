@@ -69,6 +69,11 @@ def _reader(path: Path):
     return read_text
 
 
+def _honored_inline_ignores(findings, target, read_text):
+    """F35 is about path resolution. Honour markers so a real marker can filter."""
+    return praetor._apply_inline_ignores(findings, target, read_text, honor=True)
+
+
 def _outcome(apply, path: Path, finding):
     apply([finding], str(path.parent), _reader(path))
     directory = (finding.filtered, finding.filter_reason)
@@ -114,7 +119,10 @@ def _scan_inline_fixture(monkeypatch, target: Path):
     monkeypatch.setattr(engine_sast, "run", fake_sast)
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        rc = praetor.main([str(target), "--engines", "sast", "--format", "json", "--quiet"])
+        rc = praetor.main([
+            str(target), "--engines", "sast", "--format", "json", "--quiet",
+            "--honor-inline-ignores",
+        ])
     assert rc in (0, 1), rc
     document = json.loads(output.getvalue())
     return (
@@ -174,7 +182,7 @@ def test_f35_real_scan_matches_file_and_directory_target_outcome(
     ("apply", "source", "finding"),
     [
         (
-            praetor._apply_inline_ignores,
+            _honored_inline_ignores,
             "run()  # nosec\n",
             _finding(category="EXFIL", line=1),
         ),
@@ -221,7 +229,7 @@ def test_f35_each_suppression_pass_matches_file_and_directory_targets(
     ("apply", "source", "finding"),
     [
         (
-            praetor._apply_inline_ignores,
+            _honored_inline_ignores,
             "run()  # ordinary note\n",
             _finding(category="EXFIL", line=1),
         ),

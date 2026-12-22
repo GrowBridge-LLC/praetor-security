@@ -106,14 +106,15 @@ def test_inline_ignore_on_a_long_line_leaves_the_finding_active(tmp_path):
 
 def test_inline_ignore_on_a_long_secrets_line_leaves_the_finding_active(tmp_path):
     """The inline-ignore guard applies to every engine. A credential on a
-    line over the cap stays ACTIVE even when that line carries a marker."""
+    line over the cap stays ACTIVE even when that line carries a marker and
+    the operator honours markers."""
     short = 'KEY = "' + _AWS_KEY + '"  # ' + _MARK + "\n"
     short_dir = tmp_path / "secrets_short"
     short_dir.mkdir()
     (short_dir / "short_secret.py").write_text(short, encoding="utf-8")
     proc = subprocess.run(
         [sys.executable, _PRAETOR, str(short_dir), "--engines", "secrets",
-         "--no-registry", "--format", "json", "--quiet"],
+         "--no-registry", "--honor-inline-ignores", "--format", "json", "--quiet"],
         capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert proc.returncode == 0, (
         f"CLI exit {proc.returncode}: {proc.stderr}"
@@ -128,7 +129,7 @@ def test_inline_ignore_on_a_long_secrets_line_leaves_the_finding_active(tmp_path
     (secret_dir / "long_secret.py").write_text(long_line + "\n", encoding="utf-8")
     proc = subprocess.run(
         [sys.executable, _PRAETOR, str(secret_dir), "--engines", "secrets",
-         "--no-registry", "--format", "json", "--quiet"],
+         "--no-registry", "--honor-inline-ignores", "--format", "json", "--quiet"],
         capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert proc.returncode == 0, (
         f"CLI exit {proc.returncode}: {proc.stderr}"

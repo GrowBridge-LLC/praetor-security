@@ -165,11 +165,13 @@ def test_a_lone_quoted_exemplar_is_still_suppressed(tmp_path):
 # 2. inline ignore markers
 # --------------------------------------------------------------------------- #
 
-def test_marker_as_a_substring_in_a_commentless_format_does_not_suppress(tmp_path):
+@pytest.mark.parametrize("honor", [False, True])
+def test_marker_as_a_substring_in_a_commentless_format_does_not_suppress(tmp_path, honor):
     (tmp_path / "config.json").write_text(
         '{"nosec_note": "x", "apiKey": "' + _KEY + '"}\n', encoding="utf-8"
     )
-    rc, doc = _scan(tmp_path, "--engines", "secrets", "--fail-on", "HIGH")
+    extra = ["--honor-inline-ignores"] if honor else []
+    rc, doc = _scan(tmp_path, "--engines", "secrets", "--fail-on", "HIGH", *extra)
 
     assert doc["findings"], (
         "SUPPRESSION PRIMITIVE: a real credential was suppressed by the string "
@@ -180,8 +182,9 @@ def test_marker_as_a_substring_in_a_commentless_format_does_not_suppress(tmp_pat
     assert rc == 1
 
 
+@pytest.mark.parametrize("honor", [False, True])
 @pytest.mark.parametrize("token", ["nosecret", "nosecurity", "nosection"])
-def test_words_merely_containing_a_marker_do_not_suppress(tmp_path, token):
+def test_words_merely_containing_a_marker_do_not_suppress(tmp_path, token, honor):
     """The marker word must sit in the comment on the FINDING'S OWN LINE.
 
     `_apply_inline_ignores` (praetor.py) resolves only `lines[f.line - 1]` -- it
@@ -196,7 +199,8 @@ def test_words_merely_containing_a_marker_do_not_suppress(tmp_path, token):
     (tmp_path / "s.py").write_text(
         f'KEY = "{_KEY}"  # {token} mentioned right here\n', encoding="utf-8"
     )
-    rc, doc = _scan(tmp_path, "--engines", "secrets", "--fail-on", "HIGH")
+    extra = ["--honor-inline-ignores"] if honor else []
+    rc, doc = _scan(tmp_path, "--engines", "secrets", "--fail-on", "HIGH", *extra)
     assert doc["findings"], (
         f"'{token}' contains the marker 'nosec' as a substring but is not the "
         f"marker itself -- it must not suppress the finding on its own line"
@@ -206,9 +210,11 @@ def test_words_merely_containing_a_marker_do_not_suppress(tmp_path, token):
 
 
 def test_a_real_inline_ignore_still_suppresses(tmp_path):
-    """KEEP DIRECTION. Deliberate, auditable, in-source suppression must survive."""
+    """KEEP DIRECTION. Deliberate, auditable, in-source suppression must survive
+    when the operator asked for it with --honor-inline-ignores."""
     (tmp_path / "s.py").write_text(f'KEY = "{_KEY}"  # nosec\n', encoding="utf-8")
-    rc, doc = _scan(tmp_path, "--engines", "secrets", "--fail-on", "HIGH")
+    rc, doc = _scan(tmp_path, "--engines", "secrets", "--fail-on", "HIGH",
+                    "--honor-inline-ignores")
 
     assert doc["findings"] == [], (
         "an authored `# nosec` in a real comment must still suppress -- otherwise "
@@ -218,12 +224,14 @@ def test_a_real_inline_ignore_still_suppresses(tmp_path):
     assert rc == 0
 
 
-def test_a_marker_inside_a_string_literal_does_not_suppress(tmp_path):
+@pytest.mark.parametrize("honor", [False, True])
+def test_a_marker_inside_a_string_literal_does_not_suppress(tmp_path, honor):
     """The string-blanking half: `"# nosec"` as a VALUE is not a comment."""
     (tmp_path / "s.py").write_text(
         f'MSG = "# nosec"\nKEY = "{_KEY}"  # real code, no marker\n', encoding="utf-8"
     )
-    rc, doc = _scan(tmp_path, "--engines", "secrets", "--fail-on", "HIGH")
+    extra = ["--honor-inline-ignores"] if honor else []
+    rc, doc = _scan(tmp_path, "--engines", "secrets", "--fail-on", "HIGH", *extra)
     assert doc["findings"], "a marker inside a string literal is not an authored suppression"
 
 
@@ -247,14 +255,16 @@ def test_a_markdown_heading_is_not_a_code_comment(tmp_path):
     assert rc == 1, f"the active HIGH heading finding must fail the gate, got {rc}"
 
 
-def test_a_yaml_url_path_cannot_carry_an_inline_ignore_marker(tmp_path):
+@pytest.mark.parametrize("honor", [False, True])
+def test_a_yaml_url_path_cannot_carry_an_inline_ignore_marker(tmp_path, honor):
     """YAML has `#`, never `//`; a URL is data rather than an ignore comment."""
     (tmp_path / "workflow.yml").write_text(
         "command: " + _PAYLOAD + " via https://ci.example/nosec/run\n",
         encoding="utf-8",
     )
 
-    rc, doc = _scan(tmp_path, "--engines", "aisec", "--fail-on", "HIGH")
+    extra = ["--honor-inline-ignores"] if honor else []
+    rc, doc = _scan(tmp_path, "--engines", "aisec", "--fail-on", "HIGH", *extra)
     active = [f for f in doc["findings"] if f["rule_id"] == "agent-directed-imperative"]
     reasons = [f.get("filter_reason", "") for f in doc["filtered"]]
 
