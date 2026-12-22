@@ -46,7 +46,9 @@ Python `re` treats a window's end as the end of the string, so `\b`,
 Line-oriented suppression passes keep a finding whose line is longer
 than the aisec cap, without examining that line. Length is not a
 reason to suppress. An inline marker on a line over the cap no longer
-filters a finding from any engine; that only adds findings.
+filters a finding from any engine; that only adds findings. The filter for
+LOW-confidence phrasing in documentation files does not depend on length and
+still applies. A credential near a match is masked before the snippet is cut.
 
 ### Fixed — the air-gap advice for SCA was wrong
 

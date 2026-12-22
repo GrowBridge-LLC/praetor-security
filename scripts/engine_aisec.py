@@ -37,7 +37,8 @@ import re
 import unicodedata
 import urllib.parse
 
-from core import Finding, Severity, Confidence, split_lines, GIT_HOOK_NAMES, TEXT_NAMES
+from core import (Finding, Severity, Confidence, split_lines, GIT_HOOK_NAMES, TEXT_NAMES,
+                  redact_finding_snippet)
 
 REF_LLM = "https://owasp.org/www-project-top-10-for-large-language-model-applications/"
 REF_TROJAN = "https://trojansource.codes/"
@@ -271,6 +272,19 @@ _LONG_LINE_WINDOW = 6000
 #: cover a rule added later without re-reading the tables; and it cannot
 #: cover filler that is not whitespace. Disclosed in references/LIMITS.md.
 _LONG_LINE_WINDOW_OVERLAP = 1024
+
+
+def _long_line_snippet(line: str, at: int) -> str:
+    """Up to 40 characters before the match and 160 after it, redacted FIRST.
+
+    Finding redacts its snippet too, but only sees the cut text. A cut inside a
+    credential removes the prefix that the redaction recognises, and the rest of
+    the credential would print in clear.
+    """
+    lo = max(0, at - 1000)
+    before = len(redact_finding_snippet(line[lo:at]))
+    text = redact_finding_snippet(line[lo:at + 1160])
+    return text[max(0, before - 40):before + 160]
 
 
 def _collapse_whitespace(line: str) -> str:
@@ -1318,8 +1332,7 @@ def scan(scan_files, read_text) -> list:
                         if len(line) <= _LINE_CAP:
                             snippet = line.strip()[:200]
                         else:
-                            lo = matched.start() - 40 if matched.start() > 40 else 0
-                            snippet = snippet_src[lo:matched.start() + 160]
+                            snippet = _long_line_snippet(snippet_src, matched.start())
                         findings.append(Finding(
                             engine="aisec", rule_id=rule_id, title=title,
                             severity=sev, confidence=conf, file=rel, line=i, category=cat,

@@ -103,6 +103,23 @@ def test_exfil_specimen_on_a_long_line_is_reported():
     assert hits[0].line == 2
 
 
+def test_a_credential_beside_a_long_line_match_is_never_printed():
+    """The snippet is cut around the match. At every distance, on both sides,
+    the cut may fall inside the credential, and no part of its body may print."""
+    body = "R4t7Wq2mX9kD3vZbR4t7Wq2mX9kD3vZbA1b2"
+    token = "gh" + "p_" + body
+    assert len(body) == 36
+    lines = [_PAD * 7000 + " " + token + " " * gap + _EXFIL for gap in range(1, 60)]
+    lines += [_EXFIL + " " * gap + token + " " + _PAD * 7000 for gap in range(1, 170, 3)]
+    for line in lines:
+        hits = _hits(_scan(line + "\n"), _EXFIL_RULE)
+        assert len(hits) == 1
+        shown = hits[0].snippet
+        assert "url https" in shown, shown
+        leaked = [body[i:i + 8] for i in range(len(body) - 7) if body[i:i + 8] in shown]
+        assert not leaked, (leaked[0], shown)
+
+
 def test_long_line_without_specimen_has_no_injection_finding_and_names_skipped_passes():
     findings = _scan(_PAD * 7000 + "\n")
     injection = [

@@ -142,7 +142,7 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   adds findings. Line-oriented suppression passes in `scripts/praetor.py`
   keep a finding whose line is longer than the aisec 6000-character cap,
   without examining that line. Unproven means keep. Length is not a reason
-  to suppress.
+  to suppress. The filter for LOW-confidence phrasing in documentation stays.
 
 ## Attack chains (the `chains` report section)
 
