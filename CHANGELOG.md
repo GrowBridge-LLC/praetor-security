@@ -12,6 +12,69 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+### Fixed — SECURITY: the scanned tree could supply code that the scan runs
+
+PRAETOR starts semgrep, osv-scanner, pip-audit, npm, docker and wsl. A hostile
+tree could get its own code started in two ways.
+
+- **As the tool itself.** PRAETOR used a plain PATH search. An empty, `.` or
+  relative PATH entry means the current directory, and Windows can search the
+  current directory without one. Reproduced on Linux; the lookup on Windows was
+  tested by simulation only.
+- **Through a trusted tool.** The tools ran in the target or in the operator's
+  current directory, which is often the target. They load code and settings from
+  there: a Python module, npm's project configuration, or a program found through
+  a relative path. This needed no unusual PATH for `npm audit` and pip-audit.
+  Reproduced with the real semgrep, with the real npm on Windows, and for
+  pip-audit with a stand-in that makes the same call.
+
+What changed:
+
+- A tool is started only by an absolute path from an absolute PATH entry, and not
+  from inside the scan target, also when a symlink leads there. The search goes on
+  after a refused copy, so a planted file cannot switch an engine off, and the
+  engine detail names the refusal.
+- A tool runs in a new, empty, private temporary directory that is removed
+  afterwards. PRAETOR makes the target path and local rule files absolute first.
+- `npm audit` runs there on a copy of the lockfile and on the name, version,
+  dependency, `overrides` and `workspaces` fields of `package.json`. The target's
+  `.npmrc` is not read, and its `packageManager`, `volta` and `devEngines` fields
+  cannot choose the npm version that runs or stop npm.
+- The tool's TMPDIR, TEMP and TMP name that private directory.
+- The tool's PATH and PYTHONPATH lose their relative entries and those inside the
+  target. NODE_OPTIONS and NODE_PATH are not passed on, and PYTHONSAFEPATH is set.
+- osv-scanner runs with `--no-call-analysis=all`. By default it starts the `go`
+  command for a tree that has a `go.mod`.
+
+**Behaviour changes:**
+
+- Tools in a virtual environment inside the scanned project (`praetor .` with
+  `./.venv` active) are refused, because PRAETOR cannot tell your `.venv` from one
+  that came with the tree. The same applies when the target is your home directory
+  or `/`, and when it is a single file in a directory that holds your tools. If no
+  other copy exists, the engine is `unavailable`: `[BLIND]`, and exit 3 under
+  `--fail-on`. Install the tools outside the target, for example with `pipx`. No
+  option overrides this.
+- `npm audit` reports `error` when the lockfile or `package.json` is a link, is not a
+  regular file or is larger than 64 MiB, and when `package.json` is not a JSON object.
+  A lockfile without a `package.json` is still audited.
+- The `semgrep:<id>` reference of a finding from a local rule file no longer holds the
+  path of the rule file's directory: `semgrep:rules.my-rule` is now `semgrep:my-rule`.
+- Without call analysis, osv-scanner no longer leaves out Go advisories whose code
+  it finds is not called, so a Go project can show more findings. An osv-scanner
+  that does not know the flag gives an `error` that says to upgrade.
+- Settings that reached npm through the project's `.npmrc` or through NODE_OPTIONS
+  (a proxy, a certificate option) no longer apply. Your own `~/.npmrc` still does.
+
+**Still open:** PRAETOR's own Python reads PYTHONPATH at start-up, before PRAETOR can
+check it. An entry that is empty, relative or inside the target lets the target's
+`sitecustomize.py` run. Unset PYTHONPATH, or start with
+`python -I scripts/praetor.py`. Variables that name code by an absolute path inside
+the target, such as LD_PRELOAD, LD_LIBRARY_PATH or PYTHONHOME, are passed on as they
+are. A link into
+the target is refused for the tool itself, but not for what that tool then finds
+through PATH or PYTHONPATH. `references/LIMITS.md` has the list.
+
 ### Changed — BREAKING: inline ignore markers need `--honor-inline-ignores`
 
 A comment on a flagged line that holds `nosec`, `nosemgrep`, `praetor:ignore`

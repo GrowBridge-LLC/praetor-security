@@ -29,6 +29,21 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   case).
 - **Files above the size cap** (default 3 MB) are skipped; large minified bundles
   or data files may hide issues.
+- **External tools inside the target are not used.** Semgrep, osv-scanner,
+  pip-audit, npm, Docker and WSL are started only from an absolute PATH entry
+  outside the scan target, so a tool in the scanned project's own virtual
+  environment is refused, and that engine is `unavailable` unless another copy exists.
+  For a single-file target, the directory of that file counts as the target.
+- **The operator's own settings are trusted.** The tools run in an empty temporary
+  directory, with PATH and PYTHONPATH entries that lead into the target removed.
+  These are NOT checked: other variables that name code by an absolute path in the
+  target (LD_PRELOAD, LD_LIBRARY_PATH, PYTHONHOME), a program or module that a tool
+  finds by itself through a link into the target, and the user-level configuration
+  of each tool. On Windows the tool lookup was tested by simulation only.
+- **PYTHONPATH also applies to PRAETOR itself.** Python reads it at start-up, before
+  PRAETOR can check it. With an entry that is empty, relative or inside the target,
+  the target's `sitecustomize.py` runs. `PYTHONPATH=/opt/x:` has an empty entry.
+  Unset PYTHONPATH, or start with `python -I scripts/praetor.py`, which ignores it.
 
 ## Per-engine limits
 
@@ -75,10 +90,11 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   incomplete) and **never** falls back to a resolving mode. Prefer **osv-scanner**
   (a pure static lockfile read) as the safest SCA backend for untrusted code.
 - **npm audit** reads the lockfile with the registry pinned on the command line,
-  but a target-controlled **`.npmrc`** can still influence it via scoped-registry
-  (`@scope:registry=`) entries and `${ENV}` auth-token expansion. This is a
-  network/exfil consideration (no code execution). For a hostile Node project,
-  review its `.npmrc` first or run SCA via osv-scanner instead.
+  and it works on a copy of the lockfile and the dependency fields of `package.json`,
+  in a private directory outside the target. The target's **`.npmrc`** is not read; your own `~/.npmrc` is.
+  When either file is a link or cannot be read as data, SCA reports `status: error`.
+- **osv-scanner runs without call analysis**, which would start the `go` command on
+  the target. It therefore also reports Go advisories whose code is never called.
 - These tools make **network** calls to advisory/registry databases; that is the
   only outbound traffic in an SCA run.
 
@@ -178,9 +194,9 @@ Gating on reduced coverage is the operator's decision; `--allow-degraded` and
   specifically so a hostile `requirements.txt` cannot trigger a build -- see the
   SCA boundary above). The only outbound traffic is Semgrep's registry fetch and
   the osv/pip-audit/npm advisory lookups; for a fully air-gapped run use
-  `--no-registry` and prefer `--sca-backend osv` (a static lockfile read). A
-  hostile `.npmrc` is the one residual network/exfil consideration on the npm
-  path (documented above); it cannot execute code.
+  `--no-registry` and prefer `--sca-backend osv` (a static lockfile read). What
+  the operator's own environment can still bring in is listed under "The operator's
+  own settings are trusted" above.
 - PRAETOR does not replace a human security review, a penetration test, or a
   threat model. It is a fast, repeatable first pass that catches a large fraction
   of common mistakes and frees a reviewer to focus on the rest.

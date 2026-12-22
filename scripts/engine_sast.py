@@ -31,7 +31,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
+import shutil  # noqa: F401 -- unused here; tests patch shutil.which through this module
 import subprocess
 import sys
 
@@ -82,6 +82,39 @@ _SEMGREP_TIMEOUT = int(os.environ.get("PRAETOR_SEMGREP_TIMEOUT") or _SEMGREP_TIM
 _SEMGREPIGNORE_OFF = "--x-ignore-semgrepignore-files"
 _DISABLE_NOSEM = "--disable-nosem"
 _RETRYABLE_FLAGS = (_SEMGREPIGNORE_OFF, _DISABLE_NOSEM)
+
+#: Product names that semgrep takes in `--config`, alone or in a comma list
+#: (`is_product_names` in config_resolver.py, 1.189.0).
+_SEMGREP_PRODUCTS = frozenset({"policy", "supply-chain", "code", "secrets"})
+
+
+def _is_operator_file(config: str) -> bool:
+    """Will semgrep read this `--config` as a path relative to the current directory?
+
+    🔴 IT DECIDES FROM THE TEXT, BEFORE IT LOOKS FOR A FILE, and so must this. The
+    tree can hold a file under any of these spellings: `https://host/x.yaml` is also
+    the path `https:/host/x.yaml`. Taking one for a file would let the scanned tree
+    replace the operator's ruleset. `~` is semgrep's to expand, for the same reason.
+    """
+    return not (config[:2] in ("p/", "r/", "s/") or "://" in config
+                or config in ("auto", "r2c") or config.startswith("~")
+                or set(config.split(",")) <= _SEMGREP_PRODUCTS
+                ) and os.path.exists(config)
+
+
+def _without_config_folder(rule_id: str, folders) -> str:
+    """semgrep's rule id without the path of the folder that `--config` named.
+
+    semgrep builds the id of a local rule from the path of its file. PRAETOR gives it
+    absolute paths, so the id would carry the operator's directories, user name
+    included, into the report. Same steps as `convert_config_id_to_prefix`.
+    """
+    for folder in sorted(folders, key=len, reverse=True):
+        dotted = re.sub(r"[\\/]+", ".", folder).lstrip(".")
+        prefix = re.sub(r"[^a-zA-Z0-9._-]", "", dotted) + "."
+        if prefix != "." and rule_id.startswith(prefix):
+            return rule_id[len(prefix):]
+    return rule_id
 
 #: Ignore files that live in the SCANNED TREE and can shrink semgrep's scope.
 #: ⚠️ Used ONLY to enrich an error message. It is deliberately NOT part of the
@@ -399,8 +432,12 @@ def _report_root(mode: str, target: str) -> str:
     return os.path.abspath(target)
 
 
-def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu") -> dict:
+def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu", tools=None) -> dict:
     """Return {mode, cmd_prefix, available, detail}. mode in native|wsl|docker|none.
+
+    `tools` is the core.ToolFinder that knows where a program may not come from.
+    It locates programs and decides their environment and working directory; it never
+    adds text to an argv.
 
     🔴 EVERY BRANCH MEASURES THE RUNTIME. None infers a working semgrep from a
     file existing somewhere on a PATH -- see `_probe_semgrep`, and
@@ -413,24 +450,33 @@ def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu") -> dict:
     wrong with each, not merely that none worked.
     """
     why = []
+    tools = tools or core.ToolFinder()
 
     if prefer in ("native", "auto"):
-        exe = shutil.which("semgrep")
+        exe = tools.find("semgrep")
         if exe:
-            ok, detail = _probe_semgrep([exe])
+            ok, detail = _probe_semgrep([exe], tools=tools)
             if ok:
                 return {"mode": "native", "prefix": [exe], "available": True, "detail": detail}
             why.append(f"native semgrep at {exe} {detail}")
         else:
-            why.append("no semgrep on PATH")
+            why.append("semgrep on PATH was refused" if "semgrep" in tools.refused
+                       else "no semgrep on PATH")
         if prefer == "native":
             return {"mode": "none", "prefix": [], "available": False, "detail": "; ".join(why)}
 
-    if prefer in ("wsl", "auto") and shutil.which("wsl"):
-        exe = _wsl_semgrep_path(wsl_distro)
-        if exe:
-            prefix = ["wsl", "-d", wsl_distro, exe]
-            ok, detail = _probe_semgrep(prefix)
+    wsl = tools.find("wsl") if prefer in ("wsl", "auto") else None
+    if wsl:
+        exe = _wsl_semgrep_path(wsl, wsl_distro, tools=tools)
+        # The distro sees the host's drives, so its PATH can lead into the target.
+        root = _win_to_wsl(tools.target).rstrip("/") + "/" if tools.target else ""
+        if root and exe.lower().startswith(root.lower()):
+            tools.refused["semgrep in wsl"] = (
+                f"REFUSED semgrep at {exe} in wsl:{wsl_distro}: it lies inside the scan target")
+            why.append(f"semgrep in wsl:{wsl_distro} was refused")
+        elif exe:
+            prefix = [wsl, "-d", wsl_distro, exe]
+            ok, detail = _probe_semgrep(prefix, tools=tools)
             if ok:
                 return {"mode": "wsl", "prefix": prefix, "available": True,
                         "detail": f"{detail} (wsl:{wsl_distro})"}
@@ -440,7 +486,8 @@ def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu") -> dict:
         if prefer == "wsl":
             return {"mode": "none", "prefix": [], "available": False, "detail": "; ".join(why)}
 
-    if prefer in ("docker", "auto") and shutil.which("docker"):
+    docker = tools.find("docker") if prefer in ("docker", "auto") else None
+    if docker:
         # 🔴 `shutil.which` proves the CLI is INSTALLED. It does not prove the
         # DAEMON is REACHABLE, and it is the daemon that decides whether semgrep
         # can run. Docker Desktop installed-but-stopped reported available:True
@@ -459,10 +506,10 @@ def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu") -> dict:
         #     it would not use.
         # Fixing the demonstrated case and then generalising from it in prose is
         # how a defect class survives its own repair.
-        ready, reason = _docker_daemon_ready()
+        ready, reason = _docker_daemon_ready(docker, tools=tools)
         if ready:
             # We do not pull here; caller runs with -v mount. Report as available-if-image.
-            return {"mode": "docker", "prefix": ["docker"], "available": True,
+            return {"mode": "docker", "prefix": [docker], "available": True,
                     "detail": "docker (image semgrep/semgrep will be used)"}
         why.append(f"docker CLI present but {reason}")
 
@@ -470,7 +517,7 @@ def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu") -> dict:
             "detail": "; ".join(why) if why else "no semgrep runtime found (native/WSL/Docker)"}
 
 
-def _docker_daemon_ready(timeout: int = 10) -> tuple:
+def _docker_daemon_ready(docker: str, timeout: int = 10, tools=None) -> tuple:
     """(ready, reason) -- probe the Docker DAEMON, not the `docker` binary.
 
     `docker version` queries the daemon and exits non-zero when it is
@@ -478,8 +525,8 @@ def _docker_daemon_ready(timeout: int = 10) -> tuple:
     so it does not widen the never-execute-the-target invariant.
     """
     try:
-        r = core.run_tool(["docker", "version", "--format", "{{.Server.Version}}"],
-                          timeout=timeout)
+        r = core.run_tool([docker, "version", "--format", "{{.Server.Version}}"],
+                          timeout=timeout, tools=tools)
     except subprocess.TimeoutExpired:
         return False, f"the daemon did not respond within {timeout}s"
     except Exception as e:  # noqa -- probe must never take the scan down
@@ -491,7 +538,7 @@ def _docker_daemon_ready(timeout: int = 10) -> tuple:
     return True, ""
 
 
-def _probe_semgrep(cmd: list, timeout: int = 60) -> tuple:
+def _probe_semgrep(cmd: list, timeout: int = 60, tools=None) -> tuple:
     """(ok, detail) -- ask semgrep for its version and REQUIRE a real answer.
 
     🔴 A PROBE MUST MEASURE THE CAPABILITY, NOT ASSERT IT.
@@ -516,7 +563,7 @@ def _probe_semgrep(cmd: list, timeout: int = 60) -> tuple:
     Reads nothing from the scan target -- the command asks semgrep about itself.
     """
     try:
-        r = core.run_tool([*cmd, "--version"], timeout=timeout)
+        r = core.run_tool([*cmd, "--version"], timeout=timeout, tools=tools)
     except subprocess.TimeoutExpired:
         return False, f"did not answer --version within {timeout}s"
     except Exception as e:  # noqa -- a probe must never take the scan down
@@ -529,7 +576,7 @@ def _probe_semgrep(cmd: list, timeout: int = 60) -> tuple:
     return True, f"semgrep {lines[0].strip()}"
 
 
-def _wsl_semgrep_path(distro: str, timeout: int = 60) -> str:
+def _wsl_semgrep_path(wsl: str, distro: str, timeout: int = 60, tools=None) -> str:
     """Absolute path to semgrep inside `distro`, or "" if it is not installed.
 
     Resolved through a LOGIN shell so the operator's own PATH setup is honoured
@@ -549,8 +596,8 @@ def _wsl_semgrep_path(distro: str, timeout: int = 60) -> str:
     never a shell string, so no target path is ever handed to a shell to parse.
     """
     try:
-        r = core.run_tool(["wsl", "-d", distro, "bash", "-lc", "command -v semgrep"],
-                          timeout=timeout)
+        r = core.run_tool([wsl, "-d", distro, "bash", "-lc", "command -v semgrep"],
+                          timeout=timeout, tools=tools)
     except Exception:  # noqa -- absence of a runtime is not an error
         return ""
     if r.returncode != 0:
@@ -662,23 +709,38 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
              stays as the scan errors classified, and detail records that
              Semgrep dropped those findings before PRAETOR saw them.
     """
-    rt = detect_runtime(prefer, wsl_distro)
+    tools = core.ToolFinder(target)
+    rt = detect_runtime(prefer, wsl_distro, tools=tools)
+    rt["detail"] = tools.disclose(rt["detail"])
     if not rt["available"]:
         return {"findings": [], "status": "unavailable", "detail": rt["detail"], "runtime": "none"}
 
     configs = []
     if bundled_rules and os.path.exists(bundled_rules):
-        configs.append(bundled_rules)
+        configs.append(os.path.abspath(bundled_rules))
     if use_registry:
         configs.extend(DEFAULT_REGISTRY_CONFIGS)
-    configs.extend(extra_configs or [])
+    # The operator wrote these relative to their own directory, and the tool runs in
+    # another one. Names that semgrep reads as its registry stay as they are, or a
+    # file in the scanned tree called `p/ci` would replace the operator's ruleset.
+    configs.extend(os.path.abspath(c) if _is_operator_file(c) else c
+                   for c in extra_configs or [])
     if not configs:
         configs = ["p/security-audit"] if use_registry else []
     if not configs:
         return {"findings": [], "status": "unavailable",
                 "detail": "no rules available (offline and no bundled rules found)", "runtime": rt["mode"]}
 
+    def _is_local(c):
+        # `isabs` first: a registry name must not match a file in the current directory.
+        return os.path.isabs(c) and os.path.exists(c)
+
     mode = rt["mode"]
+    # Docker is left out: there semgrep only sees /rules, not the operator's path.
+    rule_folders = [c if os.path.isdir(c) else os.path.dirname(c)
+                    for c in configs if _is_local(c) and mode != "docker"]
+    if mode == "wsl":
+        rule_folders = [_win_to_wsl(f) for f in rule_folders]
     common = ["--json", "--quiet", "--metrics", "off", "--disable-version-check",
               "--timeout", "60", "--max-target-bytes", "3000000",
               # 🔴 Semgrep honours .gitignore by default. PRAETOR's own walker already
@@ -772,31 +834,28 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         for c in configs:
             cfg_args += ["--config", c]
         cmd = rt["prefix"] + cfg_args + common + [os.path.abspath(target)]
-        cwd = None
     elif mode == "wsl":
         wt = _win_to_wsl(target)
         cfg_args = []
         for c in configs:
-            cfg_args += ["--config", (_win_to_wsl(c) if os.path.exists(c) else c)]
+            cfg_args += ["--config", (_win_to_wsl(c) if _is_local(c) else c)]
         cmd = rt["prefix"] + cfg_args + common + [wt]
-        cwd = None
     else:  # docker
         tgt = os.path.abspath(target)
         cfg_args = []
         for c in configs:
             # bundled local file must be mounted too; registry packs pass as-is
-            cfg_args += ["--config", ("/rules/" + os.path.basename(c) if os.path.exists(c) else c)]
+            cfg_args += ["--config", ("/rules/" + os.path.basename(c) if _is_local(c) else c)]
         vols = ["-v", f"{tgt}:/src:ro"]
         if bundled_rules and os.path.exists(bundled_rules):
             vols += ["-v", f"{os.path.dirname(os.path.abspath(bundled_rules))}:/rules:ro"]
-        cmd = ["docker", "run", "--rm", "--network", "host"] + vols + \
+        cmd = rt["prefix"] + ["run", "--rm", "--network", "host"] + vols + \
               ["semgrep/semgrep", "semgrep"] + cfg_args + common + ["/src"]
-        cwd = None
 
     def _invoke(command):
         """Run semgrep; returns (completed, error_result). Exactly one is None."""
         try:
-            return core.run_tool(command, timeout=timeout, cwd=cwd), None
+            return core.run_tool(command, timeout=timeout, tools=tools), None
         except subprocess.TimeoutExpired:
             return None, {"findings": [], "status": "error",
                           "detail": "semgrep timed out", "runtime": mode}
@@ -949,7 +1008,7 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             fix=str(fix_text)[:400],
             cwe=(cwe if str(cwe).upper().startswith("CWE") else ""),
             owasp=str(owasp),
-            references=refs[:5] + [f"semgrep:{rid}"],
+            references=refs[:5] + [f"semgrep:{_without_config_folder(rid, rule_folders)}"],
         ))
     scan_errors = data.get("errors", []) or []
     n_errors = len(scan_errors)
