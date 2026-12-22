@@ -742,10 +742,14 @@ def redact(secret: str, keep: int = 4) -> str:
 
 
 def redact_line(line: str, secret: str, keep: int = 4) -> str:
-    """Redact every occurrence of `secret` within a source line for safe display."""
-    if not secret:
-        return line.strip()[:200]
-    return line.replace(secret, redact(secret, keep)).strip()[:200]
+    """Redact every occurrence of `secret` within a source line for safe display.
+
+    The secret is replaced first, then remaining provider credentials are
+    masked, and only then is the line stripped and cut. Cutting first can
+    drop the head a pattern needs and leave the rest in clear.
+    """
+    text = line if not secret else line.replace(secret, redact(secret, keep))
+    return redact_finding_snippet(text).strip()[:200]
 
 
 def redact_finding_snippet(snippet: str) -> str:
@@ -767,6 +771,54 @@ def redact_finding_snippet(snippet: str) -> str:
                     continue
             text = text.replace(secret, redact(secret))
     return text
+
+
+#: Recognition of every finding snippet is cheap only while the text is short.
+#: Running the provider patterns on a long string, once per finding, is not
+#: linear in the size of the scan.
+SNIPPET_RECOGNISE_MAX = 1000
+
+#: One run holds a whole provider credential: every character that a pattern in
+#: `engine_secrets.PROVIDERS` accepts is in this class, and none accepts a value
+#: shorter than 15. The `https:` of a webhook URL is the one part outside it.
+_TOKEN_RUN = re.compile(r"[\w\-./+=]{15,}")
+_CUT_RUN = re.compile(r"[\w\-./+=]*")
+
+
+def mask_runs(text: str, lo: int, hi: int) -> str:
+    """The piece text[lo:hi] (lo clamped at 0), long runs masked.
+
+    To recognise a credential here is not safe. A cut can remove its head, or
+    the label that a rule needs, and redacting the whole line first is not
+    linear. So this does not try: it masks every run long enough to be a
+    credential, and all of a run that a cut end may have shortened. It also
+    masks harmless text, such as a URL.
+    """
+    lo = max(0, lo)
+    piece = text[lo:hi]
+    head = _CUT_RUN.match(piece).end() if lo else 0
+    tail = _CUT_RUN.match(piece[::-1]).end() if hi < len(text) else 0
+    if head + tail >= len(piece):
+        return "*" * 8
+    body = _TOKEN_RUN.sub(lambda m: redact(m.group()), piece[head:len(piece) - tail])
+    return ("*" * 8 if head else "") + body + ("*" * 8 if tail else "")
+
+
+def cut_snippet(text: str, limit: int) -> str:
+    """Mask credentials in `text`, then keep at most `limit` characters.
+
+    Two ways, because recognition on long text for every finding is not
+    linear. At or below SNIPPET_RECOGNISE_MAX the provider patterns run on
+    the whole text and the already-masked result is cut. Above that length
+    every run of 15 or more credential characters is masked, including a
+    run that a cut has shortened.
+    """
+    if not text:
+        return text
+    text = str(text)
+    if len(text) <= SNIPPET_RECOGNISE_MAX:
+        return redact_finding_snippet(text)[:limit]
+    return mask_runs(text, 0, limit)
 
 
 # --------------------------------------------------------------------------- #

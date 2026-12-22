@@ -26,7 +26,8 @@ import hashlib
 import math
 import re
 
-from core import Finding, Severity, Confidence, redact, redact_line, split_lines
+from core import (Finding, Severity, Confidence, redact, split_lines,
+                  mask_runs, redact_finding_snippet)
 
 OWASP_SECRET = "A07:2021 Identification and Authentication Failures"
 CWE_SECRET = "CWE-798"  # Use of Hard-coded Credentials
@@ -537,11 +538,23 @@ def _generic_value(m) -> str:
 
 
 def _bounded_snippet(line: str, secret: str, at: int) -> str:
-    """Redacted context around a match, never the whole line."""
+    """Redacted context around a match, never the whole line.
+
+    The two inner ends beside the secret are not cut ends of the line, so a
+    run there is not masked merely for touching the secret. A run of 15 or
+    more credential characters is still masked: it may hold part of another
+    credential.
+    """
     lo = max(0, at - _SNIPPET_CONTEXT)
     hi = min(len(line), at + len(secret) + _SNIPPET_CONTEXT)
-    piece = line[lo:hi]
-    return ("..." if lo else "") + redact_line(piece, secret) + ("..." if hi < len(line) else "")
+    # Slice near the match only. One line can hold thousands of matches, and a
+    # copy of the whole line for each of them is quadratic. The one extra
+    # character on an outer side tells mask_runs that the line goes on there.
+    outer = 1 if lo else 0
+    before = mask_runs(line[lo - outer:at], outer, at - lo + outer) if at > lo else ""
+    after_at = at + len(secret)
+    after = mask_runs(line[after_at:hi + 1], 0, hi - after_at) if hi > after_at else ""
+    return ("..." if lo else "") + before + redact(secret) + after + ("..." if hi < len(line) else "")
 
 
 def _path_is_lockfile(relpath: str) -> bool:
@@ -671,7 +684,7 @@ def scan(scan_files, read_text) -> list:
                             severity=sev, confidence=c, file=rel, line=i, category="SECRET",
                             specificity=PROVIDER_SPECIFICITY.get(rule_id, 0),
                             description=f"Hard-coded credential detected: {title}.",
-                            snippet=_bounded_snippet(seg, secret, m.start("secret")),
+                            snippet=_bounded_snippet(seg, secret, m.start("secret")) if long_line else "",
                             fix=fix, cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                         )
                         if secret in KNOWN_EXAMPLES:
@@ -689,7 +702,7 @@ def scan(scan_files, read_text) -> list:
                         severity=Severity.HIGH, confidence=Confidence.HIGH,
                         file=rel, line=i, category="SECRET",
                         description=f"A {m.group('scheme')} connection string embeds a password in plaintext.",
-                        snippet=_bounded_snippet(seg, pw, m.start("secret")),
+                        snippet=_bounded_snippet(seg, pw, m.start("secret")) if long_line else "",
                         fix="Move the credential to an environment variable / secret manager and reference it; rotate the exposed password.",
                         cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                     ), pw)
@@ -720,7 +733,7 @@ def scan(scan_files, read_text) -> list:
                     severity=Severity.MEDIUM, confidence=conf,
                     file=rel, line=i, category="SECRET",
                     description=f"A secret-like value (entropy {ent:.1f} bits/char) is assigned to `{name}`.",
-                    snippet=redact_line(line, value),
+                    snippet="",
                     fix="If this is a real credential, rotate it and load it from configuration/secret storage.",
                     cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                 ), value)
@@ -736,7 +749,7 @@ def scan(scan_files, read_text) -> list:
                         severity=Severity.HIGH, confidence=Confidence.MEDIUM,
                         file=rel, line=i, category="SECRET",
                         description=f"A base64 blob decodes to a {reason}; encoding does not protect it.",
-                        snippet=redact_line(line, blob),
+                        snippet="",
                         fix="Remove and rotate the underlying credential; base64 is encoding, not encryption.",
                         cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                     ), blob)
@@ -757,7 +770,7 @@ def scan(scan_files, read_text) -> list:
                             severity=Severity.LOW, confidence=Confidence.LOW,
                             file=rel, line=i, category="SECRET",
                             description=f"A {len(tok)}-char string with entropy {ent:.1f} bits/char may be a secret.",
-                            snippet=redact_line(line, tok),
+                            snippet="",
                             fix="Confirm whether this is a credential; if so, rotate and externalize it.",
                             cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                         ), tok)
@@ -767,8 +780,10 @@ def scan(scan_files, read_text) -> list:
                 # snippet from a three-megabyte line would put the whole minified
                 # bundle in the report.
                 shared_snippet = line
-                for secret in dict.fromkeys(line_secrets):
-                    shared_snippet = redact_line(shared_snippet, secret)
+                for secret in sorted(dict.fromkeys(line_secrets), key=len, reverse=True):
+                    if secret:
+                        shared_snippet = shared_snippet.replace(secret, redact(secret))
+                shared_snippet = redact_finding_snippet(shared_snippet).strip()[:200]
                 for finding in line_findings:
                     finding.snippet = shared_snippet
                 findings.extend(line_findings)

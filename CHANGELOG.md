@@ -12,6 +12,23 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+### Fixed — a report snippet is masked before it is cut
+
+Finding snippets were cut first (`invocation[:160]`, `line.strip()[:200]`,
+and the same shape on hook commands, git hook lines, HTML comments, decoded
+payloads, leaked environment names, SAST results, and secret lines) and
+only then passed through provider recognition. A cut inside a credential
+removed the part the pattern needs, and the rest printed in the report.
+The secrets engine also cut a shared line snippet to 200 characters after
+masking only the first secret, so a second secret that crossed the cut
+printed in part; a long-line snippet masked only its own secret, so a
+second long token beside it printed in part.
+
+Snippets are now masked first and cut afterwards. A finding whose snippet
+changes also gets a new fingerprint, because the fingerprint is derived
+from the redacted snippet. The Rust port, which is not wired into the CLI,
+still cuts first.
+
 ### Fixed — a long line no longer hides an injection or exfil match
 
 aisec skipped every line longer than 6000 characters in the homoglyph pass,
@@ -50,7 +67,8 @@ filters a finding from any engine; that only adds findings. The filter for
 LOW-confidence phrasing in documentation files does not depend on length and
 still applies. The snippet for a long line masks every run of 15 or more
 characters that a provider credential can hold, recognised or not, so a URL in
-it is shortened too. A shorter password can print, as on a short line.
+it is shortened too. A password that is shorter, or that holds other characters, can print, as on a
+short line.
 
 ### Fixed — an MCP manifest that could not be parsed was reported as clean
 
