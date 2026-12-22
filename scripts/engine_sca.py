@@ -11,7 +11,8 @@ prefers the strongest cross-ecosystem option available and degrades gracefully:
 
 Static-by-construction dependency reads -- the SCA subprocess boundary:
 
-  * osv-scanner statically reads lockfiles; it never builds or runs the target.
+  * osv-scanner statically reads lockfiles. Its call analysis, which starts `go`
+    for a tree with a go.mod, is switched off.
   * pip-audit is invoked with --disable-pip (together with --no-deps), which
     forbids pip from resolving OR BUILDING the target's requirements. This is the
     load-bearing safety flag: --no-deps alone does NOT stop pip-audit from doing a
@@ -21,8 +22,10 @@ Static-by-construction dependency reads -- the SCA subprocess boundary:
     code is ever executed. It requires fully-pinned requirements; when a file
     cannot be audited that way, PRAETOR reports an ERROR and NEVER falls back to
     any resolving mode.
-  * npm audit reads the lockfile and queries advisories, with the registry pinned
-    on the command line so a target .npmrc cannot redirect the request.
+  * npm audit reads a copy of the lockfile and the dependency fields of package.json,
+    in a private directory outside the target. npm runs code that a project's own
+    configuration names, so it never runs in the target and never sees its .npmrc.
+    The registry is pinned on the command line as well.
 
 A non-zero exit WITH parseable output means "vulnerabilities found". A non-zero
 exit (or empty/unparseable output) WITHOUT parseable results is a tool ERROR and
@@ -33,13 +36,30 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import re
+import stat
+import shutil  # noqa: F401 -- unused here; tests patch shutil.which through this module
 import subprocess
 
 import core
 from core import Finding, Severity, Confidence, ENGINE_NOT_APPLICABLE
 
 _TIMEOUT = 300
+
+#: Largest npm lockfile or package.json that is copied. A lockfile of a very large
+#: monorepo is some 10 MB. A larger file gives an engine error, not a smaller scan.
+_MAX_NPM_FILE = 64 * 1024 * 1024
+
+#: The only package.json fields that npm gets to see. Others choose what runs: with
+#: `packageManager` or `volta` a version manager starts the npm version that the
+#: target names, and `devEngines` makes npm stop.
+_NPM_FIELDS = ("name", "version", "dependencies", "devDependencies",
+               "optionalDependencies", "peerDependencies", "overrides", "workspaces")
+
+#: What osv-scanner says about a flag it does not know, with exit code 127 (2.7.1).
+_OSV_USAGE_ERROR = 127
+_OSV_NO_SUCH_FLAG = re.compile(
+    r"(?:Incorrect Usage: )?flag provided but not defined: -{1,2}no-call-analysis\b")
 
 PY_MANIFESTS = ("requirements.txt", "requirements-dev.txt", "requirements.in",
                 "Pipfile.lock", "poetry.lock", "pyproject.toml")
@@ -151,11 +171,15 @@ def _osv_exclude_pattern(pattern: str) -> str:
     return "r:.*" + body.replace("/", r"[\\/]") + ".*"
 
 
-def _run_osv(target: str, excludes=None) -> dict:
-    exe = shutil.which("osv-scanner")
+def _run_osv(target: str, excludes=None, tools=None) -> dict:
+    tools = tools or core.ToolFinder(target)
+    exe = tools.find("osv-scanner")
     if not exe:
         return {"ok": False}
-    cmd = [exe, "--format", "json", "--recursive"]
+    # Call analysis is ON by default for Go and starts the `go` command on the target
+    # (measured with 2.7.1, `go version`). A release that does not know the flag stops
+    # with a usage error, which is reported below: retrying without it could start go.
+    cmd = [exe, "--format", "json", "--recursive", "--no-call-analysis=all"]
     for pattern in excludes or []:
         # OSV's recursive walk is its scan surface. Filtering findings afterward
         # would leave excluded nested worktrees costly (and possibly blocking) to
@@ -163,10 +187,22 @@ def _run_osv(target: str, excludes=None) -> dict:
         cmd.extend(["--experimental-exclude", _osv_exclude_pattern(pattern)])
     cmd.append(os.path.abspath(target))
     try:
-        r = core.run_tool(cmd, timeout=_TIMEOUT)
+        r = core.run_tool(cmd, timeout=_TIMEOUT, tools=tools)
     except Exception as e:  # noqa
         return {"ok": True, "status": "error", "detail": f"osv-scanner launch error: {e}", "findings": []}
     out = (r.stdout or "").strip()
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        data = None
+    # 🔴 RESULTS FIRST. stderr names every scanned path, so its text is partly the
+    # target's: a directory with the name of this message must not discard a report.
+    if data is None and r.returncode == _OSV_USAGE_ERROR:
+        for said in (r.stderr or "").splitlines():
+            if _OSV_NO_SUCH_FLAG.match(said):
+                return {"ok": True, "status": "error",
+                        "detail": f"osv-scanner is too old, upgrade it: {said[:160]}",
+                        "findings": []}
     if not out:
         # No output => osv-scanner analysed NOTHING. This must NEVER be reported as
         # a successful scan. An earlier version returned status "ok" here, commented
@@ -193,9 +229,7 @@ def _run_osv(target: str, excludes=None) -> dict:
                 "detail": (f"osv-scanner produced no output (exit {r.returncode}); "
                            "the scan did NOT complete and this is not a clean result"),
                 "findings": []}
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
+    if data is None:
         return {"ok": True, "status": "error", "detail": "unparseable osv-scanner JSON", "findings": []}
 
     findings = []
@@ -291,8 +325,9 @@ def _pip_audit_severity(v: dict) -> Severity:
     return Severity.MEDIUM
 
 
-def _run_pip_audit(manifests: list, target: str) -> dict:
-    exe = shutil.which("pip-audit")
+def _run_pip_audit(manifests: list, target: str, tools=None) -> dict:
+    tools = tools or core.ToolFinder(target)
+    exe = tools.find("pip-audit")
     if not exe:
         return {"ok": False}
     reqs = [m for m in manifests if os.path.basename(m) in ("requirements.txt", "requirements-dev.txt", "requirements.in")]
@@ -310,9 +345,9 @@ def _run_pip_audit(manifests: list, target: str) -> dict:
         # way, pip-audit exits without parseable output and we record an ERROR --
         # we NEVER retry in a resolving mode.
         cmd = [exe, "--format", "json", "--progress-spinner", "off",
-               "--no-deps", "--disable-pip", "-r", req]
+               "--no-deps", "--disable-pip", "-r", os.path.abspath(req)]
         try:
-            r = core.run_tool(cmd, timeout=_TIMEOUT)
+            r = core.run_tool(cmd, timeout=_TIMEOUT, tools=tools)
         except Exception as e:  # noqa
             errored = True
             detail_parts.append(f"pip-audit ERROR on {base}: {e}")
@@ -377,27 +412,63 @@ def _run_pip_audit(manifests: list, target: str) -> dict:
     return {"ok": True, "status": status, "detail": detail, "findings": findings}
 
 
-def _run_npm_audit(manifests: list, target: str) -> dict:
-    exe = shutil.which("npm")
+def _read_as_data(source: str) -> bytes:
+    """The content of one regular file of the target. Raises OSError otherwise.
+
+    The target chooses what lies at this path. A link could make npm read, and send
+    the names out of, a file outside the target; a pipe would block the scan.
+    """
+    if not stat.S_ISREG(os.lstat(source).st_mode):
+        raise OSError(f"{os.path.basename(source)} is not a regular file")
+    with open(source, "rb") as fh:
+        data = fh.read(_MAX_NPM_FILE + 1)
+    if len(data) > _MAX_NPM_FILE:
+        raise OSError(f"{os.path.basename(source)} is larger than {_MAX_NPM_FILE} bytes")
+    return data
+
+
+def _npm_project(lock: str, folder: str) -> None:
+    """Put into `folder` what `npm audit` needs from the project of `lock`."""
+    with open(os.path.join(folder, os.path.basename(lock)), "wb") as fh:
+        fh.write(_read_as_data(lock))
+    source = os.path.join(os.path.dirname(lock), "package.json")
+    if not os.path.lexists(source):
+        # npm audits a lockfile alone. It takes the nearest directory with a
+        # package.json or a node_modules as the project, so this keeps it here.
+        os.mkdir(os.path.join(folder, "node_modules"))
+        return
+    package = json.loads(_read_as_data(source))
+    if not isinstance(package, dict):
+        raise ValueError("package.json is not a JSON object")
+    with open(os.path.join(folder, "package.json"), "w", encoding="utf-8") as fh:
+        json.dump({k: package[k] for k in _NPM_FIELDS if k in package}, fh)
+
+
+def _run_npm_audit(manifests: list, target: str, tools=None) -> dict:
+    tools = tools or core.ToolFinder(target)
+    exe = tools.find("npm")
     if not exe:
         return {"ok": False}
-    dirs = sorted({os.path.dirname(m) for m in manifests if os.path.basename(m) in ("package-lock.json", "npm-shrinkwrap.json")})
-    if not dirs:
+    # One lockfile per directory. `sorted` puts npm-shrinkwrap.json first and `dict`
+    # keeps the last, so the reversed order keeps the one npm itself prefers.
+    locks = {os.path.dirname(m): m for m in sorted(manifests, reverse=True)
+             if os.path.basename(m) in ("package-lock.json", "npm-shrinkwrap.json")}
+    if not locks:
         return {"ok": False}
     findings = []
     detail_parts = []
     errored = False
-    for d in dirs:
-        # SAFETY: pin the registry on the command line so a target-controlled
-        # .npmrc in `d` cannot redirect the audit request (which carries the
-        # dependency list) to an attacker host -- CLI config outranks a project
-        # .npmrc. Residual trust (scoped-registry `@scope:registry=` entries and
-        # ${ENV} auth-token expansion in a target .npmrc) is documented in
-        # references/LIMITS.md and references/ARCHITECTURE.md.
+    for d, lock in sorted(locks.items()):
+        # SAFETY: npm runs in a private directory that holds only what `_npm_project`
+        # writes. In `d` it reads the target's .npmrc, and that file could make npm run
+        # a script of the target. The registry is pinned on the command line too, because
+        # the request carries the dependency list: CLI config outranks every .npmrc.
         cmd = [exe, "audit", "--json", "--audit-level", "low",
                "--registry", "https://registry.npmjs.org/"]
         try:
-            r = core.run_tool(cmd, timeout=_TIMEOUT, cwd=d)
+            with tools.workdir() as work:
+                _npm_project(lock, work)
+                r = core.run_tool(cmd, timeout=_TIMEOUT, tools=tools, cwd=work)
         except Exception as e:  # noqa
             errored = True
             detail_parts.append(f"npm audit ERROR in {d}: {e}")
@@ -420,9 +491,9 @@ def _run_npm_audit(manifests: list, target: str) -> dict:
             detail_parts.append(f"npm audit ERROR in {d}: {str(summary)[:200]}")
             continue
         try:
-            rel = os.path.relpath(os.path.join(d, "package-lock.json"), os.path.abspath(target)).replace("\\", "/")
+            rel = os.path.relpath(lock, os.path.abspath(target)).replace("\\", "/")
         except ValueError:
-            rel = "package-lock.json"
+            rel = os.path.basename(lock)
         # npm v7+ schema: data['vulnerabilities'] is a dict keyed by package.
         for name, v in (data.get("vulnerabilities", {}) or {}).items():
             sev = str(v.get("severity", "moderate"))
@@ -471,26 +542,30 @@ def run(target: str, backend: str = "auto", excludes=None) -> dict:
                 "detail": "no dependency manifests/lockfiles found", "backend": "none"}
 
     tried = []
+    tools = core.ToolFinder(target)
+
+    def _absent(name, otherwise):
+        return "refused, see below" if name in tools.refused else otherwise
 
     def try_osv():
-        res = _run_osv(target, excludes=excludes)
+        res = _run_osv(target, excludes=excludes, tools=tools)
         if res.get("ok"):
             return res
-        tried.append("osv-scanner: not installed")
+        tried.append("osv-scanner: " + _absent("osv-scanner", "not installed"))
         return None
 
     def try_pip():
-        res = _run_pip_audit(all_manifests, target)
+        res = _run_pip_audit(all_manifests, target, tools=tools)
         if res.get("ok"):
             return res
-        tried.append("pip-audit: not installed or no requirements.txt")
+        tried.append("pip-audit: " + _absent("pip-audit", "not installed or no requirements.txt"))
         return None
 
     def try_npm():
-        res = _run_npm_audit(all_manifests, target)
+        res = _run_npm_audit(all_manifests, target, tools=tools)
         if res.get("ok"):
             return res
-        tried.append("npm audit: npm missing or no package-lock.json")
+        tried.append("npm audit: " + _absent("npm", "npm missing or no package-lock.json"))
         return None
 
     order = {
@@ -514,7 +589,9 @@ def run(target: str, backend: str = "auto", excludes=None) -> dict:
             res["backend"] = res.get("detail", "").split()[0] if res.get("detail") else backend
             if tried:
                 res["detail"] = res.get("detail", "") + " | fallbacks: " + "; ".join(tried)
+            res["detail"] = tools.disclose(res.get("detail", ""))
             return res
 
     return {"findings": [], "status": "unavailable",
-            "detail": "no SCA backend available (" + "; ".join(tried) + ")", "backend": "none"}
+            "detail": tools.disclose("no SCA backend available (" + "; ".join(tried) + ")"),
+            "backend": "none"}

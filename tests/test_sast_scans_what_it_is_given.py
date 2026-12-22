@@ -20,6 +20,7 @@ command PRAETOR would run without running it, so the test does not depend on
 semgrep being installed.
 """
 
+import os
 import subprocess
 
 import engine_sast
@@ -52,7 +53,7 @@ def _capture_argv(monkeypatch, tmp_path):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(engine_sast.shutil, "which",
-                        lambda name: "/usr/bin/semgrep" if name == "semgrep" else None)
+                        lambda name: os.path.abspath("/usr/bin/semgrep") if name == "semgrep" else None)
     return calls
 
 
