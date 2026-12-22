@@ -23,19 +23,16 @@ and SARIF reports.
 
 The credentials of a snippet are now found first, masked together, and cut
 after that. The title and description of a finding, and the fix text of a SAST
-rule, are masked too. In a text of more than 4000 characters (1000 in an aisec
-or SAST finding), every run of 15 or more characters that a credential can hold
-is masked, recognised or not, so a URL there is shortened.
+rule, are masked too. In a text of more than 1000 characters, every run of 15 or
+more characters that a credential can hold is masked, recognised or not, so a
+URL there is shortened. For the snippet of a secrets finding, that limit is a
+line of 4000 characters.
 
 What changes for a reader of reports:
 
 - A snippet can show more or less of its line than before, because a mask can be
   shorter or longer than its credential.
 - A finding whose snippet changes gets a new fingerprint.
-- The low-entropy filter reads the description of an assignment finding. If a
-  credential is part of the variable name, its mask can take away the digits
-  that made the filter act. That finding then stays active, which can change
-  the exit code.
 
 What can still print:
 
@@ -44,9 +41,18 @@ What can still print:
 - a value that no pattern recognises, such as a key glued to other letters or to
   a second key of the same kind;
 - a key in an MCP server or hook command with a JSON escape beside it, because
-  the pattern sees the decoded text.
+  the pattern sees the decoded text;
+- a password in a connection string, in an aisec or SAST finding.
 
 The Rust port, which is not wired into the CLI, still cuts first.
+
+### Fixed — a variable name could filter its own secret finding
+
+The filter for low-entropy assignments looked for `2.`, `1.` or `0.` anywhere in
+the description of the finding. The description also holds the variable name, so
+a name such as `cfg2.password` moved a finding of low confidence to FILTERED,
+whatever the entropy of its value was. The filter now reads the entropy number.
+Such a finding stays active, which can change the exit code.
 
 ### Fixed — a long line no longer hides an injection or exfil match
 
