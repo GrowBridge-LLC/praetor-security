@@ -948,6 +948,9 @@ def _scan_html_comments(text: str, rel: str) -> list:
 MCP_MANIFEST_NAMES = {".mcp.json", "mcp.json", "claude_desktop_config.json",
                       "mcp_settings.json", "cline_mcp_settings.json"}
 
+# JSON-shaped extensions a loader may treat as config. Lowercased, with the dot.
+_MCP_JSON_EXTS = {".json", ".jsonc", ".json5"}
+
 # Env var names that carry a credential into a third-party server process.
 MCP_CRED_ENV = re.compile(r"(?i)(token|secret|passwd|password|credential|api[_-]?key|_key$|auth)")
 
@@ -962,15 +965,92 @@ def _mcp_line_of(text: str, name: str) -> int:
     return text.count("\n", 0, m.start()) + 1 if m else 1
 
 
+def _mcp_strip_leading_bom(text: str) -> str:
+    """Drop one leading UTF-8 BOM so a BOM cannot change the parse outcome.
+
+    `json.loads` rejects a leading U+FEFF (`Unexpected UTF-8 BOM`).
+    `serde_json::from_str` likewise rejects it (`expected value at line 1
+    column 1`). Both sides strip the same character before parsing so a
+    BOM-prefixed manifest is scanned as the same JSON without it. Leading
+    JSON whitespace is already accepted by both parsers and is left in
+    place.
+    """
+    if text.startswith("\ufeff"):
+        return text[1:]
+    return text
+
+
+def _mcp_unparsed_is_in_scope(rel: str) -> bool:
+    """True when a parse failure should be disclosed as unscanned.
+
+    A loader reads a manifest by a fixed name or as a JSON config file.
+    A Markdown or source file that mentions the key is not loaded as a
+    manifest. Disclose `mcp-manifest-unparsed` only when the basename
+    (lowercased) is in MCP_MANIFEST_NAMES, or the suffix (lowercased)
+    is `.json`, `.jsonc` or `.json5`. Any other type that merely contains
+    the quoted key and does not parse keeps the old behaviour: no finding.
+
+    This gate is `_scan_mcp` only. A real scan never opens a `.json5`
+    file, and never opens a file named exactly `.json`, `.jsonc` or
+    `.json5`, so those parse failures produce no CLI finding.
+    """
+    base = os.path.basename(rel.lower())
+    if base in MCP_MANIFEST_NAMES:
+        return True
+    # endswith, not splitext: splitext(".json") yields no extension, so a
+    # file named exactly ".json" / ".jsonc" / ".json5" would fall out of
+    # scope on this side while the Rust port still disclosed it. Fail safe:
+    # such a file is in scope for `_scan_mcp` on both sides. A real scan
+    # never opens those names.
+    return any(base.endswith(ext) for ext in _MCP_JSON_EXTS)
+
+
+def _mcp_unparsed_finding(rel: str, reason: str) -> Finding:
+    """Disclose that a manifest candidate could not be parsed.
+
+    Fail safe: "could not tell" is never reported as "no finding". The
+    reason class is one of "invalid JSON" or "nesting too deep".
+    """
+    return Finding(
+        engine="aisec",
+        rule_id="mcp-manifest-unparsed",
+        title="MCP manifest could not be parsed",
+        severity=Severity.INFO,
+        confidence=Confidence.HIGH,
+        file=rel,
+        line=1,
+        category="COVERAGE",
+        description=(
+            f"This MCP manifest could not be parsed ({reason}) and was NOT "
+            "scanned for MCP server risks."
+        ),
+        snippet=reason,
+        fix=("PRAETOR's strict JSON parser could not read this file (comments, "
+             "trailing commas, non-standard constants, invalid JSON, or nesting "
+             "too deep). Its MCP servers were not checked. Review the file by "
+             "hand or convert it to strict JSON to scan it."),
+        cwe="CWE-20",
+        owasp="LLM05: Supply Chain",
+        references=[REF_LLM],
+    )
+
+
 def _scan_mcp(text: str, rel: str) -> list:
     """Flag MCP servers a manifest would auto-start, and credentials handed to them."""
     base = os.path.basename(rel.lower())
     if base not in MCP_MANIFEST_NAMES and '"mcpServers"' not in text:
         return []
+    parse_text = _mcp_strip_leading_bom(text)
     try:
-        data = json.loads(text)
-    except (ValueError, RecursionError):
-        return []  # fail safe: unparseable is not evidence of anything
+        data = json.loads(parse_text)
+    except RecursionError:
+        if _mcp_unparsed_is_in_scope(rel):
+            return [_mcp_unparsed_finding(rel, "nesting too deep")]
+        return []
+    except ValueError:
+        if _mcp_unparsed_is_in_scope(rel):
+            return [_mcp_unparsed_finding(rel, "invalid JSON")]
+        return []
     if not isinstance(data, dict):
         return []
 
