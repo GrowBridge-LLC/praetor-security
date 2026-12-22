@@ -28,7 +28,8 @@ import math
 import re
 
 from core import (Finding, Severity, Confidence, split_lines,
-                  credential_spans, mask_spans, merge_spans, token_runs)
+                  credential_spans, mask_spans, merge_spans,
+                  redact_finding_snippet, token_runs)
 
 OWASP_SECRET = "A07:2021 Identification and Authentication Failures"
 CWE_SECRET = "CWE-798"  # Use of Hard-coded Credentials
@@ -800,8 +801,10 @@ def scan(scan_files, read_text) -> list:
                 # bounded, individually-redacted context; rebuilding a shared
                 # snippet from a three-megabyte line would put the whole minified
                 # bundle in the report.
-                shared_snippet = mask_spans(
-                    line, credential_spans(line, line_secrets)).strip()[:200]
+                # Masked again after the cut: a cut can free a key that was glued
+                # to other letters, and its pattern then matches what is left.
+                shared_snippet = redact_finding_snippet(mask_spans(
+                    line, credential_spans(line, line_secrets)).strip()[:200])
                 for finding in line_findings:
                     finding.snippet = shared_snippet
                 findings.extend(line_findings)

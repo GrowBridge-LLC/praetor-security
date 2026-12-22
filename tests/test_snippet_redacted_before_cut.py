@@ -77,7 +77,7 @@ class _FakeCompleted:
         self.stderr = ""
 
 
-def _scan_sast(monkeypatch, tmp_path, line):
+def _scan_sast(monkeypatch, tmp_path, line, text="fixture"):
     target = tmp_path / "a.py"
     target.write_text(line + "\n", encoding="utf-8")
     rules = os.path.join(os.path.dirname(__file__), "..", "rules", "semgrep-praetor.yaml")
@@ -89,7 +89,8 @@ def _scan_sast(monkeypatch, tmp_path, line):
             "end": {"line": 1},
             "extra": {
                 "lines": line,
-                "message": "fixture",
+                "message": text,
+                "fix": text,
                 "severity": "WARNING",
                 "metadata": {},
             },
@@ -483,3 +484,36 @@ def test_a_short_password_cut_by_the_window_end_is_masked():
                 if f.category == "SECRET":
                     assert not [i for i in range(len(password) - 4)
                                 if password[i:i + 5] in f.snippet], (gap, f.snippet)
+
+
+def test_a_key_that_the_cut_frees_from_other_letters_is_masked():
+    """Glued to other letters it is not recognised on the line. The cut can take
+    those letters away, and then the report holds a key that its pattern matches."""
+    token = "xo" + "xb-" + _numbered("7", 30)
+    freed = 0
+    for start in range(120, 200):
+        line = "pass" + 'word="aB3dE6gHq9" '
+        line += "!" * (start - len(line)) + token + "_x tail"
+        for f in _scan_secrets(line + "\n"):
+            if f.category == "SECRET":
+                freed += "********" in f.snippet[60:]
+                for _id, _t, pattern, *_ in engine_secrets.PROVIDERS:
+                    assert not pattern.search(f.snippet), (start, f.snippet)
+    assert freed, "no cut fell at the end of the key"
+
+
+def test_a_model_member_name_is_masked_before_it_is_cut():
+    import engine_model
+    token = _token(40)
+    for pad in range(150, 200):
+        f = engine_model._unrecognized_format_finding("m.pt", "x" * (pad - 1) + " " + token)
+        _hidden_beyond_ends(token, [f])
+
+
+def test_sast_message_and_fix_text_are_masked(monkeypatch, tmp_path):
+    token = _token(60)
+    for text in ("use " + token, "y " * 700 + token, "y " * 190 + token, "y " * 290 + token):
+        for f in _assert_finding_kept(_scan_sast(monkeypatch, tmp_path, "x = 1", text)):
+            assert f.description and f.fix
+            for shown in (f.description, f.fix):
+                assert not [g for g in _middle_grams(token[4:-4]) if g in shown], shown

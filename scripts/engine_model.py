@@ -51,7 +51,7 @@ import os
 import pickletools
 import zipfile
 
-from core import Finding, Severity, Confidence
+from core import Finding, Severity, Confidence, cut_snippet
 
 # --------------------------------------------------------------------------- #
 # References / classification constants
@@ -410,7 +410,7 @@ def _unrecognized_format_finding(rel, reason, location=None):
             "bytes and could not be disassembled as a pickle stream from byte 0. It was NOT "
             "scanned for dangerous content."
         ),
-        snippet=reason[:200],
+        snippet=cut_snippet(reason, 200),
         fix="Confirm this is actually a serialized-model file; if it is a format PRAETOR does not yet understand, treat it as unscanned, not as clean.",
         references=REF_MODEL,
     )
