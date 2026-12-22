@@ -113,6 +113,15 @@ _KNOWN_MCP_DIFFERENCE_LABELS = frozenset({
     "lone-surrogate-two-key-merge",
     "lone-surrogate-two-key-merge-txt",
     "nan-with-real-server",
+    "nan-config-txt",
+    "nan-notes-md",
+    "nan-settings-yaml",
+    "overflow-1e999-config-txt",
+    "overflow-1e999-notes-md",
+    "overflow-1e999-settings-yaml",
+    "depth-200-config-txt",
+    "depth-200-notes-md",
+    "depth-200-settings-yaml",
 })
 
 

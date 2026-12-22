@@ -26,14 +26,28 @@ list, and never opens a file named exactly `.json`, `.jsonc` or `.json5`,
 because the walker takes no extension from a bare dot-name. Those parse
 failures therefore produce no finding in a real scan.
 
-The disclosure fires only when a loader would read the file as a manifest:
-the basename is one of the known manifest names, or the suffix is
-`.json`, `.jsonc` or `.json5`. In a real scan the walker opens named
+A parse failure that Python's `json.loads` also rejects (prose, a
+truncated snippet) is disclosed only when a loader would read the file as
+a manifest: the basename is one of the known manifest names, or the suffix
+is `.json`, `.jsonc` or `.json5`. In a real scan the walker opens named
 manifests such as `.mcp.json`, and files whose extension is `.json` or
-`.jsonc`. A Markdown or source file that merely mentions the quoted key
-and does not parse stays silent, matching the previous behaviour. A
-leading UTF-8 BOM is stripped before parse on both sides, so a BOM cannot
-hide a real server or change a disclosure.
+`.jsonc`. A Markdown or source file that fails for one of those shared
+reasons stays silent, matching Python. A leading UTF-8 BOM is stripped
+before parse on both sides, so a BOM cannot hide a real server or change
+a disclosure.
+
+On the Rust port, three parse failures that Python accepts are disclosed
+for every file that passes the same first filter as Python (a known
+manifest name, or text that contains the quoted key `"mcpServers"`),
+whatever the suffix. The parser's error category selects them. A syntax
+error whose cause is `recursion limit exceeded` or `number out of range`
+is one. A syntax error whose cause is `expected value` or `invalid
+number` is one only when the text at the reported line and column is the
+literal `NaN`, `Infinity`, or `-Infinity`. `1e999` is the out-of-range
+case. Nesting of 200 arrays is the recursion case. A `config.txt`,
+`notes.md`, `settings.yaml`, or `mcp.conf` file with one of those
+failures gets `mcp-manifest-unparsed`. The same names with a truncated
+snippet stay silent.
 
 A `.json` file with comments that contains `"mcpServers"` now gets that
 INFO finding. `--fail-on INFO` therefore turns exit 0 into exit 1 for
@@ -45,8 +59,11 @@ findings are kept. In an object key, distinct entries may merge after the
 replacement. Whenever the surrogate pre-pass rewrote inside an object key
 and the scan went on to scan servers in that document, the scan emits a
 COVERAGE / INFO finding as well, whatever the file name. The file-type
-scope stays only for the parse-failure disclosure: a Markdown or source
-file that does not parse stays quiet. The rule id stays
+scope does not apply to that key-merge disclosure. It also does not apply
+to a first parse error that Python accepts (non-finite literal, number
+out of range, recursion limit): those are disclosed for every name that
+passed the first filter. A Markdown or source file that fails for a
+reason Python also rejects stays quiet. The rule id stays
 `mcp-manifest-unparsed`: a distinct id is not clearer for this known
 difference, and the identical-set corpus does not compare these cases.
 The title and text say the file parsed and that server entries may have
@@ -62,7 +79,11 @@ too deep.
 The Rust corpus loader skips a known-difference case only when its label
 is on the same fixed allow-list as the Python runner
 (`lone-surrogate-two-key-merge`, `lone-surrogate-two-key-merge-txt`,
-`nan-with-real-server`). An unknown label fails. Rust reports the
+`nan-with-real-server`, `nan-config-txt`, `nan-notes-md`,
+`nan-settings-yaml`, `overflow-1e999-config-txt`,
+`overflow-1e999-notes-md`, `overflow-1e999-settings-yaml`,
+`depth-200-config-txt`, `depth-200-notes-md`, `depth-200-settings-yaml`).
+An unknown label fails. Rust reports the
 key-merge disclosure on each key-merge known-difference case; a remaining
 benign finding alone does not pass. Other allow-listed known-difference
 cases still require at least one finding, a real finding or the
@@ -71,7 +92,8 @@ disclosure.
 Known Python/Rust differences, each disclosed or kept out of the
 identical-set corpus:
 - Nesting depth. Past `serde_json`'s default recursion limit the port
-  emits the disclosure; Python can still emit the real MCP findings.
+  emits the disclosure for every file that passed the first filter;
+  Python can still emit the real MCP findings.
   The Python `json.loads` limit varies by interpreter version and
   build; on CPython 3.14 it also depends on the C stack size. The gap
   band is therefore version-dependent. Measured on this tree: CPython
@@ -81,13 +103,14 @@ identical-set corpus:
   parsed 2998 nested arrays, and RecursionError started at depth 9998
   for the bare construction (9997 for the wrapped construction).
 - `NaN`, `Infinity` and `-Infinity`. Python `json.loads` accepts them;
-  `serde_json` rejects them, so Rust discloses where Python finds.
+  `serde_json` rejects them, so Rust discloses where Python finds, on
+  every name that passed the first filter, not only on a JSON suffix.
 - Lone-surrogate object keys, as above.
 - After a key rewrite, a non-object top level or a missing `mcpServers`
   object: Rust emits the key-merge disclosure; Python returns nothing.
 - Numbers that overflow IEEE-754, such as `1e999`. Python accepts them
   as infinity; `serde_json` rejects them, so Rust discloses where Python
-  finds.
+  finds, on every name that passed the first filter.
 Content-level gaps that need not flip a rule id: large integers can
 stringify differently, and nested arrays or objects in `command`/`args`
 render as JSON text on the Rust side rather than Python `repr`. This list
@@ -97,7 +120,7 @@ changes, or fields the differential identity set does not compare
 
 The port is still not wired into the live CLI.
 
-Self-scan pin unchanged (66 active / 13 filtered).
+Self-scan pin unchanged (67 active / 12 filtered).
 
 ### Fixed — the air-gap advice for SCA was wrong
 

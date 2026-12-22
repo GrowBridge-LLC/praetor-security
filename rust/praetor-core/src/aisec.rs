@@ -339,17 +339,17 @@ fn mcp_strip_leading_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
-/// True when a parse failure should be disclosed as unscanned.
+/// True when every parse failure of this name is disclosed.
 ///
 /// A loader reads a manifest by a fixed name or as a JSON config file.
-/// A Markdown or source file that mentions the key is not loaded as a
-/// manifest. Disclose `mcp-manifest-unparsed` only when the basename
-/// (lowercased) is in `MCP_MANIFEST_NAMES`, or the suffix (lowercased)
-/// is `.json`, `.jsonc` or `.json5`. Any other type that merely contains
-/// the quoted key and does not parse keeps the old behaviour: no finding.
-/// This gate is `scan_mcp` only. A real Python scan never opens a
-/// `.json5` file, and never opens a file named exactly `.json`, `.jsonc`
-/// or `.json5`.
+/// The basename (lowercased) is in `MCP_MANIFEST_NAMES`, or the suffix
+/// (lowercased) is `.json`, `.jsonc` or `.json5`. A file named exactly
+/// `.json`, `.jsonc` or `.json5` is in scope. This gate is not the whole
+/// disclosure rule: a non-finite literal, a number out of range, or the
+/// recursion limit is disclosed for every name that passed `scan_mcp`'s
+/// first filter. A failure Python's `json.loads` also raises stays silent
+/// for every other name. A real Python scan never opens a `.json5` file,
+/// and never opens a file named exactly `.json`, `.jsonc` or `.json5`.
 fn mcp_unparsed_is_in_scope(rel: &str) -> bool {
     let base = basename_lower(rel);
     if MCP_MANIFEST_NAMES.iter().any(|&name| name == base) {
@@ -365,12 +365,110 @@ const MCP_KEY_MERGE_REASON: &str =
 
 const MCP_KEY_MERGE_FIX: &str = "The file parsed, but a lone surrogate in an object key was replaced and distinct server entries may have merged. Review the file by hand; treat the MCP server list as incomplete.";
 
+/// The parser's displayed cause, without the ` at line N column M` suffix.
+fn parser_error_cause(err: &serde_json::Error) -> String {
+    let rendered = err.to_string();
+    match rendered.rfind(" at line ") {
+        Some(index) => rendered[..index].to_string(),
+        None => rendered,
+    }
+}
+
 fn mcp_parse_reason(err: &serde_json::Error) -> &'static str {
-    if err.to_string().contains("recursion limit exceeded") {
+    if err.classify() == serde_json::error::Category::Syntax
+        && parser_error_cause(err) == "recursion limit exceeded"
+    {
         "nesting too deep"
     } else {
         "invalid JSON"
     }
+}
+
+/// Byte offset of the parser's reported position. Column is a 1-based
+/// byte index on that line, matching `serde_json`'s `Position`.
+fn byte_offset_at(text: &str, line: usize, column: usize) -> Option<usize> {
+    if line == 0 || column == 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut line_start = 0usize;
+    if line > 1 {
+        let mut current = 1usize;
+        let mut found = false;
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                current += 1;
+                if current == line {
+                    line_start = index + 1;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    let offset = line_start.checked_add(column - 1)?;
+    if offset >= bytes.len() || !text.is_char_boundary(offset) {
+        return None;
+    }
+    Some(offset)
+}
+
+fn json_value_ends_at(bytes: &[u8], offset: usize) -> bool {
+    match bytes.get(offset) {
+        None => true,
+        Some(byte) => matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']'),
+    }
+}
+
+fn literal_at(text: &str, offset: usize, literal: &str) -> bool {
+    let rest = match text.get(offset..) {
+        Some(rest) => rest,
+        None => return false,
+    };
+    if !rest.starts_with(literal) {
+        return false;
+    }
+    json_value_ends_at(text.as_bytes(), offset + literal.len())
+}
+
+/// `NaN`, `Infinity`, or `-Infinity` sitting at the parser's error position.
+/// `serde_json` reports `expected value` or `invalid number` for these.
+/// The cause string does not name the literal, so the literal is read from
+/// the text at that position. A trailing-character error is not this case
+/// even when the leftover byte starts one of those words.
+fn non_finite_literal_at(text: &str, err: &serde_json::Error) -> bool {
+    let cause = parser_error_cause(err);
+    if cause != "expected value" && cause != "invalid number" {
+        return false;
+    }
+    let Some(offset) = byte_offset_at(text, err.line(), err.column()) else {
+        return false;
+    };
+    literal_at(text, offset, "NaN")
+        || literal_at(text, offset, "Infinity")
+        || literal_at(text, offset, "-Infinity")
+}
+
+/// True when the first error is one Python's `json.loads` accepts.
+///
+/// The parser's error category selects the class. Recursion and an
+/// out-of-range number are syntax errors with those cause strings.
+/// A non-finite literal is a syntax error of `expected value` or
+/// `invalid number`, distinguished by the text at the error position.
+/// Any other category, including end-of-input, is a failure Python
+/// also has.
+fn python_accepts_this_error(parsed: &str, err: &serde_json::Error) -> bool {
+    if err.classify() != serde_json::error::Category::Syntax {
+        return false;
+    }
+    let cause = parser_error_cause(err);
+    if cause == "recursion limit exceeded" || cause == "number out of range" {
+        return true;
+    }
+    non_finite_literal_at(parsed, err)
 }
 
 fn mcp_unparsed_finding(rel: &str, reason: &str) -> Finding {
@@ -416,7 +514,9 @@ fn mcp_key_merge_finding(rel: &str) -> Finding {
 /// Emit the key-merge disclosure whenever the surrogate pre-pass rewrote
 /// inside an object key. The file name does not matter: `scan_mcp` scans
 /// servers in any file that contains `"mcpServers"` and parses. The
-/// file-type scope applies only to the parse-failure disclosure.
+/// file-type scope does not apply here. It also does not apply to a Rust
+/// parse failure Python accepts (non-finite literal, out-of-range number,
+/// recursion limit). It still applies to a parse failure Python also rejects.
 fn mcp_key_merge_if_rewritten(rel: &str, key_rewrite: bool) -> Option<Finding> {
     if key_rewrite {
         Some(mcp_key_merge_finding(rel))
@@ -428,12 +528,14 @@ fn mcp_key_merge_if_rewritten(rel: &str, key_rewrite: bool) -> Option<Finding> {
 /// `scripts/engine_aisec.py` `_scan_mcp`. Flags MCP servers a
 /// manifest would auto-start, and credentials handed to them.
 ///
-/// Fail-safe by construction: a parse failure of a file that a loader
-/// would read as a manifest (fixed name, or a `.json` / `.jsonc` /
-/// `.json5` suffix) produces one `mcp-manifest-unparsed` disclosure,
-/// never an empty list. A Markdown or source file that merely contains
-/// the quoted key and does not parse stays silent, matching `main`.
-/// A real Python scan never opens a `.json5` file.
+/// Fail-safe by construction: a parse failure produces one
+/// `mcp-manifest-unparsed` disclosure, never an empty list, when the
+/// file is a loader-shaped manifest (fixed name, or a `.json` /
+/// `.jsonc` / `.json5` suffix), and also when the first error is one
+/// Python's `json.loads` accepts. A Markdown or source file whose first
+/// error is one Python also raises (prose, a truncated snippet) stays
+/// silent, matching Python. A real Python scan never opens a `.json5`
+/// file.
 /// A non-object top level, a missing/non-object `mcpServers`, a non-object
 /// server entry, or a non-array `args` still produce zero findings after a
 /// successful parse when no object key was rewritten, and the function
@@ -451,26 +553,34 @@ fn mcp_key_merge_if_rewritten(rel: &str, key_rewrite: bool) -> Option<Finding> {
 ///   `scan_mcp` went on to scan servers in that document, the scan emits
 ///   `mcp-manifest-unparsed` in addition to whatever it found, whatever
 ///   the file name. The title and text say the file parsed and that
-///   server entries may have merged. The file-type scope stays only for
-///   the parse-failure disclosure. Valid pairs and `\\ud800` are
-///   unchanged.
+///   server entries may have merged. The file-type scope does not apply
+///   to that disclosure. It also does not apply when the first parse
+///   error is a non-finite literal, a number out of range, or the
+///   recursion limit: those are disclosed for every name that passed
+///   the first filter. A failure Python also raises stays limited to
+///   loader-shaped names. Valid pairs and `\\ud800` are unchanged.
 /// - A leading UTF-8 BOM is stripped before parse on both sides. Both
 ///   `json.loads` and `serde_json` reject a leading BOM; stripping it
 ///   keeps a BOM-prefixed manifest on the same path as the same JSON
 ///   without the BOM. Leading JSON whitespace is accepted by both
 ///   parsers and does not change the outcome.
-/// - A `serde_json` parse failure returns the disclosure only when the
-///   file is a manifest by name or has a JSON config suffix. A file
-///   named exactly `.json`, `.jsonc` or `.json5` is in scope for
-///   `scan_mcp` on both sides. Truncated JSON and nesting past
-///   `serde_json`'s default recursion limit are covered. `scan_mcp`
-///   also discloses empty text for a named manifest; the Python
-///   `scan()` skips empty files before `_scan_mcp` runs, so a real CLI
-///   scan of an empty named manifest does not emit the disclosure. A
-///   real Python scan never opens a `.json5` file, and never opens a
-///   file named exactly `.json`, `.jsonc` or `.json5`. A `.md` or
-///   `.py` file that contains the quoted key and does not parse is
-///   not disclosed.
+/// - A `serde_json` parse failure is classified from the parser's error
+///   category, and a non-finite literal from the text at the error's
+///   line and column. Recursion (`recursion limit exceeded`) and a
+///   number out of range are syntax errors. `NaN`, `Infinity`, and
+///   `-Infinity` are syntax errors of `expected value` or `invalid
+///   number` whose source span is that literal. Those three are
+///   disclosed for every name that passed the same first filter as
+///   Python, whatever the suffix. A shared failure (prose, a truncated
+///   snippet, end of input) is disclosed only for a manifest name or a
+///   `.json` / `.jsonc` / `.json5` suffix, including a file named exactly
+///   `.json`, `.jsonc` or `.json5`. `scan_mcp` also discloses empty text
+///   for a named manifest; the Python `scan()` skips empty files before
+///   `_scan_mcp` runs, so a real CLI scan of an empty named manifest
+///   does not emit the disclosure. A real Python scan never opens a
+///   `.json5` file, and never opens a file named exactly `.json`,
+///   `.jsonc` or `.json5`. A `.md` or `.py` file whose first error is
+///   one Python also raises is not disclosed.
 /// - Known Python/Rust differences, each disclosed or kept out of the
 ///   identical-set corpus:
 ///   1. Nesting depth. `serde_json` still fails at its default limit
@@ -486,12 +596,14 @@ fn mcp_key_merge_if_rewritten(rel: &str, key_rewrite: bool) -> Option<Finding> {
 ///      construction (9997 for the wrapped construction). For depths
 ///      between the Rust
 ///      limit and the running interpreter's limit Python emits the real
-///      MCP findings and this port emits the disclosure. `unbounded_depth`
-///      stays off; no new crate. The result is never empty at depths 126,
-///      127, 128, 200, 1500 or 20000 on this VM.
+///      MCP findings and this port emits the disclosure, for every name
+///      that passed the first filter, not only for a JSON suffix.
+///      `unbounded_depth` stays off; no new crate. The result is never
+///      empty at depths 126, 127, 128, 200, 1500 or 20000 on this VM.
 ///   2. `NaN`, `Infinity` and `-Infinity`. Python `json.loads` accepts
 ///      them; `serde_json` rejects them, so Rust discloses where Python
-///      finds.
+///      finds, including on a `.txt`, `.md`, `.yaml`, or `.conf` file
+///      that passed the first filter.
 ///   3. Lone-surrogate object keys. After the rewrite, distinct keys
 ///      may merge on the Rust side; Python keeps both entries. Rust
 ///      discloses the possible merge whenever it went on to scan
@@ -502,7 +614,7 @@ fn mcp_key_merge_if_rewritten(rel: &str, key_rewrite: bool) -> Option<Finding> {
 ///   5. Numbers that overflow IEEE-754 (`1e999` in the measured case).
 ///      Python `json.loads` accepts them as infinity; `serde_json`
 ///      rejects them as out of range, so Rust discloses where Python
-///      finds.
+///      finds, on every name that passed the first filter.
 ///   Content-level gaps that do not necessarily flip a `rule_id`:
 ///   `json_scalar_str` loses precision on integers outside the exact
 ///   i64/u64/f64 range, and nested arrays/objects in `command`/`args`
@@ -524,7 +636,7 @@ pub fn scan_mcp(text: &str, rel: &str) -> Vec<Finding> {
     let data: serde_json::Value = match serde_json::from_str(&rewritten) {
         Ok(v) => v,
         Err(err) => {
-            if mcp_unparsed_is_in_scope(rel) {
+            if mcp_unparsed_is_in_scope(rel) || python_accepts_this_error(&rewritten, &err) {
                 return vec![mcp_unparsed_finding(rel, mcp_parse_reason(&err))];
             }
             return Vec::new();
@@ -666,6 +778,15 @@ pub mod differential {
         "lone-surrogate-two-key-merge",
         "lone-surrogate-two-key-merge-txt",
         "nan-with-real-server",
+        "nan-config-txt",
+        "nan-notes-md",
+        "nan-settings-yaml",
+        "overflow-1e999-config-txt",
+        "overflow-1e999-notes-md",
+        "overflow-1e999-settings-yaml",
+        "depth-200-config-txt",
+        "depth-200-notes-md",
+        "depth-200-settings-yaml",
     ];
 
     fn parse_corpus(corpus: &str) -> (Vec<(String, String, String)>, Vec<(String, String, String)>) {
@@ -1165,36 +1286,51 @@ mod tests {
         assert!(!findings[1].description.contains("LOG_LEVEL"));
     }
 
+    fn corpus_with_allow_listed_known_differences(head: &str) -> String {
+        let labels = [
+            "lone-surrogate-two-key-merge",
+            "lone-surrogate-two-key-merge-txt",
+            "nan-with-real-server",
+            "nan-config-txt",
+            "nan-notes-md",
+            "nan-settings-yaml",
+            "overflow-1e999-config-txt",
+            "overflow-1e999-notes-md",
+            "overflow-1e999-settings-yaml",
+            "depth-200-config-txt",
+            "depth-200-notes-md",
+            "depth-200-settings-yaml",
+        ];
+        let mut corpus = String::from(head);
+        if !corpus.ends_with('\n') {
+            corpus.push('\n');
+        }
+        for (index, label) in labels.iter().enumerate() {
+            corpus.push_str(&format!(
+                "{{\"label\": \"{label}\", \"path\": \"cases/kd-{index}/f.txt\", \"manifest\": \"{{}}\", \"known_difference\": true}}\n"
+            ));
+        }
+        corpus
+    }
+
     #[test]
     fn differential_signature_matches_committed_contract_shape() {
-        let corpus = concat!(
-            r#"{"label": "t", "path": "cases/t/.mcp.json", "manifest": "{\n  \"mcpServers\": {\n    \"files\": {\n      \"command\": \"node\",\n      \"args\": [\"./server.js\"]\n    }\n  }\n}"}"#,
-            "\n",
-            r#"{"label": "lone-surrogate-two-key-merge", "path": "cases/kd-merge/.mcp.json", "manifest": "{}", "known_difference": true}"#,
-            "\n",
-            r#"{"label": "lone-surrogate-two-key-merge-txt", "path": "cases/kd-merge-txt/notes.txt", "manifest": "{}", "known_difference": true}"#,
-            "\n",
-            r#"{"label": "nan-with-real-server", "path": "cases/kd-nan/.mcp.json", "manifest": "{}", "known_difference": true}"#,
+        let corpus = corpus_with_allow_listed_known_differences(
+            "{\"label\": \"t\", \"path\": \"cases/t/.mcp.json\", \"manifest\": \"{\\n  \\\"mcpServers\\\": {\\n    \\\"files\\\": {\\n      \\\"command\\\": \\\"node\\\",\\n      \\\"args\\\": [\\\"./server.js\\\"]\\n    }\\n  }\\n}\"}",
         );
-        let cases = differential::cases(corpus);
+        let cases = differential::cases(&corpus);
         assert_eq!(cases.len(), 1);
-        let sig = differential::signature(corpus);
+        let sig = differential::signature(&corpus);
         assert_eq!(sig, "aisec|mcp-server-autostart|cases/t/.mcp.json|3");
     }
 
     #[test]
     #[should_panic(expected = "is marked known_difference but is not in the allow-list")]
     fn unknown_known_difference_label_fails() {
-        let corpus = concat!(
-            r#"{"label": "not-on-the-allow-list", "path": "cases/unknown/.mcp.json", "manifest": "{}", "known_difference": true}"#,
-            "\n",
-            r#"{"label": "lone-surrogate-two-key-merge", "path": "cases/kd-merge/.mcp.json", "manifest": "{}", "known_difference": true}"#,
-            "\n",
-            r#"{"label": "lone-surrogate-two-key-merge-txt", "path": "cases/kd-merge-txt/notes.txt", "manifest": "{}", "known_difference": true}"#,
-            "\n",
-            r#"{"label": "nan-with-real-server", "path": "cases/kd-nan/.mcp.json", "manifest": "{}", "known_difference": true}"#,
+        let corpus = corpus_with_allow_listed_known_differences(
+            "{\"label\": \"not-on-the-allow-list\", \"path\": \"cases/unknown/.mcp.json\", \"manifest\": \"{}\", \"known_difference\": true}",
         );
-        let _ = differential::cases(corpus);
+        let _ = differential::cases(&corpus);
     }
 
     #[test]
@@ -1203,8 +1339,8 @@ mod tests {
         let cases = differential::known_difference_cases(corpus);
         assert_eq!(
             cases.len(),
-            3,
-            "the allow-list has three known-difference cases"
+            12,
+            "the allow-list has twelve known-difference cases"
         );
         for (label, path, manifest) in cases {
             let findings = scan_mcp(&manifest, &path);
@@ -1219,5 +1355,76 @@ mod tests {
                 "known-difference case {label} returned no finding and no disclosure"
             );
         }
+    }
+
+    fn server_with_literal(literal: &str) -> String {
+        format!(
+            "{{\"mcpServers\": {{\"files\": {{\"command\": \"node\", \"args\": [\"./server.js\"]}}}}, \"x\": {literal}}}"
+        )
+    }
+
+    /// Names that pass the first filter and are not loader-shaped manifests.
+    const NON_MANIFEST_NAMES: &[&str] = &["config.txt", "notes.md", "settings.yaml", "mcp.conf"];
+    /// Loader-shaped names: JSON suffixes, a bare dot-name, and a manifest basename.
+    const MANIFEST_SUFFIX_NAMES: &[&str] = &[
+        "config.json",
+        "settings.jsonc",
+        "settings.json5",
+        ".json",
+        ".mcp.json",
+    ];
+
+    #[test]
+    fn python_accepted_gaps_are_disclosed_for_every_suffix_class() {
+        let gaps = [
+            (server_with_literal("NaN"), "invalid JSON"),
+            (server_with_literal("Infinity"), "invalid JSON"),
+            (server_with_literal("-Infinity"), "invalid JSON"),
+            (server_with_literal("1e999"), "invalid JSON"),
+            (nested_manifest(200), "nesting too deep"),
+        ];
+        for (text, reason) in &gaps {
+            for name in NON_MANIFEST_NAMES.iter().chain(MANIFEST_SUFFIX_NAMES.iter()) {
+                let findings = scan_mcp(text, name);
+                assert_unparsed(&findings, reason);
+                assert_eq!(findings[0].file, *name, "{name} / {reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_parse_failures_stay_silent_off_manifest_and_disclose_on_manifest() {
+        let truncated = r#"{"mcpServers": { broken json"#;
+        for name in NON_MANIFEST_NAMES {
+            assert!(
+                scan_mcp(truncated, name).is_empty(),
+                "{name} disclosed a truncated snippet"
+            );
+        }
+        for name in MANIFEST_SUFFIX_NAMES {
+            let findings = scan_mcp(truncated, name);
+            assert_unparsed(&findings, "invalid JSON");
+            assert_eq!(findings[0].file, *name);
+        }
+        let prose = "# notes\nThe snippet is truncated: {\"mcpServers\": { broken\n";
+        assert!(scan_mcp(prose, "notes.md").is_empty());
+        let prose_mentioning_nan =
+            "# notes\nSee \"mcpServers\" and the word NaN in the example: { broken\n";
+        assert!(scan_mcp(prose_mentioning_nan, "notes.md").is_empty());
+    }
+
+    #[test]
+    fn python_accepted_gap_still_requires_the_first_filter() {
+        let text = r#"{"x": NaN}"#;
+        assert!(scan_mcp(text, "config.txt").is_empty());
+        assert_unparsed(&scan_mcp(text, ".mcp.json"), "invalid JSON");
+    }
+
+    #[test]
+    fn non_finite_literal_on_its_own_line_is_read_at_the_error_position() {
+        let text = "{\n  \"mcpServers\": {\"files\": {\"command\": \"node\", \"args\": [\"./server.js\"]}},\n  \"x\": -Infinity\n}";
+        assert_unparsed(&scan_mcp(text, "settings.yaml"), "invalid JSON");
+        let nan = "{\n  \"mcpServers\": {\"files\": {\"command\": \"node\", \"args\": [\"./server.js\"]}},\n  \"x\": NaN\n}";
+        assert_unparsed(&scan_mcp(nan, "config.txt"), "invalid JSON");
     }
 }

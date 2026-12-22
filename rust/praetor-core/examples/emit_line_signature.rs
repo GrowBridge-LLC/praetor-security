@@ -24,7 +24,7 @@
 //!     secrets_signature secrets|rule|path|line ...
 //!     mcp_cases 53
 //!     mcp_signature aisec|rule|path|line ...
-//!     mcp_known_difference_cases 3
+//!     mcp_known_difference_cases 12
 
 use praetor_core::{aisec, secrets, text};
 

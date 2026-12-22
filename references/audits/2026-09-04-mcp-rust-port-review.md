@@ -17,8 +17,11 @@ for a parse failure of a named manifest, or of a file whose suffix is
 `.json`, `.jsonc` or `.json5`. A real scan never opens a `.json5` file,
 because `.json5` is not in the walker text-extension list, so a broken
 `.json5` manifest gets no finding on the CLI. A Markdown or source file that
-merely contains the quoted key and does not parse stays silent, because a
-loader does not read that file as a manifest. Lone UTF-16 surrogate escapes are rewritten to `\uFFFD` before the
+merely contains the quoted key and fails for a reason Python also rejects
+stays silent, because a loader does not read that file as a manifest.
+**Superseded for a non-finite literal, an out-of-range number, and the
+recursion limit by the 2026-12-21 note:** those are disclosed for every
+name that passed the first filter. Lone UTF-16 surrogate escapes are rewritten to `\uFFFD` before the
 Rust parse. **Superseded by the 2026-12-20 text:** a rewrite inside an
 object key can merge distinct entries, so a real server entry can still be
 dropped; that case is disclosed, not closed. A leading UTF-8 BOM
@@ -32,8 +35,11 @@ corpus is now 51 cases. **Still not wired into the live CLI.**
 port silently. In a value they are replaced and findings are kept. In a key,
 entries may merge. Whenever the surrogate pre-pass rewrote inside an object
 key and `scan_mcp` went on to scan servers in that document, the scan
-discloses that, whatever the file name. The file-type scope stays only for
-the parse-failure disclosure. The key-merge case is not closed. `_scan_mcp`
+discloses that, whatever the file name. The file-type scope stays for a
+parse failure Python also rejects. It does not cover a non-finite literal,
+an out-of-range number, or the recursion limit: those are disclosed for
+every name that passed the first filter (see the 2026-12-21 note). The
+key-merge case is not closed. `_scan_mcp`
 treats a file named exactly `.json`, `.jsonc` or `.json5` as in scope on
 both sides for a parse failure. A real scan never opens those names,
 because the walker takes no extension from a bare dot-name. Known
@@ -46,6 +52,22 @@ rewrite whose top level is not an object or whose `mcpServers` value is
 not an object (Rust emits the key-merge disclosure, Python returns
 nothing), and IEEE-754 overflow such as `1e999`. The identical-set corpus
 is 53 cases.
+**Still not wired into the live CLI.**
+
+**Status update, 2026-12-21.** A parse failure Python's `json.loads` also
+rejects (prose, a truncated snippet) is still disclosed only for a manifest
+name or a `.json` / `.jsonc` / `.json5` suffix. A first error Python accepts
+and `serde_json` rejects is disclosed for every file that passes the same
+first filter as Python, whatever the suffix. Those errors are a non-finite
+literal (`NaN`, `Infinity`, `-Infinity`), a number out of range (`1e999`),
+and nesting past the recursion limit. The kind comes from the parser error
+category; the literal is read from the text at the error's line and column.
+A `config.txt`, `notes.md`, or `settings.yaml` file in that set is not
+silent. The file-type limit stated in the 2026-12-19 and 2026-12-20 notes
+does not cover these three failures. The identical-set corpus is 54 cases.
+Nine known-difference cases record `NaN`, `1e999`, and depth 200 on
+`config.txt`, `notes.md`, and `settings.yaml`. One prose `.md` file with a
+broken snippet stays silent on both sides.
 **Still not wired into the live CLI.**
 
 ## Method
@@ -124,8 +146,10 @@ followed by `ud800` are left unchanged.
 silently. In a value they are replaced and findings are kept. In a key,
 entries may merge. Whenever the surrogate pre-pass rewrote inside an object
 key and `scan_mcp` went on to scan servers in that document, the scan
-discloses that, whatever the file name. The file-type scope stays only for
-the parse-failure disclosure. The key-merge case is not closed: Python
+discloses that, whatever the file name. The file-type scope stays for a
+parse failure Python also rejects, and does not cover a non-finite literal,
+an out-of-range number, or the recursion limit (see the 2026-12-21 note).
+The key-merge case is not closed: Python
 still keeps both keys. Known remaining Python/Rust differences include the
 nesting-depth band, `NaN` / `Infinity` / `-Infinity`, the key merge, a
 key rewrite whose top level is not an object or whose `mcpServers` value
@@ -187,8 +211,10 @@ undersells the big-integer precision gap) as a follow-up, not a blocker.
    replaced and findings are kept; a lone surrogate in a key may merge
    entries. Whenever the surrogate pre-pass rewrote inside an object key
    and `scan_mcp` went on to scan servers in that document, the scan
-   discloses that, whatever the file name. The file-type scope stays only
-   for the parse-failure disclosure. The key-merge case is not closed.
+   discloses that, whatever the file name. The file-type scope stays for a
+   parse failure Python also rejects, and does not cover a non-finite
+   literal, an out-of-range number, or the recursion limit (see the
+   2026-12-21 note). The key-merge case is not closed.
 2. Finding 3 gets at least one corpus case so the gate can see the
    divergence class going forward, and the misleading doc comment in
    `aisec.rs` gets corrected.
