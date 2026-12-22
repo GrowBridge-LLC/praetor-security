@@ -122,6 +122,42 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   manifests, git hooks. A vendor spelling absent from those lists is still
   invisible inside a skipped directory. The **prose** rules deliberately do not
   run over vendored trees at all.
+- **Named gap — long-line window overlap.** INJECTION and EXFIL run over a line
+  longer than 6000 characters in overlapping windows, on the line and on a
+  whitespace-collapsed copy of that line. The overlap is 1024 characters. The
+  collapsed copy closes every span that was long only because of whitespace:
+  `\s+` or `\s*` between tokens; the leading `^\s*` on
+  `prompt-injection-system-role`; and `sudo\s+\S` on `privilege-escalation`
+  (`\S` itself is one character). `markdown-image-exfil` is no longer a window
+  gap: on a line longer than 6000 characters a dedicated linear check walks
+  `](` + `http(s)://` anchors. The URL runs from after `https?://` to the
+  first whitespace or `)`. The regex needs that terminator to be `)`. The
+  check then looks at every keyword occurrence, including overlapping ones,
+  and every `?` in the last 513 characters of that URL (200 after the
+  keyword, the longest keyword, 300 between `?` and the keyword, and
+  the `?` itself), with the same IGNORECASE
+  keyword list as the regex, measured on the original characters, and
+  applies the same query-string bounds as the regex. Anchors that share a
+  terminator already examined are skipped. A keyword after the `)` does
+  not count. The check may report more than the regex: it does not require
+  `[` before `]`. Independent of window size. A
+  match whose span still exceeds the overlap after whitespace is collapsed
+  can sit across a window boundary and be missed. Those remaining unbounded
+  spans, inspected rule by rule in the INJECTION and EXFIL tables, are:
+  `remote-code-pipe` `python[0-9.]*`; and `sensitive-file-read`
+  `id_[a-z0-9]+`. Every other INJECTION / EXFIL match is bounded by the
+  regex once whitespace runs are one character, or is covered by the
+  markdown-image-exfil whole-line check. This list cannot cover homoglyph
+  scanning or the decoded-payload pass, which still skip the long line; it
+  cannot cover a rule added later without re-reading those tables; and it
+  cannot cover filler that is not whitespace. Homoglyph scanning and the
+  decoded-payload pass still skip the long line; the coverage finding names
+  that. Python `re` treats a window's end as the end of the string, so `\b`,
+  `$` and `\Z` can match in the middle of a word at a window edge. That only
+  adds findings. Line-oriented suppression passes in `scripts/praetor.py`
+  keep a finding whose line is longer than the aisec 6000-character cap,
+  without examining that line. Unproven means keep. Length is not a reason
+  to suppress. The filter for LOW-confidence phrasing in documentation stays.
 
 ## Attack chains (the `chains` report section)
 
@@ -172,6 +208,7 @@ credential.
 |---|---|---|
 | `--max-file-size` (3 MB) | the whole file, every engine | `file-too-large-skipped` finding + `meta.scope.oversize_files` |
 | 4000-char line | the UNANCHORED secrets passes only; provider and connection-string rules still run in overlapping windows | `secrets-long-line-skip` finding, naming which passes ran |
+| 6000-char line | homoglyph scanning and the decoded-payload pass; INJECTION and EXFIL still run in overlapping windows on the line and on a whitespace-collapsed copy. `markdown-image-exfil` is also checked on the whole long line. A match whose span exceeds the overlap even after collapse is a named gap (see aisec above). Line-oriented suppression keeps a finding on such a line without examining it | `aisec-long-line-skip` finding, naming which passes skipped and which ran in windows |
 | decode depth 1 | anything wrapped more than once | stated here; no per-file finding |
 | `--exclude`, skip dirs | matching paths | `meta.scope.skipped_dirs`, `excluded_by_pattern` |
 
