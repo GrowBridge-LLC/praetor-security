@@ -556,10 +556,12 @@ def _bounded_snippet(line: str, secret: str, at: int, spans: list) -> str:
     values = {secret} | {line[s:e] for s, e in near if e - s <= hi - lo}
     near = near + token_runs(line, lo, hi)
     for value in values:
-        again = line.find(value, lo, hi)
+        # Past each end too: a copy that the end cuts shows in part.
+        end = hi + len(value) - 1
+        again = line.find(value, max(0, lo - len(value) + 1), end)
         while again >= 0:
             near.append((again, again + len(value)))
-            again = line.find(value, again + len(value), hi)
+            again = line.find(value, again + len(value), end)
     piece = mask_spans(line, merge_spans(near), lo, hi)
     return ("..." if lo else "") + piece.strip()[:200] + ("..." if hi < len(line) else "")
 
@@ -729,6 +731,7 @@ def scan(scan_files, read_text) -> list:
                 continue
 
             # generic keyword assignment (+ entropy gate)
+            named = None        # the line's credential spans: once, not for each match
             for m in GENERIC.finditer(line):
                 name = m.group("name")
                 value = _generic_value(m)
@@ -742,7 +745,9 @@ def scan(scan_files, read_text) -> list:
                     continue
                 conf = Confidence.MEDIUM if ent >= 3.5 else Confidence.LOW
                 # The "name" can be the end of another credential on this line.
-                name = mask_spans(line, credential_spans(line), *m.span("name"))
+                if named is None:
+                    named = credential_spans(line)
+                name = mask_spans(line, named, *m.span("name"))
                 _add_line_secret(line_findings, line_secrets, Finding(
                     engine="secrets", rule_id="hardcoded-secret-assignment",
                     title=f"Possible hard-coded secret assigned to `{name}`",

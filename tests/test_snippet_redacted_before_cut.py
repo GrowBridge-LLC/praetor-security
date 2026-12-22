@@ -459,3 +459,27 @@ def test_a_long_description_is_masked_without_recognition(monkeypatch):
     monkeypatch.setattr(core, "credential_spans", lambda *a, **k: 1 / 0)
     token = _token(3000)
     assert token[8:-8] not in core.mask_text("a server named " + token)
+
+
+def test_the_spans_of_a_line_are_found_once_not_for_each_assignment(monkeypatch):
+    calls = []
+    real = engine_secrets.credential_spans
+    monkeypatch.setattr(engine_secrets, "credential_spans",
+                        lambda *a: calls.append(1) or real(*a))
+    line = ('pw' + 'd:"aB3dE6' + 'gH" ') * 200
+    assert len(line) < 4000
+    found = _scan_secrets(line + "\n")
+    assert len(found) >= 200
+    assert len(calls) <= 2, len(calls)
+
+
+def test_a_short_password_cut_by_the_window_end_is_masked():
+    password = "Hunt3r!" + "z9_x9Q"
+    url = "postgres" + "://app:" + password + "@db1/app"
+    for gap in range(90, 125):
+        for line in ("- " * 3500 + url + " " * gap + password + " -" * 100,
+                     "- " * 3500 + password + " " * gap + url + " -" * 100):
+            for f in _scan_secrets(line + "\n"):
+                if f.category == "SECRET":
+                    assert not [i for i in range(len(password) - 4)
+                                if password[i:i + 5] in f.snippet], (gap, f.snippet)

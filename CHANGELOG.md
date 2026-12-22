@@ -30,15 +30,18 @@ it was masked.
 
 All credentials are now found first, masked together, and the result is cut
 afterwards. The title, description and rule fix text of a finding are masked in
-the same way. In a text of more than 1000 characters, and beside a match on a
-line of more than 4000, every run of 15 or more characters that a credential can
-hold is masked instead, recognised or not, so a URL there is shortened too.
+the same way. In an aisec or SAST text of more than 1000 characters, and in a
+secrets snippet from a line of more than 4000, every run of 15 or more
+characters that a credential can hold is masked instead, recognised or not, so a
+URL there is shortened too.
 
 What still prints: a file name, because it locates the finding; the start of a
 short encoded blob that a rule decoded, also when a name before it makes it look
 like a key; and a value that no pattern recognises in the text that the snippet
 shows. For an MCP server or a hook that text is the decoded JSON, so an escape
-beside a key can hide it from the pattern. A finding whose snippet
+beside a key can hide it from the pattern. So can a second key of the same kind
+that is glued to the first. A mask is shorter than its credential, so a snippet
+can also show text that was past the cut before. A finding whose snippet
 changes also gets a new fingerprint, because the fingerprint is derived
 from the redacted snippet. The Rust port, which is not wired into the CLI,
 still cuts first.
