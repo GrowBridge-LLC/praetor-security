@@ -12,6 +12,14 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+### Fixed — a variable name could filter its own secret finding
+
+The filter for low-entropy assignments looked for `2.`, `1.` or `0.` anywhere in
+the description of the finding. The description also holds the variable name, so
+a name such as `cfg2.password` moved a finding of low confidence to FILTERED,
+whatever the entropy of its value was. The filter now reads the entropy number.
+Such a finding stays active, which can change the exit code.
+
 ### Fixed — a long line no longer hides an injection or exfil match
 
 aisec skipped every line longer than 6000 characters in the homoglyph pass,
