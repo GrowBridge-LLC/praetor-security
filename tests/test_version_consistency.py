@@ -29,6 +29,9 @@ import pathlib
 import re
 import sys
 
+import pytest
+import yaml
+
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 sys.path.insert(0, str(_ROOT / "scripts"))
@@ -91,6 +94,48 @@ def test_the_action_defaults_to_its_matching_pypi_release():
         f"action.yml installs {match.group(1)!r} by default, but this Action is "
         f"version {praetor.VERSION!r}"
     )
+
+
+def test_python_floor_and_ci_matrix_cover_both_supported_edges():
+    project = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    workflow = (_ROOT / ".github/workflows/invariants.yml").read_text(encoding="utf-8")
+    assert 'requires-python = ">=3.10"' in project
+    assert workflow.count("python-version: ['3.10', '3.14']") == 2
+
+
+@pytest.mark.parametrize("required", ["invariants", "semgrep-live"])
+def test_the_required_checks_report_under_their_exact_names(required):
+    """The repository requires these two names. A matrix job reports as
+    "invariants (3.10)", so a required matrix job would never report at all."""
+    workflow = yaml.safe_load(
+        (_ROOT / ".github/workflows/invariants.yml").read_text(encoding="utf-8"))
+    job, matrix = workflow["jobs"][required], workflow["jobs"][required + "-matrix"]
+    assert "strategy" not in job and "name" not in job, "the job would report under another name"
+    assert matrix["strategy"]["matrix"]["python-version"] == ["3.10", "3.14"]
+    assert not matrix.get("continue-on-error") and not job.get("continue-on-error")
+    assert job["needs"] == required + "-matrix"
+    # Without it a failed matrix SKIPS this job, and a skipped check counts as passed.
+    assert job["if"] == "always()"
+    step, = job["steps"]
+    assert step["env"]["RESULT"] == "${{ needs.%s-matrix.result }}" % required
+    # The last command decides the job. Anything but success is a failure.
+    assert step["run"].splitlines()[-1] == '[ "$RESULT" = success ]'
+
+
+def test_every_tracked_semgrep_install_surface_uses_the_same_exact_pin():
+    project = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    pin_match = re.search(r'sast\s*=\s*\["semgrep==([0-9.]+)"\]', project)
+    assert pin_match, "the sast extra must use one exact Semgrep pin"
+    pin = pin_match.group(1)
+    surfaces = {
+        "workflow": _ROOT / ".github/workflows/invariants.yml",
+        "README": _ROOT / "README.md",
+        "skill": _ROOT / "SKILL.md",
+        "pre-commit hook": _ROOT / ".pre-commit-hooks.yaml",
+    }
+    for label, path in surfaces.items():
+        text = path.read_text(encoding="utf-8")
+        assert f"semgrep=={pin}" in text, f"{label} does not install semgrep=={pin}"
 
 
 def test_the_version_is_semver():

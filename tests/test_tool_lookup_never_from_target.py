@@ -9,7 +9,8 @@ is searched even when PATH is clean. Standing inside a hostile tree and running
 name. Reproduced on Linux before the fix, for sast and for sca.
 
 A trusted program can still LOAD target code: from its working directory, from
-PYTHONPATH, or because a project file tells it to. The last section covers that.
+PYTHONPATH, or because a project file tells it to. A section below covers that. The
+last section covers the commands that find out what SAST covers, before the scan.
 
 Most tests here plant a real, harmless script and really run the engine: the
 script writes its own path to a sentinel file, so "it did not run" is measured and
@@ -464,7 +465,7 @@ def test_every_caller_hands_its_finder_to_run_tool():
                     getattr(node.func, "attr", ""), getattr(node.func, "id", "")):
                 calls += 1
                 assert "tools" in [k.arg for k in node.keywords], f"{path.name}:{node.lineno}"
-    assert calls >= 7, f"premise: only {calls} call sites were seen"
+    assert calls >= 10, f"premise: only {calls} call sites were seen"
 
 
 def _planted_module(folder, name, sentinel):
@@ -727,7 +728,9 @@ def test_a_config_that_semgrep_does_not_read_as_a_local_file_is_left_alone(world
     assert os.path.exists(config), "premise: the planted path answers to that name"
     seen, _ = _record_launches(world, "sast", "semgrep", extra=[config])
     cmd = seen[-1][0]
-    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "--config"][-1] == config
+    # `~` is the operator's home directory, never a folder of that name in the tree.
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "--config"][-1] == (
+        os.path.expanduser(config))
 
 
 @pytest.mark.parametrize("tool", ["semgrep", "wsl"])
@@ -776,7 +779,8 @@ def test_a_relative_operator_config_still_names_the_operators_file(world, tool):
     configs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--config"]
     mine = str(world.target / "mine.yaml")
     assert configs[-3:] == [{"semgrep": mine, "wsl": engine_sast._win_to_wsl(mine),
-                             "docker": "/rules/mine.yaml"}[tool], "p/ci", "auto"]
+                             "docker": engine_sast._docker_local_config_mount(mine)[1],
+                             }[tool], "p/ci", "auto"]
 
 
 @pytest.mark.parametrize("tool", ["semgrep", "wsl", "docker"])
@@ -797,3 +801,294 @@ def test_a_finding_maps_to_the_same_file_from_the_neutral_directory(world, tool)
     world.monkeypatch.setattr(subprocess, "run", fake_run)
     res = world.scan("sast")
     assert [(f.file, f.snippet) for f in res["findings"]] == [("a.py", "x = 1")], res
+
+
+# --------------------------------------------------------------------------- #
+# SAST coverage: the commands that run BEFORE the scan
+# --------------------------------------------------------------------------- #
+
+_DUMP = ('config = Valid { rules =\n  [{ Rule.id = ("r", _);\n'
+         '  target_selector = (Some [Python; Javascript; Typescript]);\n'
+         '  target_analyzer = x; paths = None; }];\n  invalid_rules = [];\n}\n')
+_EXTENSIONS = ("Language to supported file extension mappings:\n"
+               "python->.py\njs->.js\nts->.ts\nbash->.sh\n")
+
+
+def _semgrep_says(cmd, engine="/opt/engine/semgrep-core", scan=None):
+    """What a working semgrep, wsl or docker answers to each command of the engine."""
+    if "-lc" in cmd:
+        return "/home/u/bin/semgrep\n"
+    if "--dump-engine-path" in cmd:
+        return engine + "\n"
+    if "-dump_extensions" in cmd:
+        return _EXTENSIONS
+    if "dump-config" in cmd:
+        return _DUMP
+    if "--json" in cmd:
+        return json.dumps(scan or {"results": [], "errors": [], "paths": {"scanned": []}})
+    return "1.177.0\n"
+
+
+def _files(world, *names):
+    return [types.SimpleNamespace(relpath=n, abspath=str(world.target / n)) for n in names]
+
+
+def _coverage(world, target=".", files=("a.py",), **kwargs):
+    return engine_sast.language_coverage(
+        _files(world, *files), str(world.rules), target=target, **kwargs)
+
+
+@pytest.mark.parametrize("target", [".", None], ids=["target", "no-target-given"])
+@pytest.mark.parametrize("entry", [".", "", "bin", "<target>/bin"],
+                         ids=["dot", "empty", "relative", "absolute-in-target"])
+def test_coverage_never_starts_a_planted_tool(world, entry, target):
+    """`count_code_files` gives no target, and its files still say what the tree is."""
+    world.path(entry.replace("<target>", str(world.target)), world.ops)
+    with pytest.raises(engine_sast.RulesetRuntimeUnavailable) as caught:
+        _coverage(world, target)
+    assert world.ran() == [], (
+        f"INVARIANT 1: coverage started a program out of the scanned tree: {world.ran()}")
+    assert "REFUSED semgrep at " in str(caught.value), "the refusal is not reported"
+
+
+@pytest.mark.parametrize("gated,expected", [(False, 0), (True, 3)])
+def test_a_planted_semgrep_makes_sast_unavailable_through_the_cli(world, capsys, gated, expected):
+    world.path(".", world.ops)
+    argv = [".", "--engines", "sast", "--no-registry", "--format", "json", "--quiet"]
+    rc = praetor.main(argv + (["--fail-on", "HIGH"] if gated else []))
+    sast = json.loads(capsys.readouterr().out)["meta"]["engines"]["sast"]
+    assert sast["status"] == core.ENGINE_UNAVAILABLE and "REFUSED semgrep" in sast["detail"], sast
+    assert rc == expected and world.ran() == []
+
+
+@pytest.mark.parametrize("runtime", ["native", "wsl", "docker"])
+def test_every_coverage_launch_is_located_private_and_filtered(world, runtime):
+    exe = _plant(world.ops, {"native": "semgrep"}.get(runtime, runtime), world.sentinel)
+    # Planted copies come first: neither a launch nor its child may see them.
+    world.path("", world.target / "bin", world.ops)
+    world.monkeypatch.setenv("SEMGREP_SEND_METRICS", "on")
+    started, root = [], os.path.realpath(world.target)
+
+    def fake_run(cmd, **kwargs):
+        started.append(cmd)
+        cwd, env = kwargs["cwd"], kwargs["env"]
+        assert os.path.commonpath([root, os.path.realpath(cwd)]) != root and not os.listdir(cwd)
+        assert env["PATH"] == str(world.ops) and env["PYTHONSAFEPATH"] == "1"
+        assert {env[k] for k in ("TMPDIR", "TEMP", "TMP")} == {cwd}
+        if "show" in cmd or "scan" in cmd or "-dump_extensions" in cmd:
+            assert (env["SEMGREP_SEND_METRICS"], env["SEMGREP_ENABLE_VERSION_CHECK"]) == ("off", "0")
+        return subprocess.CompletedProcess(cmd, 0, _semgrep_says(cmd), "")
+
+    world.monkeypatch.setattr(subprocess, "run", fake_run)
+    coverage = _coverage(world, extra_configs=["p/ci"])
+    assert coverage["covered"] == {"python"} and coverage["eligible_files"] == 1, coverage
+
+    for kind, count in (("--dump-engine-path", 1), ("-dump_extensions", 1), ("dump-config", 2)):
+        assert sum(kind in cmd for cmd in started) == count, f"premise: {kind} was not seen"
+    engine = {"native": "/opt/engine/semgrep-core"}.get(runtime)
+    assert {cmd[0] for cmd in started} <= {str(exe), engine or str(exe)}, started
+    if runtime == "wsl":
+        # What follows `wsl -d <distro>` is a program as well.
+        assert all(cmd[3].startswith("/") or cmd[3:5] == ["bash", "-lc"] for cmd in started), started
+
+
+@pytest.mark.parametrize("through", ["path", "link"])
+def test_a_trusted_semgrep_cannot_point_at_an_engine_in_the_target(world, through):
+    """The launcher names the program that parses the target. Really started here."""
+    engine = _plant(world.target / "bin", "semgrep-core", world.sentinel)
+    if through == "link":
+        link = world.ops / engine.name
+        link.symlink_to(engine)
+        engine = link
+    _python_tool(world, "semgrep", (
+        "import sys\n"
+        f"print({str(engine)!r} if '--dump-engine-path' in sys.argv else '1.177.0')\n"))
+    with pytest.raises(engine_sast.RulesetRuntimeUnavailable, match="REFUSED the semgrep engine"):
+        _coverage(world)
+    assert world.ran() == [], "INVARIANT 1: an engine out of the scanned tree was started"
+
+
+def test_a_wsl_engine_in_the_target_is_refused(world):
+    _plant(world.ops, "wsl", world.sentinel)
+    world.path(world.ops)
+    world.monkeypatch.setattr(engine_sast, "_win_to_wsl", lambda p: "/mnt/c" + os.path.abspath(p))
+    engine = "/mnt/c" + str(world.target).upper() + "/bin/semgrep-core"
+    started = []
+
+    def fake_run(cmd, **kwargs):
+        started.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, _semgrep_says(cmd, engine), "")
+
+    world.monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(engine_sast.RulesetRuntimeUnavailable, match="REFUSED the semgrep engine"):
+        _coverage(world, prefer="wsl")
+    assert not any(engine in cmd for cmd in started), started
+
+
+@pytest.mark.parametrize("target", [".", "app.py"], ids=["tree", "single-file"])
+def test_the_second_parser_run_keeps_the_rules_of_the_real_target(world, target):
+    """A copy of the file is scanned as a tree of its own. For THAT tree the planted
+    semgrep lies outside, so a finder made for the copy would start it."""
+    source = world.target / "app.py"
+    source.write_text("#!/usr/bin/env node\nnew Function(x)\n", encoding="utf-8")
+    exe = _plant(world.ops, "semgrep", world.sentinel)
+    world.path(world.target / "bin", world.ops)
+    world.monkeypatch.setattr(tempfile, "tempdir", str(world.target))
+    scans, root = [], os.path.realpath(world.target)
+
+    def fake_run(cmd, **kwargs):
+        assert (cmd[0], kwargs["env"]["PATH"]) == (str(exe), str(world.ops)), cmd
+        scan = None
+        if "--json" in cmd:
+            scans.append(cmd[-1])
+            scan = {"results": [{"path": cmd[-1], "check_id": "operator-rule",
+                                 "start": {"line": 2}}] if len(scans) > 1 else [],
+                    "errors": [], "paths": {"scanned": [cmd[-1]]}}
+        return subprocess.CompletedProcess(cmd, 0, _semgrep_says(cmd, scan=scan), "")
+
+    world.monkeypatch.setattr(subprocess, "run", fake_run)
+    res = engine_sast.run(target, str(world.rules), use_registry=False,
+                          additional_languages={str(source): "javascript"})
+    assert len(scans) == 2, f"premise: the second parser must have run: {res}"
+    assert os.path.commonpath([root, os.path.realpath(scans[1])]) != root, (
+        "the copy was written into the scanned tree")
+    assert not os.path.exists(scans[1]), "the copy was left behind"
+    assert res["status"] == core.ENGINE_OK, res
+    assert [(f.file, f.snippet) for f in res["findings"]] == [("app.py", "new Function(x)")]
+
+
+@pytest.mark.parametrize("honor,status", [(True, core.ENGINE_OK), (False, core.ENGINE_ERROR)])
+def test_the_second_parser_run_follows_the_operators_marker_choice(world, honor, status):
+    """An old semgrep rejects --disable-nosem and then drops marked lines itself."""
+    source = world.target / "app.py"
+    source.write_text("#!/usr/bin/env node\nnew Function(x)\n", encoding="utf-8")
+    _plant(world.ops, "semgrep", world.sentinel)
+    world.path(world.ops)
+
+    def fake_run(cmd, **kwargs):
+        if "--disable-nosem" in cmd:
+            return subprocess.CompletedProcess(cmd, 2, "", "unknown option --disable-nosem")
+        scan = {"results": [], "errors": [], "paths": {"scanned": [cmd[-1]]}}
+        return subprocess.CompletedProcess(cmd, 0, _semgrep_says(cmd, scan=scan), "")
+
+    world.monkeypatch.setattr(subprocess, "run", fake_run)
+    res = engine_sast.run(".", str(world.rules), use_registry=False, honor_inline_ignores=honor,
+                          additional_languages={str(source): "javascript"})
+    assert res["status"] == status, res
+    assert bool(res["findings"]) is not honor, res["findings"]
+
+
+@pytest.mark.parametrize("languages,filtered", [
+    ("[javascript]", True), ("[javascript, python]", False), ("[generic]", False),
+    ("[regex]", False)])
+def test_only_a_rule_of_another_parser_is_filtered_on_an_unknown_name(world, languages, filtered):
+    """A generic rule reads every file, so the shebang says nothing about it."""
+    script = world.target / "hook"
+    script.write_text("#!/usr/bin/env python3\nx\n", encoding="utf-8")
+    rules = world.ops / "rules.yaml"
+    rules.write_text("rules:\n  - id: a-rule\n    languages: " + languages + "\n"
+                     "    severity: ERROR\n    message: m\n    pattern: x\n", encoding="ascii")
+    _plant(world.ops, "semgrep", world.sentinel)
+    world.path(world.ops)
+    scan = {"results": [{"path": str(script), "check_id": "a-rule", "start": {"line": 2}}],
+            "errors": [], "paths": {"scanned": [str(script)]}}
+    world.monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, _semgrep_says(cmd, scan=scan), ""))
+    res = engine_sast.run(".", str(rules), use_registry=False, shebang_targets=[str(script)],
+                          shebang_languages={str(script): "python"})
+    finding, = res["findings"]
+    assert (finding.filtered, bool(finding.filter_reason)) == (filtered, filtered), finding
+
+
+def test_run_tool_adds_variables_and_never_replaces_the_search_paths(world):
+    exe = _plant(world.ops, "npm", world.sentinel)
+    seen = []
+    world.monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: seen.append(kw["env"]))
+    core.run_tool([str(exe)], timeout=20, tools=core.ToolFinder("."), env={"SEMGREP_X": "1"})
+    assert seen[0]["SEMGREP_X"] == "1" and seen[0]["PYTHONSAFEPATH"] == "1"
+    # A copy of the whole environment is how the filter would be lost.
+    for name in ("PATH", "Path", "PYTHONPATH", "PYTHONSAFEPATH", "NODE_OPTIONS", "NODE_PATH",
+                 "NoDefaultCurrentDirectoryInExePath"):
+        with pytest.raises(ValueError, match="search paths"):
+            core.run_tool([str(exe)], timeout=20, tools=core.ToolFinder("."), env={name: "x"})
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("mode", ["native", "wsl", "docker"])
+@pytest.mark.parametrize("config", ["https://semgrep.dev/p/x", "p/ci", "s/x", "auto", "r2c",
+                                    "code,secrets", "~nobody-has-this-name/org.yaml"])
+def test_coverage_never_reads_a_registry_name_as_a_file_of_the_tree(world, config, mode):
+    planted = world.target / config
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_text("rules: []\n", encoding="utf-8")
+    assert os.path.exists(config), "premise: the planted path answers to that name"
+    prefix = {"native": ["/x/semgrep"], "wsl": ["/x/wsl", "-d", "U", "/x/semgrep"],
+              "docker": ["/x/docker"]}[mode]
+    cmd = engine_sast._dump_config_command({"mode": mode, "prefix": prefix}, config)
+    assert cmd[-1] == config and "-v" not in cmd, cmd
+    # Nor may the planted file turn the operator's ruleset into one of the target.
+    assert not engine_sast._config_crosses_target_trust_boundary(config, ".")
+
+
+def test_a_rule_file_beside_a_single_file_target_gives_no_coverage(world):
+    """For a tool that directory is the target, and for a rule file it is no safer."""
+    (world.target / "run.sh").write_text("echo x\n", encoding="utf-8")
+    beside, outside = world.target / "mine.yaml", world.ops / "org.yaml"
+    for path in (beside, outside):
+        path.write_text("rules: []\n", encoding="utf-8")
+    _plant(world.ops, "semgrep", world.sentinel)
+    world.path(world.ops)
+    dump = _DUMP.replace("Python; ", "Python; Bash; ")
+    world.monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, dump if str(world.rules) not in cmd and "dump-config" in cmd
+        else _semgrep_says(cmd), ""))
+    for config, covered in ((beside, set()), (outside, {"shell"})):
+        got = _coverage(world, "run.sh", ("run.sh",), extra_configs=[os.path.relpath(config)])
+        assert got["covered"] == covered, (config, got)
+        assert bool(got["ignored_target_configs"]) is not bool(covered)
+
+
+@pytest.mark.parametrize("answers", [True, False], ids=["metadata", "no-metadata"])
+def test_a_semgrep_that_opened_nothing_is_an_error_also_without_metadata(
+        world, capsys, answers):
+    """Without the extension list no file is eligible, and a guard that expects 0 files
+    is off. A semgrep that opened none of the Python files must still not pass."""
+    _plant(world.ops, "semgrep", world.sentinel)
+    world.path(world.ops)
+
+    def fake_run(cmd, **kwargs):
+        broken = "-dump_extensions" in cmd and not answers
+        return subprocess.CompletedProcess(cmd, int(broken), "" if broken else _semgrep_says(cmd), "")
+
+    world.monkeypatch.setattr(subprocess, "run", fake_run)
+    rc = praetor.main([".", "--engines", "secrets,sast", "--no-registry", "--format", "json",
+                       "--quiet", "--fail-on", "HIGH"])
+    sast = json.loads(capsys.readouterr().out)["meta"]["engines"]["sast"]
+    assert sast["status"] == core.ENGINE_ERROR and "scope disagreement" in sast["detail"], sast
+    assert rc == 3
+
+
+def test_a_live_scan_with_the_real_semgrep_runs_nothing_from_a_hostile_tree(world):
+    """End to end, from inside the tree, with the pinned semgrep that CI installs."""
+    real = shutil.which("semgrep")
+    assert real, "this gate needs the pinned semgrep on PATH"
+    for name in ("semgrep-core", "pysemgrep", "osemgrep", "python", "python3", "env", "sh"):
+        _plant(world.target, name, world.sentinel)
+    for name in ("semgrep", "yaml", "json", "attr"):
+        _planted_module(world.target / "lib", name, world.sentinel)
+        (world.target / (name + ".py")).write_text(
+            f"open({str(world.sentinel)!r}, 'a').write('target-module ')\n", encoding="utf-8")
+    (world.target / "b.py").write_text(
+        "#!/usr/bin/env node\neval(user_input)\n", encoding="utf-8")
+    env = {**os.environ, "PATH": os.pathsep.join([".", "", os.path.dirname(real), os.environ["PATH"]])}
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [sys.executable, praetor.__file__, ".", "--engines", "sast", "--no-registry",
+         "--format", "json", "--quiet", "--semgrep-runtime", "native"],
+        cwd=world.target, env=env, capture_output=True, timeout=300)
+    doc = json.loads(proc.stdout)
+    assert world.ran() == [], f"INVARIANT 1: target code ran: {world.ran()}"
+    sast = doc["meta"]["engines"]["sast"]
+    assert sast["status"] == core.ENGINE_OK and "REFUSED semgrep at " in sast["detail"], sast
+    assert ("b.py", "praetor-py-eval-exec") in {
+        (f["file"], f["rule_id"]) for f in doc["findings"]}, doc["findings"]

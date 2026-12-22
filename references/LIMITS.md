@@ -34,6 +34,8 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   outside the scan target, so a tool in the scanned project's own virtual
   environment is refused, and that engine is `unavailable` unless another copy exists.
   For a single-file target, the directory of that file counts as the target.
+- **A rule file inside the target does not count as coverage.** A `--semgrep-config`
+  path in the target runs, and its findings count, but the coverage line ignores it.
 - **The operator's own settings are trusted.** The tools run in an empty temporary
   directory, with PATH and PYTHONPATH entries that lead into the target removed.
   These are NOT checked: other variables that name code by an absolute path in the

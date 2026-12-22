@@ -55,8 +55,11 @@ from core import (Severity, engine_blind_spots, ENGINE_OK, ENGINE_NOT_APPLICABLE
 #: 5.0 adds the `no-coverage` engine status. This is a MAJOR bump because a
 #: consumer exhaustively matching status words must handle the named gap rather
 #: than treating an unknown word as success.
-#: 5.1 adds `meta.inline_ignores` (`honored`, `marker_findings`). Additive;
-#: a 5.0 consumer ignores it.
+#: 5.1 adds `meta.semgrep_version` and, on the sast engine record,
+#: `scanned_file_count`. Additive; a 5.0 consumer ignores both.
+#: 5.2 adds `meta.inline_ignores` (`honored`, `marker_findings`). Additive;
+#: a 5.1 consumer ignores it. 5.1 without that key is published, so its meaning
+#: is fixed: the key gets the next number, although it was written first.
 #:
 #: 🔴 THE KEY SHIPPED BEFORE THIS NUMBER MOVED, AND THAT IS THE DEFECT WORTH
 #: RECORDING. `walked_nothing` was added in commit 3e8bc0f while
@@ -66,7 +69,7 @@ from core import (Severity, engine_blind_spots, ENGINE_OK, ENGINE_NOT_APPLICABLE
 #: the gate catches this: `test_the_schema_version_is_major_minor` checks the
 #: SHAPE of the number, and no test relates a new report key to a bump.
 #: ⇒ **Adding a key to the report means editing this line in the same commit.**
-SCHEMA_VERSION = "5.1"
+SCHEMA_VERSION = "5.2"
 
 _SEV_ORDER = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO]
 
@@ -118,7 +121,8 @@ def _engine_status_block(meta: dict) -> list:
         status = info.get("status", "?")
         detail = info.get("detail", "")
         mark = _STATUS_MARKS.get(status, "[BLIND]")
-        if status == ENGINE_OK and core.sast_no_coverage_details(detail):
+        if (name == "sast" and status == ENGINE_OK
+                and core.sast_no_coverage_details(detail)):
             mark = "[ran+GAP]"
         lines.append(f"  {mark:10} {name:8} {detail}")
     blind = engine_blind_spots(engines)

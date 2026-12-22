@@ -12,6 +12,40 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+**The published 1.2.0 package does not contain anything in this section**, and that
+includes the SECURITY entry below. 1.2.0 was cut from a branch that did not hold these
+changes. This version of the main line holds both: the released 1.2.0 content and
+everything in this section. The version number stays 1.2.0 until the next release, so
+a source install from the main line reports 1.2.0 too.
+
+### Changed — the released 1.2.0 content is now in the main line
+
+Where the two lines met, the stricter behaviour of each one is kept:
+
+- Every command that 1.2.0 added to find out what SAST covers (the config
+  resolution, the engine path and the list of file extensions) is started like every
+  other tool: by an absolute path from outside the target, in a new private directory,
+  with a filtered environment. The published 1.2.0 starts them from a plain PATH
+  search. If semgrep names an engine that lies inside the target, SAST is
+  `unavailable` and the scan does not start.
+- A second parser run, for a file whose suffix and `#!` line name different languages,
+  looks for its tools with the rules of the real target and works on a copy in a
+  private directory outside it.
+- For a single-file target, a rule file beside that file counts as part of the target.
+  Its rules still run and their findings still count, but they do not establish
+  coverage.
+- `--semgrep-config` with a URL, `auto`, `r2c` or a product name is never read as a
+  file of the current directory when coverage is resolved. `~` is expanded to the
+  operator's home directory.
+- When the file extensions that semgrep accepts cannot be read, a semgrep that opened
+  no file is still an `error`. 1.2.0 reported only the coverage gap.
+- A bundled rule for another language that matches a script without a known suffix is
+  in FILTERED with a reason. 1.2.0 left it out of the report.
+- `dangerous-permission-flag` in a Markdown file stays active also with
+  `--honor-inline-ignores`; only the reviewed allowlist can filter it.
+- `schema_version` is `5.2`. The published 5.1 has `meta.semgrep_version` and not
+  `meta.inline_ignores`, so the second key needs its own number.
+
 ### Fixed — SECURITY: the scanned tree could supply code that the scan runs
 
 PRAETOR starts semgrep, osv-scanner, pip-audit, npm, docker and wsl. A hostile
@@ -131,7 +165,7 @@ Without the flag the finding stays active, unchanged. In both modes the JSON
 report carries `meta.inline_ignores` (`honored`, `marker_findings`), and the
 text report names the count when it is greater than zero. `marker_findings`
 counts raw findings before de-duplication. Use the flag only on a tree you
-own. `schema_version` is now `5.1` because that key was added.
+own. `schema_version` moved because that key was added; it is `5.2`.
 
 If Semgrep rejects `--disable-nosem`, Semgrep itself drops every finding on a
 `nosemgrep` line. A default scan is then an engine malfunction: the SAST
@@ -147,10 +181,48 @@ The GitHub Action input `honor-inline-ignores` defaults to `"false"` and
 passes `--honor-inline-ignores` only when set to `"true"`. A pull-request
 author controls those comments, so keep the input off for untrusted pull
 requests. The flag needs a PRAETOR release that has it (the first release
-after 1.1.1), or `praetor-version: ""` with a `praetor-ref` at or after this
-commit. With the default 1.1.1 pin, markers are ALWAYS honoured whatever this
+after 1.2.0), or `praetor-version: ""` with a `praetor-ref` at or after this
+commit. With the default 1.2.0 pin, markers are ALWAYS honoured whatever this
 input says, and setting it to `"true"` makes the run fail with an
 unrecognized argument.
+
+## 1.2.0 — SAST eligibility and coverage evidence ([release notes](references/RELEASE-NOTES-1.2.0.md))
+
+### Fixed — coverage evidence now matches the installed Semgrep
+
+Versions 1.1.0 and 1.1.1 shipped rule-derived SAST eligibility and the named
+`SAST: NO COVERAGE (<language>)` gap, but omitted the binding requirement from
+the repository, described the Rust contract differently, did not verify the
+language-alias table against the installed Semgrep, and did not retain the
+installed Semgrep version as structured report evidence. Mixed-language scans
+also compressed “covered and scanned” plus “uncovered” into one engine status.
+
+The binding Python/Rust predicate is now byte-identical in both requirements,
+the alias guard queries the installed Semgrep's own language list, and reports
+name every covered and uncovered language independently while recording the
+installed Semgrep version. A covered Python file cannot be hidden by adding an
+uncovered shell file; findings remain enforceable while the shell gap remains
+visible.
+
+### Clarified — shell-only repositories intentionally changed in 1.1.0
+
+The release behavior is **CASE 1**, not restoration of the old eligibility
+block. Before 1.1.0, PRAETOR treated shell as SAST-eligible despite having no
+pinned shell rules, invoked Semgrep, then exited 3 because Semgrep opened zero
+files. Versions 1.1.0 and 1.1.1 instead report `SAST: NO COVERAGE (shell)`.
+When another selected engine actually examines the shell file, that named gap
+is nonblocking and the run may exit 0. Users who relied on the former exit 3 for
+shell-only repositories must gate explicitly on coverage evidence. When no
+selected engine examines any file, `NOTHING WAS MEASURED` still fails closed.
+This is the intended 3A behavior and is not being changed back.
+
+### Changed — Python 3.10 floor and reproducible Semgrep
+
+The supported Python floor is now 3.10. Every tracked Semgrep installation
+surface pins `semgrep==1.177.0`; CI exercises Python 3.10 and the newest
+supported Python. The tracked supported-language reference and conformance
+guard prove that the installed version equals the pin and that its own language
+list still contains every alias PRAETOR uses.
 
 ## 1.1.1 — correct PyPI installation documentation
 

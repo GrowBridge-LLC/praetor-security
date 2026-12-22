@@ -57,10 +57,12 @@ inputs:
     default: main
   praetor-version:
     description: >-
-      Version constraint for the praetor-security PyPI package (e.g. "==1.1.1"
-      or ">=1.1.0"). Empty installs from praetor-ref instead.
+      Version constraint for the praetor-security PyPI package (e.g. "==1.2.0"
+      or ">=1.2.0"). Empty installs from praetor-ref instead. The published
+      1.2.0 does not contain the changes that CHANGELOG.md lists under
+      Unreleased, the SECURITY fix for tools planted in the scanned tree included.
     required: false
-    default: "==1.1.1"
+    default: "==1.2.0"
   python-version:
     description: Python version to run PRAETOR under.
     required: false
@@ -71,8 +73,8 @@ inputs:
       praetor:ignore comments filter findings. A pull-request author controls
       those comments, so keep this off for untrusted pull requests.
       The flag needs a PRAETOR release that has it (the first release after
-      1.1.1), or praetor-version: "" with a praetor-ref at or after this
-      commit. With the default 1.1.1 pin, markers are ALWAYS honoured whatever
+      1.2.0), or praetor-version: "" with a praetor-ref at or after this
+      commit. With the default 1.2.0 pin, markers are ALWAYS honoured whatever
       this input says, and setting it to "true" makes the run fail with an
       unrecognized argument.
     required: false

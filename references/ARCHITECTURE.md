@@ -107,7 +107,10 @@ Five detector families, mapped to the OWASP Top 10 for LLM Applications and CWE:
 ## engine_sast.py - Semgrep wrapper
 
 Runtime detection in order: **native** `semgrep` on PATH, then **WSL**
-(`wsl -d <distro>`), then **Docker** (`semgrep/semgrep` with a read-only mount).
+(`wsl -d <distro>`), then **Docker** (the pinned `semgrep/semgrep` image with read-only
+mounts). Before the scan, `language_coverage` asks the same runtime for its engine path,
+its file extensions and the rules of each config. Each of these commands goes through
+`core.ToolFinder` and `core.run_tool`, like the scan.
 Rulesets: a bundled offline baseline (`rules/semgrep-praetor.yaml`, which always
 runs and adds a few agent/AI-specific code rules the public packs lack) plus, by
 default, Semgrep's curated registry packs (`p/owasp-top-ten`, `p/security-audit`,
