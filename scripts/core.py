@@ -8,10 +8,14 @@ imports, or evaluates the code being scanned -- PRAETOR is a static analyzer.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
+import shutil
 import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass, field, asdict
 from enum import IntEnum
 from typing import Iterable, Optional
@@ -201,8 +205,198 @@ NON_MALFUNCTION_STATUSES = frozenset({
 })
 
 
-def run_tool(cmd: list, timeout: int, cwd: Optional[str] = None):
+class ToolFinder:
+    """Locate the external tools PRAETOR starts, never inside the scan target.
+
+    🔴 THE TARGET MUST NOT BE ABLE TO SUPPLY THE PROGRAM THAT SCANS IT. A PATH
+    entry that is empty, `.` or relative means "wherever the operator is
+    standing", and on Windows the current directory is searched even with a clean
+    PATH. An operator who runs PRAETOR from inside a hostile tree then starts that
+    tree's `osv-scanner`, `semgrep` or `npm.cmd`. Reproduced on Linux with a
+    planted script for all three PATH spellings.
+
+    The rule, for one target:
+      * the path that is started must be absolute. A directory below the current
+        one is fine when PATH names it absolutely: the operator chose it;
+      * it must not lie inside the target, as written or with symlinks resolved.
+        This refuses an ACTIVATED VIRTUAL ENVIRONMENT INSIDE THE SCANNED PROJECT
+        too, on purpose: nothing distinguishes the operator's `.venv` from one
+        that was committed to the tree.
+    A refused copy does not end the search, or a planted file could switch an
+    engine off. `refused` records it so that a report never says "not installed".
+
+    When the target is a single file, its directory counts as the target: the tree
+    around that file is no more trusted than the file.
+
+    Finding the program is one half. The other half is what the program then loads
+    by itself: see `env` for its search paths and `workdir` for its working directory.
+
+    KNOWN GAPS, each of which needs a setting or a link that the operator made:
+      * only the two ends of a symlink chain are checked, so a link that enters the
+        target and leaves it again passes;
+      * `env` checks the directories in PATH and PYTHONPATH, not the files in them;
+      * other variables that name code by an ABSOLUTE path inside the target are
+        passed on, for example LD_PRELOAD, LD_LIBRARY_PATH and PYTHONHOME;
+      * PRAETOR's own Python reads PYTHONPATH at start-up, before this code runs: an
+        entry that is empty, relative or in the target can load the target's
+        sitecustomize.py. Unset PYTHONPATH, or start with `python -I`;
+      * the tool's own user-level configuration (for npm, pip or docker)
+        is the operator's and is read as it is.
+    Not covered at all: a target that another process changes during the scan, and
+    what a tool does with the data it reads from the target.
+    """
+
+    def __init__(self, target: str = ""):
+        if target and os.path.isfile(target):
+            target = os.path.dirname(os.path.abspath(target))
+        self.target = target
+        self.refused: dict = {}
+
+    def _refusal(self, path: str) -> str:
+        # abspath() changes everything the current directory or, on Windows, the
+        # current drive takes part in: `x`, `./x`, `C:x` and `\x`.
+        if os.path.abspath(path) != os.path.normpath(path):
+            return ("was found through the current directory, not through an absolute "
+                    "PATH entry")
+        if self.target:
+            root = os.path.normcase(os.path.realpath(self.target))
+            for node in (path, os.path.realpath(path)):
+                while True:
+                    try:
+                        # samefile sees through case, short names and links.
+                        if (os.path.normcase(node) == root
+                                or os.path.samefile(node, self.target)):
+                            return "lies inside the scan target"
+                    except OSError:
+                        pass
+                    parent = os.path.dirname(node)
+                    if parent == node:
+                        break
+                    node = parent
+        return ""
+
+    def find(self, name: str) -> Optional[str]:
+        """The absolute path of tool `name`, or None. See `refused` for why."""
+        hit = shutil.which(name)
+        if not hit:
+            return None
+        why = self._refusal(hit)
+        if not why:
+            return hit
+        self.refused[name] = f"REFUSED {name} at {hit}: it {why}"
+        # Walk PATH here rather than ask which() again: on Windows it can answer
+        # with the current directory every time, whatever path it is given.
+        exts = [""]
+        if sys.platform == "win32":
+            exts = [e for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD")
+                    .split(os.pathsep) if e]
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            for ext in exts:
+                path = os.path.join(entry, name + ext)
+                if (os.path.isfile(path) and os.access(path, os.X_OK)
+                        and not self._refusal(path)):
+                    return path
+        return None
+
+    def env(self) -> dict:
+        """The environment for a tool: its search paths hold only what `find` accepts.
+
+        The tool does lookups of its own. `npm` is `#!/usr/bin/env node`, semgrep and
+        pip-audit are Python programs, and an entry in PATH or PYTHONPATH that leads
+        into the target supplies the `node` or the module they load. An all-refused
+        PATH becomes a path that holds nothing; an EMPTY one would mean the current
+        directory.
+
+        NODE_OPTIONS and NODE_PATH are dropped whole. A package manager's run command
+        can point them at a file of the project (`--require <project>/x.cjs`), and
+        only `npm audit` would read them. PYTHONSAFEPATH stops `python -m x` from
+        importing from the working directory (Python 3.11 and later).
+        """
+        env = dict(os.environ)
+        for name in ("PATH", "PYTHONPATH"):
+            if not env.get(name):
+                continue
+            kept = []
+            for entry in env[name].split(os.pathsep):
+                # Windows accepts "C:\Program Files\x" with its quotes in PATH.
+                bare = (entry.replace('"', "")
+                        if name == "PATH" and sys.platform == "win32" else entry)
+                if not self._refusal(bare):
+                    kept.append(entry)
+            if kept or name == "PATH":
+                env[name] = os.pathsep.join(kept) or os.devnull
+            else:
+                del env[name]
+        for name in ("NODE_OPTIONS", "NODE_PATH"):
+            env.pop(name, None)
+        env["PYTHONSAFEPATH"] = "1"
+        # Windows: cmd.exe looks in the current directory first unless this is set,
+        # and npm.cmd starts a bare `node`. Other systems ignore it.
+        env["NoDefaultCurrentDirectoryInExePath"] = "1"
+        return env
+
+    @contextlib.contextmanager
+    def workdir(self):
+        """A new, empty, private directory for a tool to run in; removed afterwards.
+
+        🔴 NEVER THE TARGET, AND NEVER WHERE THE OPERATOR STANDS, because that is
+        usually the target. Tools load code and configuration from their working
+        directory: `python -m pip` imports a `pip` package from it, npm reads the
+        project settings, and an empty PATH or PYTHONPATH entry means it. All were reproduced.
+
+        A NEW directory and not a fixed one such as `/`, because "empty" is the
+        property that holds for every target: a scan of `/` has no outside. The
+        directory is made in the system's temporary directory. When that lies in the
+        target (a scan of `/tmp`), it is made in another one, so that a tool which
+        searches the parent directories does not reach the target either. When no
+        candidate lies outside (a scan of `/`), it is still new, empty and private,
+        but its parents belong to the target. If none can be made, this raises, and
+        the engine reports that.
+        """
+        path = ""
+        for base in (tempfile.gettempdir(), "/var/tmp", "/tmp", os.path.expanduser("~")):
+            if self._refusal(base):
+                continue
+            try:
+                path = tempfile.mkdtemp(prefix="praetor-", dir=base)
+                break
+            except OSError:
+                continue
+        path = path or tempfile.mkdtemp(prefix="praetor-")
+        try:
+            yield path
+        finally:
+            # A read-only directory cannot be emptied. `dirs` also names links to
+            # directories, and chmod would follow one out of here.
+            for folder, dirs, _ in os.walk(path):
+                for sub in (os.path.join(folder, d) for d in dirs):
+                    if not os.path.islink(sub):
+                        with contextlib.suppress(OSError):
+                            os.chmod(sub, 0o700)
+            shutil.rmtree(path, ignore_errors=True)
+
+    def disclose(self, detail: str) -> str:
+        """`detail` with every refusal added, whether or not another copy ran."""
+        if not self.refused:
+            return detail
+        return "; ".join([detail, *self.refused.values()]) + (
+            " (PRAETOR does not start a tool from the target or through a relative "
+            "path, and no option overrides this: install the tool outside the target "
+            "and name its directory on PATH as an absolute entry)")
+
+
+def run_tool(cmd: list, timeout: int, tools: Optional[ToolFinder] = None,
+             cwd: Optional[str] = None):
     """Run an external ANALYSIS tool and capture its output as text.
+
+    `cmd[0]` must be an absolute path from `ToolFinder.find`: a bare name would be
+    looked up again, by the system and by its rules. Pass that finder as `tools`: it
+    supplies the environment and the working directory. Without it no target is
+    known, so only what depends on the current directory is refused.
+
+    The tool does NOT run in the caller's directory, so every path in `cmd` must be
+    absolute. Pass `cwd` only for a directory from `ToolFinder.workdir` that needs
+    files in it before the tool starts.
 
     🔴 THE SCANNED TREE MUST NOT BE ABLE TO DECIDE WHETHER AN ENGINE REPORTS.
 
@@ -235,15 +429,23 @@ def run_tool(cmd: list, timeout: int, cwd: Optional[str] = None):
     text, and a mojibake snippet in one finding is strictly better than losing
     every finding in the run. Reads nothing from the target itself.
     """
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        cwd=cwd,
-    )
+    if not os.path.isabs(cmd[0]):
+        raise ValueError(f"refusing to start {cmd[0]!r}: not an absolute path")
+    tools = tools or ToolFinder()
+    with contextlib.nullcontext(cwd) if cwd else tools.workdir() as where:
+        # The operator's temporary directory can lie in the target, and a tool can
+        # leave files in it. This one is private and is removed.
+        env = {**tools.env(), "TMPDIR": where, "TEMP": where, "TMP": where}
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            cwd=where,
+            env=env,
+        )
 
 
 def engine_blind_spots(engine_meta: dict) -> list:

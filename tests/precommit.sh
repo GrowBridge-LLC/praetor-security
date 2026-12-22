@@ -315,7 +315,20 @@ fi
 # The filtered count FELL and that is not an improvement. The same pinned PAIR
 # is the control: active rose by exactly the number that filtered fell.
 # references/SELF-SCAN-BASELINE.json was NOT regenerated.
-EXPECT_ACTIVE=67
+# 2026-12-21: 67 -> 59 active, 12 -> 14 filtered. NOT a re-bucketing, and NOT
+# because false positives improved: 79 -> 73, and OUR OWN TEXT changed.
+#
+# CAUSE: npm no longer runs in the scanned tree, so the text that warned about a
+# target's npm settings file is no longer true and was removed or rewritten.
+# Compared item by item (bucket, rule, file, text of the line): 12 active went and
+# 4 came, 4 filtered went and 6 came. EVERY ONE is `sensitive-file-read` matching
+# the name of that settings file in our own prose, comments or KB records. No other
+# finding moved, and no detector changed.
+#
+# The active count FELL, which is the direction that can hide a loss. The item by
+# item comparison is the control here, not the pair of numbers.
+# references/SELF-SCAN-BASELINE.json was NOT regenerated.
+EXPECT_ACTIVE=59
 # 2026-08-12: 45 -> 53, deliberately, and NOT because false positives improved.
 # The two causes were measured separately by reverting each change on its own:
 #   +3  the dedup fix stopped DISCARDING findings. A filtered finding could win
@@ -333,7 +346,8 @@ EXPECT_ACTIVE=67
 # comment. Reintroducing only that unsafe Markdown mapping returned exactly
 # 12 active / 53 filtered (one finding moved back); file-type-aware syntax keeps
 # the agent-facing heading active. The regression baseline was NOT regenerated.
-EXPECT_FILTERED=12
+# 2026-12-21: 12 -> 14, the same cause as the 67 -> 59 above.
+EXPECT_FILTERED=14
 # 🔴 SCOPE DECISION, stated next to the code because it is one.
 # The self-scan pin must measure what PRAETOR SHIPS. Gate 5 already defines the
 # shipping set as tracked + untracked-but-not-ignored; this scan walks the tree

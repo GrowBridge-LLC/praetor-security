@@ -28,6 +28,7 @@ two directions are asserted separately: exit 128 is a property of the TARGET
 backend that repeats the mistake, which no osv-specific test would.
 """
 
+import os
 import subprocess
 
 import pytest
@@ -55,7 +56,7 @@ def _fake_exec(monkeypatch, tool, result):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(
-        engine_sca.shutil, "which", lambda name: f"/usr/bin/{name}" if name == tool else None
+        engine_sca.shutil, "which", lambda name: os.path.abspath(f"/usr/bin/{name}") if name == tool else None
     )
     return calls
 
@@ -182,6 +183,7 @@ def _invoke_with_empty_output(backend, tmp_path, monkeypatch):
 
     lock = tmp_path / "package-lock.json"
     lock.write_text("{}", encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
     _fake_exec(monkeypatch, "npm", _Completed(returncode=1, stdout=""))
     return engine_sca._run_npm_audit([str(lock)], str(tmp_path))
 

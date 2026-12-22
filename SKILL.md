@@ -140,7 +140,7 @@ PRAETOR is designed to be safe to run against hostile input:
   `requirements.txt` cannot trigger a build/`setup.py` execution (an unpinnable
   file is reported as an SCA error, never resolved); npm audit reads the lockfile
   with a pinned registry. See `references/LIMITS.md` for the exact SCA boundary
-  and its residual trust (advisory-DB network calls; a target `.npmrc`).
+  and its residual trust (advisory-DB network calls; your own environment).
 - **No exfiltration** - PRAETOR's own code makes no outbound network calls.
   Two kinds of call happen through the tools it runs: Semgrep registry rules
   (off with `--no-registry`), and the SCA backends, which send the package

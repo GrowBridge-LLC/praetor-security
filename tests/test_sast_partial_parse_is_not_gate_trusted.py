@@ -26,6 +26,7 @@ This file asserts the fix in both directions:
     test_exit_code_never_hides_a_blind_spot.py for the CLI-level proof)
 """
 
+import os
 import subprocess
 
 import core
@@ -172,7 +173,7 @@ def _mock_semgrep(monkeypatch, scan_json):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(engine_sast.shutil, "which",
-                        lambda name: "/usr/bin/semgrep" if name == "semgrep" else None)
+                        lambda name: os.path.abspath("/usr/bin/semgrep") if name == "semgrep" else None)
 
 
 def test_run_reports_partial_parse_status_for_partial_parsing_only(tmp_path, monkeypatch):
