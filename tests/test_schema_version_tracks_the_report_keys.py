@@ -106,6 +106,33 @@ _CONTRACT = {
             "rule_id", "severity", "snippet", "specificity", "title",
         },
     },
+    # 5.1 adds `meta.inline_ignores`. Additive; a 5.0 consumer ignores it.
+    "5.1": {
+        "top": {
+            "capability_profile", "chains", "filtered", "findings", "limits",
+            "meta", "schema_version", "summary", "tool",
+        },
+        "meta": {
+            "duration_seconds", "engines", "file_count", "inline_ignores",
+            "min_severity", "model_file_count", "nul_text_file_count",
+            "provenance", "scope", "secret_file_count", "target", "timestamp",
+            "version",
+        },
+        "scope": {
+            "binary_examples", "binary_files", "default_skips_disabled",
+            "kept_code_files", "max_file_size", "oversize_examples",
+            "oversize_files", "skipped_code_files", "skipped_dirs",
+            "unreadable_binary_files", "unreadable_files", "unreadable_sample",
+            "unstattable_examples", "unstattable_files", "walked_nothing",
+        },
+        "engine": {"detail", "status"},
+        "finding": {
+            "category", "confidence", "corroborated_by", "cwe", "dedup_key",
+            "description", "end_line", "engine", "file", "filter_reason",
+            "filtered", "fingerprint", "fix", "line", "owasp", "references",
+            "rule_id", "severity", "snippet", "specificity", "title",
+        },
+    },
 }
 
 _BUMP = (

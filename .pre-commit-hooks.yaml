@@ -27,6 +27,8 @@
 # sized for every commit, the same class of tool as gitleaks/detect-secrets.
 # Use `praetor-full` (also defined here) as a heavier pre-push stage instead
 # of overriding args on every repo that wants full coverage.
+# Inline ignore comments filter findings only with `--honor-inline-ignores`;
+# neither hook below passes that flag.
 
 - id: praetor
   name: PRAETOR (secrets, fast)

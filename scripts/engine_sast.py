@@ -648,12 +648,19 @@ def _classify_scan_errors(errors: list) -> str:
 def run(target: str, bundled_rules: str, use_registry: bool = True,
         extra_configs=None, prefer: str = "auto", wsl_distro: str = "Ubuntu",
         timeout: int = _SEMGREP_TIMEOUT, excludes=None,
-        enumerated_code_files: int = -1, skip_dirs=None) -> dict:
+        enumerated_code_files: int = -1, skip_dirs=None,
+        honor_inline_ignores: bool = False) -> dict:
     """
     Returns {findings: [...],
              status: 'ok'|'unavailable'|'error'|'partial-parse', detail: str,
              runtime: str}. 'partial-parse' is SAST-specific -- see
              core.ENGINE_PARTIAL_PARSE and _classify_scan_errors below.
+             honor_inline_ignores is the operator's --honor-inline-ignores
+             choice: when Semgrep rejects --disable-nosem and that flag was
+             not given, status is 'error' because Semgrep itself dropped
+             findings on nosemgrep lines. When the flag was given, status
+             stays as the scan errors classified, and detail records that
+             Semgrep dropped those findings before PRAETOR saw them.
     """
     rt = detect_runtime(prefer, wsl_distro)
     if not rt["available"]:
@@ -964,16 +971,17 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             detail += ("; Semgrep reported file/analysis errors -- "
                        "SAST coverage cannot be certified")
     if rejected_flag:
-        # Visible, not silent: this semgrep did not accept the flag, so the
-        # scanned tree's own `.semgrepignore` was honoured on this run. Status
-        # stays "ok" here DELIBERATELY -- this branch used to be `error` on
-        # every scan against an older semgrep, unconditionally, which is the
-        # regression `test_a_semgrep_that_rejects_the_flag_does_not_break_every_scan`
-        # exists to pin. The scope guard above still applies and catches the
-        # dangerous case (a .semgrepignore hiding EVERYTHING, so semgrep opens
-        # zero files); a partial hide agrees with PRAETOR's count and is
-        # reported here, visibly, rather than blocking every caller on an old
-        # semgrep binary for a risk the scope guard already covers.
+        # Visible, not silent: this semgrep did not accept the flag. Status
+        # stays as classified for `--x-ignore-semgrepignore-files`, and for
+        # `--disable-nosem` only with `--honor-inline-ignores`. A default scan
+        # on a semgrep that rejects `--disable-nosem` is `error`, because
+        # semgrep itself drops nosemgrep lines before PRAETOR sees them.
+        # `test_a_semgrep_that_rejects_the_flag_does_not_break_every_scan`
+        # still pins that rejecting `--x-ignore-semgrepignore-files` does not
+        # turn every scan into `error`. The scope guard above still applies
+        # and catches the dangerous case (a .semgrepignore hiding EVERYTHING,
+        # so semgrep opens zero files); a partial hide agrees with PRAETOR's
+        # count and is reported here, visibly.
         if rejected_flag == _SEMGREPIGNORE_OFF:
             detail += (f"; NOTE this semgrep rejected {rejected_flag}; retry omitted exactly "
                        "that flag, so the target's own .semgrepignore was honoured -- "
@@ -981,4 +989,25 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         else:
             detail += (f"; NOTE this semgrep rejected {rejected_flag}; retry omitted exactly "
                        "that flag -- upgrade semgrep for full protection")
+            # Without --disable-nosem, Semgrep itself drops every finding whose
+            # line carries a nosemgrep comment. PRAETOR's default is that those
+            # comments do not hide a finding, so a default scan on this path
+            # cannot certify SAST coverage. `error` is already a blind spot in
+            # core.engine_blind_spots / GATE_TRUSTED_STATUSES; --fail-on then
+            # refuses to treat the scan as measured. With --honor-inline-ignores
+            # the operator asked for the old marker behaviour, so status stays
+            # whatever the scan errors classified.
+            if not honor_inline_ignores:
+                if error_status == ENGINE_OK:
+                    error_status = ENGINE_ERROR
+                detail += ("; --disable-nosem was rejected and --honor-inline-ignores "
+                           "was not given, so SAST cannot certify that findings on "
+                           "nosemgrep lines were reported")
+            else:
+                # Honoured mode keeps the retry and the previous status. Semgrep
+                # still dropped every finding on a nosemgrep line before PRAETOR
+                # saw it, so those findings are in neither active nor FILTERED.
+                detail += ("; --honor-inline-ignores was given, and Semgrep dropped "
+                           "findings on nosemgrep lines before PRAETOR saw them, so "
+                           "they appear in neither active nor FILTERED")
     return {"findings": findings, "status": error_status, "detail": detail, "runtime": mode}

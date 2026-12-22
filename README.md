@@ -8,10 +8,15 @@ built as a [Claude Code](https://docs.claude.com/en/docs/claude-code) skill but
 the scanner (`scripts/praetor.py`) is a standalone Python CLI that runs anywhere.
 
 It is **static**: it reads files and never executes, imports, installs, builds,
-or evaluates the code it scans. Its own code makes no outbound network calls; the
-optional SCA/Semgrep backends query advisory/registry databases (the SCA
+or evaluates the code it scans. PRAETOR's own code makes no network call. Two
+kinds of call happen through the tools it runs: Semgrep registry rules (off with
+`--no-registry`), and the SCA backends, which send the package names and versions
+read from the target's manifests to their advisory services (osv-scanner to the
+OSV API, pip-audit to its vulnerability service, npm audit to the pinned
+registry). There is no air-gapped SCA backend today. For a run that sends
+nothing, use `--no-registry` and leave `sca` out of `--engines`. The SCA
 `pip-audit` path runs with `--disable-pip` so even a hostile `requirements.txt`
-is never built -- see [`references/LIMITS.md`](references/LIMITS.md)).
+is never built -- see [`references/LIMITS.md`](references/LIMITS.md).
 
 ---
 
@@ -115,7 +120,7 @@ python scripts/praetor.py /path/to/target --format json --out ./praetor-out
 # Vet an untrusted skill/plugin with just the built-in engines (no external tools)
 python scripts/praetor.py /path/to/skill --engines aisec,secrets
 
-# Fully offline (bundled Semgrep rules only, no registry fetch)
+# Sends nothing: bundled Semgrep rules only, and sca left out of --engines
 python scripts/praetor.py /path/to/target --no-registry --engines sast,secrets,aisec
 # Works from a clone and from a pip install alike; set PRAETOR_RULES_DIR to
 # point at a different ruleset location.
@@ -140,6 +145,7 @@ python scripts/praetor.py /path/to/target --fail-on HIGH --format json
 | `--semgrep-config` | Extra Semgrep `--config` (repeatable) |
 | `--exclude REGEX` | Exclude matching relative paths (repeatable) |
 | `--max-file-size` | Skip files larger than N bytes (default 3 MB) |
+| `--honor-inline-ignores` | Honour the scanned tree's own `nosec` / `nosemgrep` / `praetor:ignore` comments. Off by default; use only on a tree you own. If Semgrep rejects `--disable-nosem`, a default scan is an engine malfunction: SAST reports `error` and the process exits 3 even with no `--fail-on`, unless `--allow-degraded`, which exits 0 |
 
 Exit codes: `0` no active findings at or above `--fail-on` — **`NO FINDING`, never `SAFE`**, `1` findings
 at/above `--fail-on`, `2` usage/internal error, `3` the scan **was not measured enough to pass**. An enabled engine error or unrecognised status exits `3` even without `--fail-on`: report-only automation must not proceed after the scanner itself broke. An unavailable runtime is the deliberate report-only carve-out (it remains `[BLIND]` and exits `0` by default), but it still exits `3` under `--fail-on`. Zero files examined and PRAETOR/Semgrep scope disagreement also exit `3` under `--fail-on`. In every case the stderr names which and what to change.
@@ -181,6 +187,30 @@ some findings or none. If your integration reads the report and decides anything
 `meta["engines"][name]["status"]` for every engine you care about — do not infer engine health from
 the exit code or the finding count alone. (`--fail-on` closes this specific gap for you automatically,
 by turning any blind spot into exit `3` — but only if you pass it.)
+
+### schema_version 5.1 — inline ignore markers are reported, and opt-in
+
+`meta.inline_ignores` is always present:
+
+```json
+{"honored": false, "marker_findings": 0}
+```
+
+`honored` is whether `--honor-inline-ignores` was given. `marker_findings`
+counts raw findings, before de-duplication, whose flagged line's comment
+carried `nosec`, `nosemgrep`, `praetor:ignore` or `praetor-ignore`. With
+`--honor-inline-ignores` on a Semgrep that rejects `--disable-nosem`, Semgrep
+drops `nosemgrep` lines before PRAETOR sees them, so those findings are not
+counted and do not appear in FILTERED. By default those markers do **not**
+filter: the scanned tree writes its own comments, so a downloaded package, a
+stranger's pull request, or an agent skill could otherwise hide a real finding
+and `--fail-on` would exit 0. If Semgrep rejects `--disable-nosem`, Semgrep
+itself drops `nosemgrep` lines; a default scan is then an engine malfunction
+and exits 3 even with no `--fail-on`, unless `--allow-degraded`, which exits 0. Pass
+`--honor-inline-ignores` only on a tree you own. `.pre-commit-hooks.yaml`
+users who rely on `# nosec` / `nosemgrep` / `praetor:ignore` in their own
+repository should add `--honor-inline-ignores` to `args:`. A 5.0 consumer that
+ignores unknown `meta` keys keeps working.
 
 ### schema_version 5.0 — SAST names languages without pinned coverage
 
@@ -359,7 +389,7 @@ anything:
 
 | Pass | Suppresses when… |
 |---|---|
-| **inline ignore** | the flagged line carries `praetor:ignore` / `nosec` / `nosemgrep` |
+| **inline ignore** | `--honor-inline-ignores` is set **and** the flagged line carries `praetor:ignore` / `nosec` / `nosemgrep`. Off by default: the scanned tree writes its own comments. If Semgrep rejects `--disable-nosem`, a default scan is an engine malfunction and exits 3 even with no `--fail-on`, unless `--allow-degraded`, which exits 0 |
 | **lexical context** | the match is inside a comment or docstring — text that cannot execute |
 | **reachability** | the matched string provably never reaches a dangerous sink (`exec`, shell, filesystem, network). Python, intra-file |
 | **heuristics** | example/template env files, integrity hashes in lockfiles, low-confidence phrasing in docs |

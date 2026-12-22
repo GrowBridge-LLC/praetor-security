@@ -15,7 +15,7 @@ in. That order is not a preference: it follows from the plugin's own published t
 | Finds | multi-file logic flaws, data-flow and authorization bugs a rule cannot express | injection payloads, invisible-Unicode smuggling, auto-run hook configs, hardcoded secrets, known-vulnerable dependencies, OWASP code shapes |
 | Reads the target with an LLM | **yes** | **no — never** |
 | Determinism | non-deterministic; confidence-rated, adversarially verified | same input ⇒ same output |
-| Offline | no | yes (`--no-registry`, built-in engines are stdlib-only) |
+| Offline | no | only with `--no-registry` and `sca` left out of `--engines` (built-in engines are stdlib-only; SCA backends send package names and versions) |
 | Cost per run | model tokens | none |
 
 **Neither subsumes the other.** A regex cannot find a broken authorization check across four files. An LLM
@@ -46,7 +46,7 @@ which is the worst output a security tool can produce.
 ⇒ **The order:**
 
 ```
-1. PRAETOR      — no LLM reads the tree yet. Deterministic, offline, never executes.
+1. PRAETOR      — no LLM reads the tree yet. Deterministic, never executes; the command below leaves `sca` out, so the run sends nothing.
                   Clears injection, hidden Unicode, auto-run hooks, secrets, known CVEs.
 2. claude-security — semantic reasoning, on a tree already cleared of the inputs its
                   own trust model says it does not defend against.

@@ -75,8 +75,8 @@ python <skill_dir>/scripts/praetor.py /path/to/repo --format json --out ./praeto
 # Only the AI-security + secret engines (fast; no external tools needed)
 python <skill_dir>/scripts/praetor.py /path/to/skill --engines aisec,secrets
 
-# Offline: bundled Semgrep rules only, no registry fetch
-python <skill_dir>/scripts/praetor.py /path/to/repo --no-registry
+# Sends nothing: bundled Semgrep rules only, and sca left out of --engines
+python <skill_dir>/scripts/praetor.py /path/to/repo --no-registry --engines sast,secrets,aisec
 
 # CI gate: exit 1 if anything HIGH or worse is found
 python <skill_dir>/scripts/praetor.py /path/to/repo --fail-on HIGH --format json
@@ -85,7 +85,10 @@ python <skill_dir>/scripts/praetor.py /path/to/repo --fail-on HIGH --format json
 Key options (see `--help` for all): `--engines`, `--format {text,json,both}`,
 `--out DIR`, `--min-severity`, `--fail-on`, `--allow-degraded`,
 `--sca-backend {auto,osv,pip-audit,npm}`,
-`--semgrep-runtime {auto,native,wsl,docker}`, `--no-registry`, `--exclude REGEX`.
+`--semgrep-runtime {auto,native,wsl,docker}`, `--no-registry`, `--exclude REGEX`,
+`--honor-inline-ignores` (off by default; the scanned tree's own `nosec` /
+`nosemgrep` / `praetor:ignore` comments filter findings only when this flag is
+given, and only on a tree you own).
 
 Exit codes: `0` no active findings at or above `--fail-on` — **`NO FINDING`, never `SAFE`**, `1` findings
 at/above `--fail-on`, `2` usage/internal error, `3` **the scan was not
@@ -139,9 +142,13 @@ PRAETOR is designed to be safe to run against hostile input:
   with a pinned registry. See `references/LIMITS.md` for the exact SCA boundary
   and its residual trust (advisory-DB network calls; a target `.npmrc`).
 - **No exfiltration** - PRAETOR's own code makes no outbound network calls.
-  (Semgrep may fetch its registry rulesets unless you pass `--no-registry`;
-  osv-scanner, pip-audit, and npm audit query vulnerability databases. Use
-  `--no-registry` + an offline `--sca-backend` to run fully air-gapped.)
+  Two kinds of call happen through the tools it runs: Semgrep registry rules
+  (off with `--no-registry`), and the SCA backends, which send the package
+  names and versions read from the target's manifests to their advisory
+  services (osv-scanner to the OSV API, pip-audit to its vulnerability
+  service, npm audit to the pinned registry). There is no air-gapped SCA
+  backend today. For a run that sends nothing, use `--no-registry` and leave
+  `sca` out of `--engines`.
 - **No secret leakage** - matched credentials are redacted before display.
 - The code is dependency-light and auditable; see `references/ARCHITECTURE.md`.
 
