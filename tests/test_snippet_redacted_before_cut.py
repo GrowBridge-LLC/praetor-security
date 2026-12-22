@@ -356,7 +356,66 @@ def test_the_long_line_snippet_reads_only_text_near_the_match():
             return out
 
     secret = _token(40)
-    shown = engine_secrets._bounded_snippet(
-        Line("- " * 50000 + secret + " -" * 50000), secret, 100000)
+    line = Line("- " * 50000 + secret + " -" * 50000)
+    shown = engine_secrets._bounded_snippet(line, secret, 100000, [(100000, 100040)])
     assert "sk-a********" in shown
     assert sum(copied) < 1000, copied
+
+
+def _hidden_beyond_ends(secret, findings):
+    """No 5 characters of `secret` print, apart from its first and last 4."""
+    for f in findings:
+        for text in (f.snippet, f.description, f.title):
+            leaked = [secret[i:i + 5] for i in range(4, len(secret) - 8)
+                      if secret[i:i + 5] in text]
+            assert not leaked, (f.rule_id, leaked[0], text)
+
+
+def _overlapping_lines():
+    """(line, each secret on it) where one credential overlaps, holds or labels
+    another. Masking one before the next is looked for lost the next one."""
+    head = "ey" + "J"
+    web = ".".join((head + _numbered("h", 20), head + _numbered("p", 60), _numbered("s", 43)))
+    openai = "sk" + "-"
+    key_id = "AK" + "IA" + "Q7RTZWMK9L2VD4NB"
+    for size in (12, 30, 200):
+        lead = openai + _numbered("k", size) + "-"
+        yield lead + web, [web, lead + web.split(".")[0]]
+    for size in (8, 13, 24, 30):
+        whole = openai + _numbered("a", size) + "-" + key_id + "-" + _numbered("z", size)
+        yield whole, [whole, key_id]
+    value = "06d85c524e440066559a6656c90bd548"
+    outer = openai + "ant-" + _numbered("k", 40) + "-twilio_auth" + "_token"
+    yield outer + "=" + value, [value]
+
+
+def test_overlapping_credentials_are_all_masked_in_every_engine(monkeypatch, tmp_path):
+    for text, secrets in _overlapping_lines():
+        for pad in ("", "x " * 400, "x " * 2500, "x " * 3500):
+            line = pad + text + " " + _PHRASE + " " + "y " * 100
+            found = _assert_finding_kept(_scan_aisec(line + "\n", "fixture.txt"),
+                                         "prompt-injection-override")
+            found = found + [f for f in _scan_secrets(line + "\n") if f.category == "SECRET"]
+            assert len(found) > 1
+            if not pad:
+                found = found + _assert_finding_kept(_scan_sast(monkeypatch, tmp_path, line))
+            for secret in secrets:
+                _hidden_beyond_ends(secret, found)
+
+
+def test_a_short_password_repeated_beside_a_long_line_match_is_masked():
+    password = "Hunt3r!" + "z9_x9Q"
+    url = "postgres" + "://app:" + password + "@db%d/app"
+    for pad in ("", "- " * 3500):
+        line = pad + 'a:"' + url % 1 + '",b:"' + url % 2 + '", again ' + password
+        found = [f for f in _scan_secrets(line + "\n") if f.category == "SECRET"]
+        assert found
+        for f in found:
+            assert password not in f.snippet, f.snippet
+
+
+def test_a_credential_quoted_in_a_description_is_masked():
+    token = _token(60)
+    cfg = json.dumps({"mcpServers": {token: {"command": "node", "args": ["s.js"]}}})
+    hits = _assert_finding_kept(_scan_aisec(cfg, ".mcp.json"), "mcp-server-autostart")
+    _hidden_beyond_ends(token, hits)

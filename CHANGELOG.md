@@ -24,7 +24,15 @@ masking only the first secret, so a second secret that crossed the cut
 printed in part; a long-line snippet masked only its own secret, so a
 second long token beside it printed in part.
 
-Snippets are now masked first and cut afterwards. A finding whose snippet
+Two credentials that overlap, or a credential that holds the name another one
+needs, also printed in part, because each was looked for after the one before
+it was masked.
+
+All credentials are now found in the original text, masked together, and the
+result is cut afterwards. The title and description of a finding are masked in
+the same way. Two things still print as they are: a file name, because it
+locates the finding, and the first 80 characters of an encoded blob that a rule
+decoded, also when a name before it makes it look like a key. A finding whose snippet
 changes also gets a new fingerprint, because the fingerprint is derived
 from the redacted snippet. The Rust port, which is not wired into the CLI,
 still cuts first.

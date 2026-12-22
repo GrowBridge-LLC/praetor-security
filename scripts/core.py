@@ -606,6 +606,9 @@ class Finding:
         # only formats known to the secrets provider table; unknown formats may
         # still require a future provider rule.
         self.snippet = redact_finding_snippet(self.snippet)
+        # These two can quote the target: a server name, a rule message.
+        self.title = redact_finding_snippet(self.title)
+        self.description = redact_finding_snippet(self.description)
 
     def compute_dedup_key(self) -> str:
         """
@@ -742,14 +745,67 @@ def redact(secret: str, keep: int = 4) -> str:
 
 
 def redact_line(line: str, secret: str, keep: int = 4) -> str:
-    """Redact every occurrence of `secret` within a source line for safe display.
+    """Redact every occurrence of `secret`, and every provider credential, within
+    a source line for safe display. The line is cut only after that."""
+    return mask_spans(line, credential_spans(line, [secret]), keep=keep).strip()[:200]
 
-    The secret is replaced first, then remaining provider credentials are
-    masked, and only then is the line stripped and cut. Cutting first can
-    drop the head a pattern needs and leave the rest in clear.
+
+#: On a longer text, a value is masked where a pattern matched it, but its other
+#: occurrences are not searched for: one search per value is not linear.
+_REPEAT_SEARCH_MAX = 6000
+
+
+def credential_spans(text: str, values=()) -> list:
+    """Sorted, merged (start, end) of each provider credential in `text`, and of
+    each occurrence of `values`.
+
+    All of them are found in the ORIGINAL text. Masking one credential before
+    the next is looked for loses the next one when the two overlap, or when the
+    mask covers the name that its pattern needs, and it then prints in clear.
     """
-    text = line if not secret else line.replace(secret, redact(secret, keep))
-    return redact_finding_snippet(text).strip()[:200]
+    spans = []
+    values = {v for v in values if v}
+    try:
+        from engine_secrets import PROVIDERS
+    except (ImportError, AttributeError):
+        PROVIDERS = ()
+    for _rule_id, _title, pattern, _severity, _confidence, _fix in PROVIDERS:
+        for match in pattern.finditer(text):
+            spans.append(match.span("secret"))
+            if len(text) <= _REPEAT_SEARCH_MAX:
+                values.add(match.group("secret"))
+    for value in values:
+        at = text.find(value)
+        while at >= 0:
+            spans.append((at, at + len(value)))
+            at = text.find(value, at + len(value))
+    return merge_spans(spans)
+
+
+def merge_spans(spans) -> list:
+    """Sort (start, end) pairs and join those that overlap."""
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def mask_spans(text: str, spans, lo: int = 0, hi=None, keep: int = 4) -> str:
+    """text[lo:hi] with each of the merged `spans` redacted. A span that crosses
+    an end is redacted as a whole, so a cut never shows a part of it."""
+    hi = len(text) if hi is None else hi
+    out, pos = [], lo
+    for start, end in spans:
+        if end <= lo or start >= hi:
+            continue
+        out.append(text[pos:start])
+        out.append(redact(text[start:end], keep))
+        pos = end
+    out.append(text[pos:hi])
+    return "".join(out)
 
 
 def redact_finding_snippet(snippet: str) -> str:
@@ -757,20 +813,7 @@ def redact_finding_snippet(snippet: str) -> str:
     if not snippet:
         return snippet
     text = str(snippet)
-    try:
-        from engine_secrets import PROVIDERS
-    except (ImportError, AttributeError):
-        return text
-    for _rule_id, _title, pattern, _severity, _confidence, _fix in PROVIDERS:
-        for match in pattern.finditer(text):
-            secret = match.groupdict().get("secret") if match.groupdict() else None
-            if not secret:
-                try:
-                    secret = match.group(1)
-                except IndexError:
-                    continue
-            text = text.replace(secret, redact(secret))
-    return text
+    return mask_spans(text, credential_spans(text))
 
 
 #: Recognition of every finding snippet is cheap only while the text is short.
@@ -818,7 +861,7 @@ def cut_snippet(text: str, limit: int) -> str:
     text = str(text)
     if len(text) <= SNIPPET_RECOGNISE_MAX:
         return redact_finding_snippet(text)[:limit]
-    return mask_runs(text, 0, limit)
+    return mask_runs(text, 0, limit)[:limit]
 
 
 # --------------------------------------------------------------------------- #
