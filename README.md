@@ -8,10 +8,15 @@ built as a [Claude Code](https://docs.claude.com/en/docs/claude-code) skill but
 the scanner (`scripts/praetor.py`) is a standalone Python CLI that runs anywhere.
 
 It is **static**: it reads files and never executes, imports, installs, builds,
-or evaluates the code it scans. Its own code makes no outbound network calls; the
-optional SCA/Semgrep backends query advisory/registry databases (the SCA
+or evaluates the code it scans. PRAETOR's own code makes no network call. Two
+kinds of call happen through the tools it runs: Semgrep registry rules (off with
+`--no-registry`), and the SCA backends, which send the package names and versions
+read from the target's manifests to their advisory services (osv-scanner to the
+OSV API, pip-audit to its vulnerability service, npm audit to the pinned
+registry). There is no air-gapped SCA backend today. For a run that sends
+nothing, use `--no-registry` and leave `sca` out of `--engines`. The SCA
 `pip-audit` path runs with `--disable-pip` so even a hostile `requirements.txt`
-is never built -- see [`references/LIMITS.md`](references/LIMITS.md)).
+is never built -- see [`references/LIMITS.md`](references/LIMITS.md).
 
 ---
 
@@ -115,7 +120,7 @@ python scripts/praetor.py /path/to/target --format json --out ./praetor-out
 # Vet an untrusted skill/plugin with just the built-in engines (no external tools)
 python scripts/praetor.py /path/to/skill --engines aisec,secrets
 
-# Fully offline (bundled Semgrep rules only, no registry fetch)
+# Sends nothing: bundled Semgrep rules only, and sca left out of --engines
 python scripts/praetor.py /path/to/target --no-registry --engines sast,secrets,aisec
 # Works from a clone and from a pip install alike; set PRAETOR_RULES_DIR to
 # point at a different ruleset location.

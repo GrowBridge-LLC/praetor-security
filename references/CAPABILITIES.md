@@ -97,7 +97,9 @@ exit 0. Scope disagreement between PRAETOR and Semgrep is now itself a finding.
 `osv-scanner` preferred (a purely static lockfile read), falling back to
 `pip-audit --disable-pip --no-deps` and `npm audit` with the registry pinned on
 the command line, so a target-controlled npm config file cannot redirect the
-audit request to an attacker host.
+audit request to an attacker host. Each backend still sends the package names
+and versions it read to its advisory service. There is no air-gapped SCA
+backend today.
 Grouped one finding per vulnerable package, carrying max severity, advisory IDs
 and the upgrade path.
 

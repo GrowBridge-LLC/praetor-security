@@ -36,8 +36,14 @@ cannot go through `core.read_text`'s UTF-8 decode contract.
    resolving or **building** the target's requirements, so no `setup.py`/PEP517
    backend of an attacker-controlled package is ever executed); npm audit reads
    the lockfile with a pinned registry. PRAETOR's own code opens no outbound
-   sockets (the optional SCA/Semgrep subprocesses query advisory/registry
-   databases over the network -- see the SCA boundary below and `LIMITS.md`).
+   sockets. Two kinds of call happen through the tools it runs: Semgrep
+   registry rules (off with `--no-registry`), and the SCA backends, which send
+   the package names and versions read from the target's manifests to their
+   advisory services (osv-scanner to the OSV API, pip-audit to its
+   vulnerability service, npm audit to the pinned registry). There is no
+   air-gapped SCA backend today. For a run that sends nothing, use
+   `--no-registry` and leave `sca` out of `--engines`. See the SCA boundary
+   below and `LIMITS.md`.
 2. **Dependency-light and auditable.** The orchestrator and the two built-in
    engines (`secrets`, `aisec`) are pure Python standard library. A security tool
    that is itself hard to audit, or that pulls a large dependency tree, is a
@@ -127,7 +133,8 @@ The SCA backends are the only engines that shell out to an external tool, so the
 trust boundary is stated precisely:
 
 - **osv-scanner** statically **reads** the lockfiles and queries the OSV.dev
-  database. It never builds or runs the target.
+  database, sending the package names and versions it read. It never builds or
+  runs the target.
 - **pip-audit** is invoked with **`--disable-pip`** (plus `--no-deps`). This is
   the load-bearing safety flag: `--no-deps` alone does **not** stop pip-audit from
   performing a full pip resolve of the requirements, which builds source
@@ -148,8 +155,12 @@ their working directory. osv-scanner runs with `--no-call-analysis=all`; its cal
 analysis would start `go` on the target.
 
 **Residual trust:** these tools run as subprocesses and make **network** calls to
-their advisory/registry databases (use `--no-registry` for Semgrep and an offline
-posture for full air-gapping). Your own environment and tool configuration are
+their advisory/registry databases. Semgrep registry rules are off with
+`--no-registry`. The SCA backends send the package names and versions read from
+the target's manifests (osv-scanner to the OSV API, pip-audit to its
+vulnerability service, npm audit to the pinned registry). There is no air-gapped
+SCA backend today. For a run that sends nothing, use `--no-registry` and leave
+`sca` out of `--engines`. Your own environment and tool configuration are
 trusted, with the exceptions that `LIMITS.md` lists.
 
 A non-zero tool exit **with** parseable output is "vulnerabilities found"; a
