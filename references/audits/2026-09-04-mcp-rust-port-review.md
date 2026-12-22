@@ -11,6 +11,65 @@ infrastructure now, with these documented, is a deliberate choice: rushing a
 fix under time pressure has repeatedly cost this project more than it saved
 (see this repo's own audit history), and nothing here is live-exposed today.
 
+**Status update, 2026-12-19.** Findings 1 and 2 are no longer silent. `_scan_mcp`
+emits one `mcp-manifest-unparsed` COVERAGE finding instead of an empty list
+for a parse failure of a named manifest, or of a file whose suffix is
+`.json`, `.jsonc` or `.json5`. A real scan never opens a `.json5` file,
+because `.json5` is not in the walker text-extension list, so a broken
+`.json5` manifest gets no finding on the CLI. A Markdown or source file that
+merely contains the quoted key and fails for a reason Python also rejects
+stays silent, because a loader does not read that file as a manifest.
+**Superseded for a non-finite literal, an out-of-range number, and the
+recursion limit by the 2026-12-21 note:** those are disclosed for every
+name that passed the first filter. Lone UTF-16 surrogate escapes are rewritten to `\uFFFD` before the
+Rust parse. **Superseded by the 2026-12-20 text:** a rewrite inside an
+object key can merge distinct entries, so a real server entry can still be
+dropped; that case is disclosed, not closed. A leading UTF-8 BOM
+is stripped on both sides before parse. `serde_json`'s default recursion limit
+is unchanged (`unbounded_depth` stays off): past that limit Rust emits the
+disclosure while Python still emits the real MCP findings. That remaining
+depth band is disclosed and is kept out of the identical-set corpus. The
+corpus is now 51 cases. **Still not wired into the live CLI.**
+
+**Status update, 2026-12-20.** Lone surrogates can no longer blind the Rust
+port silently. In a value they are replaced and findings are kept. In a key,
+entries may merge. Whenever the surrogate pre-pass rewrote inside an object
+key and `scan_mcp` went on to scan servers in that document, the scan
+discloses that, whatever the file name. The file-type scope stays for a
+parse failure Python also rejects. It does not cover a non-finite literal,
+an out-of-range number, or the recursion limit: those are disclosed for
+every name that passed the first filter (see the 2026-12-21 note). The
+key-merge case is not closed. `_scan_mcp`
+treats a file named exactly `.json`, `.jsonc` or `.json5` as in scope on
+both sides for a parse failure. A real scan never opens those names,
+because the walker takes no extension from a bare dot-name. Known
+Python/Rust differences now listed: the nesting-depth
+band (the Python limit varies by version and build; measured here, CPython
+3.14.11 parsed 20000 nested arrays and the RecursionError start depth
+varied across runs, while CPython 3.12.3 raised it at depth 9998),
+`NaN` / `Infinity` / `-Infinity`, the lone-surrogate key merge, a key
+rewrite whose top level is not an object or whose `mcpServers` value is
+not an object (Rust emits the key-merge disclosure, Python returns
+nothing), and IEEE-754 overflow such as `1e999`. The identical-set corpus
+is 53 cases.
+**Still not wired into the live CLI.**
+
+**Status update, 2026-12-21.** A parse failure Python's `json.loads` also
+rejects (prose, a truncated snippet) is still disclosed only for a manifest
+name or a `.json` / `.jsonc` / `.json5` suffix. A first error Python accepts
+and `serde_json` rejects is disclosed for every file that passes the same
+first filter as Python, whatever the suffix. Those errors are a non-finite
+literal (`NaN`, `Infinity`, `-Infinity`), a number out of range (`1e999`),
+and nesting past the recursion limit. The kind comes from the parser error
+category; the literal is read from the text at the error's line and column.
+A `config.txt`, `notes.md`, or `settings.yaml` file in that set is not
+silent. The file-type limit stated in the 2026-12-19 and 2026-12-20 notes
+does not cover these three failures. The identical-set corpus is 54 cases.
+Nine known-difference cases record `NaN`, `1e999`, and depth 200 on
+`config.txt`, `notes.md`, and `settings.yaml`. One prose `.md` file with a
+broken snippet stays silent on both sides.
+**Still not wired into the live CLI.**
+
 ## Method
 
 A 5-step pipeline (design → build corpus → Rust port → wire differential gate
@@ -55,6 +114,12 @@ be fully parsed, results may be incomplete" so the gap is at least visible
 rather than silent. Either approach changes the port's finding set and needs
 its own corpus cases and differential-contract handling, not a rushed edit.
 
+**Status, 2026-12-19.** The silent empty list is closed. Past `serde_json`'s
+default recursion limit the Rust port now emits `mcp-manifest-unparsed`. The
+limit itself is unchanged, so Python can still emit the real MCP findings at
+depths where Rust discloses. That band is a known difference, not a silent
+miss.
+
 ## HIGH — Finding 2: a lone/unpaired UTF-16 surrogate escape has the same effect
 
 **Any JSON string anywhere in the manifest containing a single unpaired
@@ -71,6 +136,24 @@ corpus (zero cases contain a `\u` escape at all).
 **Not fixed in this pass**, same reasoning as Finding 1 — this needs its own
 considered decision (pre-validating manifest text for lone surrogates with a
 lenient fallback path, or another approach), not a rushed patch.
+
+**Status, 2026-12-19.** Lone surrogate escapes inside JSON strings
+are rewritten to `\uFFFD` before `serde_json` parses, matching the finding
+Python already emitted. Valid surrogate pairs and an escaped backslash
+followed by `ud800` are left unchanged.
+
+**Status, 2026-12-20.** Lone surrogates can no longer blind the Rust port
+silently. In a value they are replaced and findings are kept. In a key,
+entries may merge. Whenever the surrogate pre-pass rewrote inside an object
+key and `scan_mcp` went on to scan servers in that document, the scan
+discloses that, whatever the file name. The file-type scope stays for a
+parse failure Python also rejects, and does not cover a non-finite literal,
+an out-of-range number, or the recursion limit (see the 2026-12-21 note).
+The key-merge case is not closed: Python
+still keeps both keys. Known remaining Python/Rust differences include the
+nesting-depth band, `NaN` / `Infinity` / `-Infinity`, the key merge, a
+key rewrite whose top level is not an object or whose `mcpServers` value
+is not an object, and IEEE-754 overflow such as `1e999`.
 
 ## MEDIUM — Finding 3: non-string `command`/`args` values diverge in content
 
@@ -122,7 +205,16 @@ undersells the big-integer precision gap) as a follow-up, not a blocker.
 
 1. Findings 1 and 2 get a real, considered fix — not a rushed patch — and new
    corpus cases proving the fix, following the same design → build → verify
-   discipline this whole port used.
+   discipline this whole port used. **2026-12-19:** Finding 2 is no longer
+   silent. Finding 1 is no longer silent; the recursion-limit band remains a
+   disclosed difference. **2026-12-20:** a lone surrogate in a value is
+   replaced and findings are kept; a lone surrogate in a key may merge
+   entries. Whenever the surrogate pre-pass rewrote inside an object key
+   and `scan_mcp` went on to scan servers in that document, the scan
+   discloses that, whatever the file name. The file-type scope stays for a
+   parse failure Python also rejects, and does not cover a non-finite
+   literal, an out-of-range number, or the recursion limit (see the
+   2026-12-21 note). The key-merge case is not closed.
 2. Finding 3 gets at least one corpus case so the gate can see the
    divergence class going forward, and the misleading doc comment in
    `aisec.rs` gets corrected.

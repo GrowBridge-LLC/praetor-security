@@ -100,11 +100,29 @@ _REQUIRED_SECRET_NEGATIVE_PATHS = {
 }
 
 # Floor recommendation from the design doc, mirroring the secrets corpus's
-# 27-authored/25-floor headroom: 42 authored, 35 floor.
+# 27-authored/25-floor headroom: 53 identical-set cases authored, 35 floor.
+# Known-difference cases live in the corpus file and are excluded from the
+# identical-set count and signature.
 _MIN_MCP_CASES = 35
 _REQUIRED_MCP_RULES = {"mcp-server-autostart", "mcp-server-autostart-remote",
-                       "mcp-server-credential-env"}
+                       "mcp-server-credential-env", "mcp-manifest-unparsed"}
 _REQUIRED_MCP_LABELS = {"multi-server-loop", "line-lookup-name-collision"}
+# Known Python/Rust differences may be skipped only under these labels.
+# An unknown label marked known_difference fails the gate.
+_KNOWN_MCP_DIFFERENCE_LABELS = frozenset({
+    "lone-surrogate-two-key-merge",
+    "lone-surrogate-two-key-merge-txt",
+    "nan-with-real-server",
+    "nan-config-txt",
+    "nan-notes-md",
+    "nan-settings-yaml",
+    "overflow-1e999-config-txt",
+    "overflow-1e999-notes-md",
+    "overflow-1e999-settings-yaml",
+    "depth-200-config-txt",
+    "depth-200-notes-md",
+    "depth-200-settings-yaml",
+})
 
 
 # --------------------------------------------------------------------------- #
@@ -273,9 +291,9 @@ def python_secrets_signature():
     return " ".join(sorted(identities))
 
 
-def mcp_corpus_cases():
-    """Parse label/path/manifest JSON objects, one per line, from mcp.jsonl."""
-    cases = []
+def _mcp_corpus_rows():
+    """Parse every mcp.jsonl case, including known-difference rows."""
+    identical, known_difference = [], []
     labels, paths = set(), set()
     with open(_MCP_CORPUS, encoding="utf-8") as fh:
         raw = fh.read()
@@ -288,8 +306,36 @@ def mcp_corpus_cases():
         assert path not in paths, f"duplicate mcp corpus path: {path}"
         labels.add(label)
         paths.add(path)
-        cases.append((label, path, manifest))
-    return cases
+        # Known Python/Rust differences stay in the corpus file so they are
+        # recorded, and stay out of the identical-set signature.
+        if case.get("known_difference") is True:
+            if label not in _KNOWN_MCP_DIFFERENCE_LABELS:
+                raise AssertionError(
+                    f"mcp corpus label {label!r} is marked known_difference "
+                    f"but is not in the allow-list"
+                )
+            known_difference.append((label, path, manifest))
+            continue
+        identical.append((label, path, manifest))
+    missing = _KNOWN_MCP_DIFFERENCE_LABELS - labels
+    if missing:
+        raise AssertionError(
+            "mcp corpus is missing allow-listed known-difference label(s): "
+            + ", ".join(sorted(missing))
+        )
+    return identical, known_difference
+
+
+def mcp_corpus_cases():
+    """Parse label/path/manifest JSON objects, one per line, from mcp.jsonl."""
+    identical, _known_difference = _mcp_corpus_rows()
+    return identical
+
+
+def mcp_known_difference_cases():
+    """Allow-listed known-difference cases, excluded from the identical-set."""
+    _identical, known_difference = _mcp_corpus_rows()
+    return known_difference
 
 
 def python_mcp_signature():
@@ -378,6 +424,7 @@ def rust_signatures():
         secrets_sig = _kv(proc.stdout, "secrets_signature")
         mcp_n = int(_kv(proc.stdout, "mcp_cases"))
         mcp_sig = _kv(proc.stdout, "mcp_signature")
+        mcp_known_difference_n = int(_kv(proc.stdout, "mcp_known_difference_cases"))
     except (AssertionError, ValueError) as exc:
         raise RuntimeError(
             "the Rust emitter ran but its output could not be parsed (%s). An "
@@ -399,7 +446,7 @@ def rust_signatures():
             "the Rust emitter produced an EMPTY mcp signature. A port that "
             "reports nothing must not pass as parity with a missing measurement."
         )
-    return n, sig, secrets_n, secrets_sig, mcp_n, mcp_sig
+    return n, sig, secrets_n, secrets_sig, mcp_n, mcp_sig, mcp_known_difference_n
 
 
 # --------------------------------------------------------------------------- #
@@ -568,13 +615,14 @@ def main():
 
     try:
         (rust_cases, rust, rust_secret_cases, rust_secrets,
-         rust_mcp_cases, rust_mcp) = rust_signatures()
+         rust_mcp_cases, rust_mcp, rust_mcp_known_difference_cases) = rust_signatures()
     except RuntimeError as exc:
         print(f"FAIL  the Rust implementation could not be reached\n      {exc}",
               file=sys.stderr)
         failures.append("Rust signature unavailable -- parity UNVERIFIED")
         rust_cases, rust, rust_secret_cases, rust_secrets = None, None, None, None
         rust_mcp_cases, rust_mcp = None, None
+        rust_mcp_known_difference_cases = None
 
     if py != contract:
         _report("scripts/core.py disagrees with the COMMITTED CONTRACT",
@@ -694,6 +742,25 @@ def main():
             _report_set("Python and Rust mcp engines disagree WITH EACH OTHER",
                         "python", py_mcp, "rust", rust_mcp)
             failures.append("python mcp != rust mcp")
+
+    known_difference_cases = mcp_known_difference_cases()
+    if {label for label, _path, _manifest in known_difference_cases} != _KNOWN_MCP_DIFFERENCE_LABELS:
+        failures.append(
+            "mcp known-difference cases do not match the allow-list"
+        )
+    for label, path, manifest in known_difference_cases:
+        python_findings = engine_aisec._scan_mcp(manifest, path)
+        if not python_findings:
+            failures.append(
+                f"mcp known-difference case {label!r} is silent on Python"
+            )
+    if rust_mcp_known_difference_cases is not None:
+        if rust_mcp_known_difference_cases != len(known_difference_cases):
+            failures.append(
+                f"the Rust emitter reports {rust_mcp_known_difference_cases} "
+                f"never-silent known-difference cases, the corpus has "
+                f"{len(known_difference_cases)}"
+            )
 
     if failures:
         print("", file=sys.stderr)

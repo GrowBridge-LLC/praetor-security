@@ -49,7 +49,7 @@ def _capture_argv(monkeypatch, tool):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(
-        engine_sca.shutil, "which", lambda name: f"/usr/bin/{name}" if name == tool else None
+        engine_sca.shutil, "which", lambda name: os.path.abspath(f"/usr/bin/{name}") if name == tool else None
     )
     return calls
 
@@ -93,7 +93,7 @@ def test_pip_audit_never_retries_in_a_resolving_mode(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", failing_run)
     monkeypatch.setattr(
-        engine_sca.shutil, "which", lambda name: "/usr/bin/pip-audit" if name == "pip-audit" else None
+        engine_sca.shutil, "which", lambda name: os.path.abspath("/usr/bin/pip-audit") if name == "pip-audit" else None
     )
 
     result = engine_sca._run_pip_audit([str(req)], str(tmp_path))
@@ -117,6 +117,7 @@ def test_npm_audit_pins_the_registry_on_the_command_line(tmp_path, monkeypatch):
     attacker host. CLI config outranks a project .npmrc -- only if it is actually passed.
     """
     (tmp_path / "package-lock.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
 
     calls = _capture_argv(monkeypatch, "npm")
     engine_sca._run_npm_audit([str(tmp_path / "package-lock.json")], str(tmp_path))
@@ -329,7 +330,7 @@ def test_the_runtime_probes_never_receive_the_target_at_all(monkeypatch):
     # ZERO calls and the arming assertion below fails. Found by an independent
     # reviewer before this ever ran in CI; the suite is green locally only because
     # this box happens to have wsl.
-    monkeypatch.setattr(engine_sast.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(engine_sast.shutil, "which", lambda name: os.path.abspath("/usr/bin/" + name))
     monkeypatch.setattr(_core, "run_tool", fake_run_tool)
     for prefer in ("native", "wsl", "docker", "auto"):
         try:

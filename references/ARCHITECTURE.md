@@ -145,8 +145,14 @@ trust boundary is stated precisely:
   fully-pinned requirements; if a file cannot be audited that way, PRAETOR reports
   a **status `error`** for SCA and **never** retries in a resolving mode.
 - **npm audit** reads the lockfile and queries the advisory endpoint with the
-  **registry pinned on the command line**, so a target-controlled `.npmrc` cannot
-  redirect the audit request to an attacker host.
+  **registry pinned on the command line**. It runs on a copy of the lockfile and the
+  dependency fields of `package.json`, so a target `.npmrc` can neither redirect the request nor name
+  code for npm to run.
+
+Every external tool runs in a **new, empty, private directory outside the target**
+(`core.ToolFinder.workdir`), because these tools load code and configuration from
+their working directory. osv-scanner runs with `--no-call-analysis=all`; its call
+analysis would start `go` on the target.
 
 **Residual trust:** these tools run as subprocesses and make **network** calls to
 their advisory/registry databases. Semgrep registry rules are off with
@@ -154,8 +160,8 @@ their advisory/registry databases. Semgrep registry rules are off with
 the target's manifests (osv-scanner to the OSV API, pip-audit to its
 vulnerability service, npm audit to the pinned registry). There is no air-gapped
 SCA backend today. For a run that sends nothing, use `--no-registry` and leave
-`sca` out of `--engines`. A target `.npmrc` can still influence npm via
-scoped-registry entries and `${ENV}` auth-token expansion (see `LIMITS.md`).
+`sca` out of `--engines`. Your own environment and tool configuration are
+trusted, with the exceptions that `LIMITS.md` lists.
 
 A non-zero tool exit **with** parseable output is "vulnerabilities found"; a
 non-zero exit (or empty/unparseable output) **without** parseable results is a

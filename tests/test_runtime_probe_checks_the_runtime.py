@@ -54,6 +54,7 @@ writing "the others are fine" is how a defect class survives its own repair.
 """
 
 import json
+import os
 import pathlib
 import subprocess
 
@@ -70,11 +71,21 @@ class _Completed:
         self.stderr = stderr
 
 
+def _at(path):
+    """A tool path that is absolute on the system running this test.
+
+    `C:\\...` is a relative name on Linux and `/usr/bin/...` is drive-relative on
+    Windows. core.ToolFinder refuses both, because the current directory or drive
+    would decide what runs.
+    """
+    return os.path.abspath(path)
+
+
 def _only_docker(monkeypatch):
     """No native semgrep, no WSL -- force detection down to the docker branch."""
     monkeypatch.setattr(
         engine_sast.shutil, "which",
-        lambda name: "/usr/bin/docker" if name == "docker" else None,
+        lambda name: _at("/usr/bin/docker") if name == "docker" else None,
     )
 
 
@@ -190,7 +201,7 @@ def test_an_unavailable_runtime_reaches_the_gate_as_a_blind_spot(monkeypatch):
 # NATIVE: the branch whose probe could not fail
 # --------------------------------------------------------------------------- #
 
-def _only_native(monkeypatch, exe="/usr/bin/semgrep"):
+def _only_native(monkeypatch, exe=_at("/usr/bin/semgrep")):
     """semgrep on PATH, no wsl, no docker."""
     monkeypatch.setattr(
         engine_sast.shutil, "which",
@@ -249,8 +260,8 @@ def test_a_broken_native_does_not_mask_a_working_wsl(monkeypatch):
     """
     monkeypatch.setattr(
         engine_sast.shutil, "which",
-        lambda name: {"semgrep": "C:\\py\\Scripts\\semgrep.EXE",
-                      "wsl": "C:\\Windows\\wsl.exe"}.get(name),
+        lambda name: {"semgrep": _at("/py/Scripts/semgrep.EXE"),
+                      "wsl": _at("/Windows/wsl.exe")}.get(name),
     )
 
     def fake_run(cmd, **kwargs):
@@ -279,7 +290,7 @@ def test_a_broken_native_does_not_mask_a_working_wsl(monkeypatch):
 def _only_wsl(monkeypatch):
     monkeypatch.setattr(
         engine_sast.shutil, "which",
-        lambda name: "C:\\Windows\\wsl.exe" if name == "wsl" else None,
+        lambda name: _at("/Windows/wsl.exe") if name == "wsl" else None,
     )
 
 
@@ -398,7 +409,7 @@ def test_a_wsl_finding_reaches_the_report_with_a_usable_path(monkeypatch, tmp_pa
     """
     monkeypatch.setattr(engine_sast, "detect_runtime", lambda *a, **k: {
         "mode": "wsl",
-        "prefix": ["wsl", "-d", "Ubuntu", "/home/u/.local/bin/semgrep"],
+        "prefix": [_at("/Windows/wsl.exe"), "-d", "Ubuntu", "/home/u/.local/bin/semgrep"],
         "available": True,
         "detail": "semgrep 1.172.0 (wsl:Ubuntu)",
     })
