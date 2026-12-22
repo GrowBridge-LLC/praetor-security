@@ -607,8 +607,8 @@ class Finding:
         # still require a future provider rule.
         self.snippet = redact_finding_snippet(self.snippet)
         # These two can quote the target: a server name, a rule message.
-        self.title = redact_finding_snippet(self.title)
-        self.description = redact_finding_snippet(self.description)
+        self.title = mask_text(self.title)
+        self.description = mask_text(self.description)
 
     def compute_dedup_key(self) -> str:
         """
@@ -845,6 +845,22 @@ def mask_runs(text: str, lo: int, hi: int) -> str:
         return "*" * 8
     body = _TOKEN_RUN.sub(lambda m: redact(m.group()), piece[head:len(piece) - tail])
     return ("*" * 8 if head else "") + body + ("*" * 8 if tail else "")
+
+
+def token_runs(text: str, lo: int, hi: int) -> list:
+    """(start, end) of each run long enough to be a credential that shows in
+    text[lo:hi]. The search goes 15 characters past each end, so a run that an
+    end cuts is found although only a few of its characters show."""
+    lo, hi = max(0, lo - 15), hi + 15
+    return [(lo + m.start(), lo + m.end()) for m in _TOKEN_RUN.finditer(text[lo:hi])]
+
+
+def mask_text(text: str) -> str:
+    """Mask credentials in a whole text: recognised in a short one, and every
+    run that could be one in a long one, so that the cost stays linear."""
+    if not text or len(text) <= SNIPPET_RECOGNISE_MAX:
+        return redact_finding_snippet(text)
+    return mask_runs(text, 0, len(text))
 
 
 def cut_snippet(text: str, limit: int) -> str:

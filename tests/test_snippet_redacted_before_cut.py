@@ -419,3 +419,43 @@ def test_a_credential_quoted_in_a_description_is_masked():
     cfg = json.dumps({"mcpServers": {token: {"command": "node", "args": ["s.js"]}}})
     hits = _assert_finding_kept(_scan_aisec(cfg, ".mcp.json"), "mcp-server-autostart")
     _hidden_beyond_ends(token, hits)
+
+
+def test_a_value_repeated_beside_another_credential_on_a_long_line_is_masked():
+    """The second copy has no label, or is glued to a letter, so no pattern
+    matches it, and it shows in the snippet of its neighbour."""
+    key_id = "AK" + "IA" + "Q7RTZWMK9L2VD4NB"
+    hub = "gh" + "p_" + _numbered("G", 36)
+    aws, hexed = _numbered("Q", 40), "06d85c524e440066559a6656c90bd548"
+    for value, labelled in (
+        (hub, 't="' + hub + '"'),
+        (aws, "aws_secret_access" + '_key="' + aws + '"'),
+        (hexed, "twilio_auth" + '_token="' + hexed + '"'),
+    ):
+        for between in ("", "- " * 30, "- " * 300):
+            for copy in ('u="' + value + '"', 'e="A=1\\n' + value + '"'):
+                for body in (copy + ";" + between + labelled + ';k="' + key_id + '"',
+                             'k="' + key_id + '";' + copy + ";" + between + labelled,
+                             labelled + ";" + between + copy + ';k="' + key_id + '"'):
+                    line = "x " * 3500 + body + " " + "x " * 200
+                    found = [f for f in _scan_secrets(line + "\n") if f.category == "SECRET"]
+                    assert len(found) >= 2
+                    _hidden_beyond_ends(value, found)
+
+
+def test_a_name_that_is_the_end_of_a_credential_is_masked():
+    value = _numbered("Q", 16) + "/" + _numbered("R", 9) + "token" + _numbered("S", 9)
+    assert len(value) == 40
+    line = "aws_secret_access" + "_key=" + value + ' = "' + _numbered("V", 30) + '"'
+    found = [f for f in _scan_secrets(line + "\n") if f.category == "SECRET"]
+    assert any(f.rule_id == "hardcoded-secret-assignment" for f in found)
+    _hidden_beyond_ends(value, found)
+
+
+def test_a_long_description_is_masked_without_recognition(monkeypatch):
+    """A server name can be megabytes long, and one provider pattern is not
+    linear on a hostile text."""
+    import core
+    monkeypatch.setattr(core, "credential_spans", lambda *a, **k: 1 / 0)
+    token = _token(3000)
+    assert token[8:-8] not in core.mask_text("a server named " + token)

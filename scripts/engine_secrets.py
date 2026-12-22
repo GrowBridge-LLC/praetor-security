@@ -28,7 +28,7 @@ import math
 import re
 
 from core import (Finding, Severity, Confidence, split_lines,
-                  credential_spans, mask_spans, merge_spans)
+                  credential_spans, mask_spans, merge_spans, token_runs)
 
 OWASP_SECRET = "A07:2021 Identification and Authentication Failures"
 CWE_SECRET = "CWE-798"  # Use of Hard-coded Credentials
@@ -541,21 +541,25 @@ def _generic_value(m) -> str:
 def _bounded_snippet(line: str, secret: str, at: int, spans: list) -> str:
     """Redacted context around a match, never the whole line.
 
-    `spans` are the merged credential spans of the whole line. Only those near
-    the match are read, and only text near the match is copied: one line can
-    hold thousands of matches, and a pass over the line for each is quadratic.
+    `spans` are the merged credential spans of the whole line. A value can show
+    here a second time where no pattern matches it: without its label, or glued
+    to a letter. So every run long enough to be a credential is masked as well,
+    and each shorter value near the match (a password) wherever it shows.
+
+    Only text near the match is read: one line can hold thousands of matches,
+    and a pass over the line for each of them is quadratic.
     """
     lo = max(0, at - _SNIPPET_CONTEXT)
     hi = min(len(line), at + len(secret) + _SNIPPET_CONTEXT)
-    near = []
-    i = bisect.bisect_right(spans, (lo, len(line)))
-    for start, end in spans[max(0, i - 1):bisect.bisect_left(spans, (hi, 0))]:
-        near.append((start, end))
-    # The same secret again beside the match, where no pattern matched it.
-    again = line.find(secret, lo, hi)
-    while again >= 0:
-        near.append((again, again + len(secret)))
-        again = line.find(secret, again + len(secret), hi)
+    first = max(0, bisect.bisect_right(spans, (lo, len(line))) - 1)
+    near = spans[first:bisect.bisect_left(spans, (hi, 0))]
+    values = {secret} | {line[s:e] for s, e in near if e - s <= hi - lo}
+    near = near + token_runs(line, lo, hi)
+    for value in values:
+        again = line.find(value, lo, hi)
+        while again >= 0:
+            near.append((again, again + len(value)))
+            again = line.find(value, again + len(value), hi)
     piece = mask_spans(line, merge_spans(near), lo, hi)
     return ("..." if lo else "") + piece.strip()[:200] + ("..." if hi < len(line) else "")
 
@@ -737,6 +741,8 @@ def scan(scan_files, read_text) -> list:
                 if ent < 3.0 and len(value) < 16:
                     continue
                 conf = Confidence.MEDIUM if ent >= 3.5 else Confidence.LOW
+                # The "name" can be the end of another credential on this line.
+                name = mask_spans(line, credential_spans(line), *m.span("name"))
                 _add_line_secret(line_findings, line_secrets, Finding(
                     engine="secrets", rule_id="hardcoded-secret-assignment",
                     title=f"Possible hard-coded secret assigned to `{name}`",
