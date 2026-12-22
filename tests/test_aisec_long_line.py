@@ -127,8 +127,8 @@ def _numbered(prefix, length):
 
 
 def test_a_credential_of_any_length_beside_a_long_line_match_is_never_printed():
-    """A web token has no maximum length. The piece of the line that is redacted
-    has an end, so a long token crosses it and is no longer recognisable."""
+    """A web token has no maximum length, so any cut can fall inside it and leave
+    a part that no pattern recognises."""
     head = "ey" + "J"
     for size in (100, 400, 900, 1000, 1100, 1200, 1500, 3000, 9000):
         part = size // 3
@@ -150,9 +150,31 @@ def test_a_credential_of_any_length_beside_a_long_line_match_is_never_printed():
                         assert not leaked, (size, gap, rel, f.rule_id, f.snippet)
 
 
-def test_every_provider_credential_fits_the_run_that_a_cut_masks():
-    """`_TOKEN_RUN` must hold every character a provider pattern accepts. A new
-    pattern with another character would let part of a cut credential print."""
+def test_a_labelled_credential_is_never_printed_when_its_label_is_cut_away():
+    """Some patterns know a value only by the name before it. A token between
+    the value and the match moves the cut to every place in the name and value."""
+    labelled = (
+        ("aws_secret_access" + '_key = "', _numbered("Q", 40), '" '),
+        ("twilio_auth" + '_token = "', _numbered("a", 32), '" '),
+        ("Account" + "Key = ", _numbered("Z", 60), ";"),
+    )
+    web = "ey" + "J" + _numbered("a", 300) + ".ey" + "J" + _numbered("b", 300) + "."
+    for label, value, close in labelled:
+        for size in [0, *range(20, 80, 7), *range(230, 420, 3)]:
+            between = web + _numbered("c", size) + " " if size > 200 else "x " * (size // 2)
+            for line in ("x " * 3500 + label + value + close + between + _EXFIL,
+                         _EXFIL + " " + between + label + value + close + "x " * 3500):
+                hits = _hits(_scan(line + "\n"), _EXFIL_RULE)
+                assert len(hits) == 1
+                leaked = [value[i:i + 5] for i in range(len(value) - 4)
+                          if value[i:i + 5] in hits[0].snippet]
+                assert not leaked, (label, size, hits[0].snippet)
+
+
+def test_every_provider_credential_is_one_run_that_the_snippet_masks():
+    """`_TOKEN_RUN` must hold every character a provider pattern accepts, and be
+    no longer than its shortest value. A new pattern outside that would let part
+    of a credential print. The colon is only in the `https:` of a webhook URL."""
     try:
         import re._parser as sre
     except ImportError:      # Python 3.10 and older
@@ -196,7 +218,10 @@ def test_every_provider_credential_fits_the_run_that_a_cut_masks():
     for rule_id, _t, rx, *_ in PROVIDERS:
         group = secret_group(sre.parse(rx.pattern), rx.groupindex["secret"])
         assert group is not None, rule_id
-        bad = {c for c in chars(group) if not engine_aisec._TOKEN_RUN.fullmatch(c)}
+        shortest = group.getwidth()[0]
+        bad = {c for c in chars(group) if not engine_aisec._TOKEN_RUN.fullmatch(c * shortest)}
+        if rule_id == "slack-webhook":
+            bad -= {":"}
         assert not bad, (rule_id, bad)
 
 

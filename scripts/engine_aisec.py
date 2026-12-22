@@ -38,7 +38,7 @@ import unicodedata
 import urllib.parse
 
 from core import (Finding, Severity, Confidence, split_lines, GIT_HOOK_NAMES, TEXT_NAMES,
-                  redact_finding_snippet)
+                  redact)
 
 REF_LLM = "https://owasp.org/www-project-top-10-for-large-language-model-applications/"
 REF_TROJAN = "https://trojansource.codes/"
@@ -274,33 +274,30 @@ _LONG_LINE_WINDOW = 6000
 _LONG_LINE_WINDOW_OVERLAP = 1024
 
 
-#: Every character that a provider-recognised credential can hold (see
-#: `engine_secrets.PROVIDERS`), so a credential is always inside one run of these.
-_TOKEN_RUN = re.compile(r"[\w\-./+=:]*")
-_CUT_MASK = "*" * 8
+#: One run holds a whole provider credential: every character that a pattern in
+#: `engine_secrets.PROVIDERS` accepts is in this class, and none accepts a value
+#: shorter than 15. The `https:` of a webhook URL is the one part outside it.
+_TOKEN_RUN = re.compile(r"[\w\-./+=]{15,}")
+_CUT_RUN = re.compile(r"[\w\-./+=]*")
 
 
 def _long_line_snippet(line: str, at: int) -> str:
-    """Up to 40 characters before the match and 160 after it, redacted FIRST.
+    """The 40 characters before the match and the 160 after it, long runs masked.
 
-    Finding redacts its snippet too, but only sees the cut text. A cut inside a
-    credential removes the part that the redaction recognises, and the rest of
-    the credential would print in clear. Redacting the whole line is not linear,
-    so this redacts a piece of it. A credential has no maximum length and can
-    cross an end of the piece too: a run of credential characters that touches
-    a cut end is masked whole, whatever it is. That can mask harmless filler.
+    To recognise a credential here is not safe. A cut can remove its head, or
+    the label that a rule needs, and redacting the whole line first is not
+    linear. So this does not try: it masks every run long enough to be a
+    credential, and all of a run that a cut end may have shortened. It also
+    masks harmless text, such as a URL.
     """
-    lo, hi = max(0, at - 1000), at + 1160
+    lo, hi = max(0, at - 40), at + 160
     text = line[lo:hi]
-    head = _TOKEN_RUN.match(text).end() if lo else 0
-    tail = _TOKEN_RUN.match(text[::-1]).end() if hi < len(line) else 0
+    head = _CUT_RUN.match(text).end() if lo else 0
+    tail = _CUT_RUN.match(text[::-1]).end() if hi < len(line) else 0
     if head + tail >= len(text):
-        return _CUT_MASK
-    left = _CUT_MASK if head else ""
-    before = len(redact_finding_snippet(left + text[head:max(head, at - lo)]))
-    text = redact_finding_snippet(
-        left + text[head:len(text) - tail] + (_CUT_MASK if tail else ""))
-    return text[max(0, before - 40):before + 160]
+        return "*" * 8
+    body = _TOKEN_RUN.sub(lambda m: redact(m.group()), text[head:len(text) - tail])
+    return ("*" * 8 if head else "") + body + ("*" * 8 if tail else "")
 
 
 def _collapse_whitespace(line: str) -> str:

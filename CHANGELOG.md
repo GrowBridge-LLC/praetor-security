@@ -48,9 +48,9 @@ than the aisec cap, without examining that line. Length is not a
 reason to suppress. An inline marker on a line over the cap no longer
 filters a finding from any engine; that only adds findings. The filter for
 LOW-confidence phrasing in documentation files does not depend on length and
-still applies. A provider-recognised credential near a match on a long line is
-masked before the snippet is cut, whatever its length. Other secrets, such as a
-password in a connection string, can print in a snippet, as on a short line.
+still applies. The snippet for a long line masks every run of 15 or more
+characters that a provider credential can hold, recognised or not, so a URL in
+it is shortened too. A shorter password can print, as on a short line.
 
 ### Fixed — an MCP manifest that could not be parsed was reported as clean
 
