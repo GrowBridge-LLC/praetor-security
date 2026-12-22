@@ -32,12 +32,12 @@ What changes for a reader of reports:
 
 - A snippet can show more or less of its line than before, because a mask can be
   shorter or longer than its credential.
-- A finding whose snippet changes gets a new fingerprint.
+- A finding whose snippet changes can get a new fingerprint.
 
 What can still print:
 
 - a file name, because it locates the finding;
-- the start of a short encoded blob that a rule decoded;
+- a short encoded blob that a rule decoded, up to 80 characters of it;
 - a value that no pattern recognises, such as a key glued to other letters or to
   a second key of the same kind;
 - a key in an MCP server or hook command with a JSON escape beside it, because
