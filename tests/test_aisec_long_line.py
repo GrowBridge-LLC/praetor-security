@@ -120,6 +120,86 @@ def test_a_credential_beside_a_long_line_match_is_never_printed():
         assert not leaked, (leaked[0], shown)
 
 
+def _numbered(prefix, length):
+    """A body whose every 8-character piece is unique, so a leak is certain."""
+    out = "".join(f"{prefix}{i:04d}" for i in range(length // 5 + 1))
+    return out[:length]
+
+
+def test_a_credential_of_any_length_beside_a_long_line_match_is_never_printed():
+    """A web token has no maximum length. The piece of the line that is redacted
+    has an end, so a long token crosses it and is no longer recognisable."""
+    head = "ey" + "J"
+    for size in (100, 400, 900, 1000, 1100, 1200, 1500, 3000, 9000):
+        part = size // 3
+        token = ".".join((head + _numbered("a", part), head + _numbered("b", part),
+                          _numbered("c", part)))
+        for gap in ("", " ", '\\" ', " " * 45):
+            for line in (
+                _PAD * 7000 + " " + token + (gap or " ") + _EXFIL,
+                _EXFIL + (gap or ";") + token + " " + _PAD * 7000,
+                '{"mcpServers":{"a":{"description":"' + "x " * 3500 + token + gap
+                + " " + _EXFIL + " " + token + '"}}}',
+            ):
+                for rel in ("fixture.txt", ".mcp.json"):
+                    findings = _scan(line + "\n", rel)
+                    assert _hits(findings, _EXFIL_RULE), (size, gap, rel)
+                    for f in findings:
+                        leaked = [token[i:i + 9] for i in range(len(token) - 8)
+                                  if token[i:i + 9] in f.snippet]
+                        assert not leaked, (size, gap, rel, f.rule_id, f.snippet)
+
+
+def test_every_provider_credential_fits_the_run_that_a_cut_masks():
+    """`_TOKEN_RUN` must hold every character a provider pattern accepts. A new
+    pattern with another character would let part of a cut credential print."""
+    try:
+        import re._parser as sre
+    except ImportError:      # Python 3.10 and older
+        import sre_parse as sre
+    from engine_secrets import PROVIDERS
+
+    def chars(node):
+        for op, arg in node:
+            name = str(op)
+            if name == "LITERAL":
+                yield chr(arg)
+            elif name == "IN":
+                for kind, val in arg:
+                    if str(kind) == "RANGE":
+                        yield from map(chr, range(val[0], val[1] + 1))
+                    elif str(kind) == "LITERAL":
+                        yield chr(val)
+                    else:
+                        raise AssertionError(f"unreviewed class {kind}")
+            elif name == "BRANCH":
+                for alt in arg[1]:
+                    yield from chars(alt)
+            elif name in ("MAX_REPEAT", "MIN_REPEAT"):
+                yield from chars(arg[2])
+            elif name == "SUBPATTERN":
+                yield from chars(arg[3])
+            elif name != "AT":
+                raise AssertionError(f"unreviewed construct {name}")
+
+    def secret_group(node, number):
+        for op, arg in node:
+            if str(op) == "SUBPATTERN":
+                if arg[0] == number:
+                    return arg[3]
+                found = secret_group(arg[3], number)
+                if found is not None:
+                    return found
+        return None
+
+    assert PROVIDERS
+    for rule_id, _t, rx, *_ in PROVIDERS:
+        group = secret_group(sre.parse(rx.pattern), rx.groupindex["secret"])
+        assert group is not None, rule_id
+        bad = {c for c in chars(group) if not engine_aisec._TOKEN_RUN.fullmatch(c)}
+        assert not bad, (rule_id, bad)
+
+
 def test_long_line_without_specimen_has_no_injection_finding_and_names_skipped_passes():
     findings = _scan(_PAD * 7000 + "\n")
     injection = [

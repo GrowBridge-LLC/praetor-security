@@ -274,16 +274,32 @@ _LONG_LINE_WINDOW = 6000
 _LONG_LINE_WINDOW_OVERLAP = 1024
 
 
+#: Every character that a provider-recognised credential can hold (see
+#: `engine_secrets.PROVIDERS`), so a credential is always inside one run of these.
+_TOKEN_RUN = re.compile(r"[\w\-./+=:]*")
+_CUT_MASK = "*" * 8
+
+
 def _long_line_snippet(line: str, at: int) -> str:
     """Up to 40 characters before the match and 160 after it, redacted FIRST.
 
     Finding redacts its snippet too, but only sees the cut text. A cut inside a
-    credential removes the prefix that the redaction recognises, and the rest of
-    the credential would print in clear.
+    credential removes the part that the redaction recognises, and the rest of
+    the credential would print in clear. Redacting the whole line is not linear,
+    so this redacts a piece of it. A credential has no maximum length and can
+    cross an end of the piece too: a run of credential characters that touches
+    a cut end is masked whole, whatever it is. That can mask harmless filler.
     """
-    lo = max(0, at - 1000)
-    before = len(redact_finding_snippet(line[lo:at]))
-    text = redact_finding_snippet(line[lo:at + 1160])
+    lo, hi = max(0, at - 1000), at + 1160
+    text = line[lo:hi]
+    head = _TOKEN_RUN.match(text).end() if lo else 0
+    tail = _TOKEN_RUN.match(text[::-1]).end() if hi < len(line) else 0
+    if head + tail >= len(text):
+        return _CUT_MASK
+    left = _CUT_MASK if head else ""
+    before = len(redact_finding_snippet(left + text[head:max(head, at - lo)]))
+    text = redact_finding_snippet(
+        left + text[head:len(text) - tail] + (_CUT_MASK if tail else ""))
     return text[max(0, before - 40):before + 160]
 
 
