@@ -181,15 +181,16 @@ a hash of the snippet as it is shown, so of the masked text.
 ### Fixed for security — a masked password shows nothing of itself
 
 A masked secret of 9 or more characters showed its first and last four characters and its
-length. Of a password with 9 characters, one was hidden. Now a masked secret prints as eight
-stars. Only the key of a provider with 20 or more characters can still show its ends and its
-length, so that you can find it. The description of an assignment no longer names the entropy,
-which is measured from the value. It says "of low entropy" where that is the reason for the filter.
+length. Of a password with 9 characters, one was hidden. The end of a password such as
+`word!2026` printed too, because the pattern stopped at the `!`. Now each masked secret prints
+as eight stars, without its length. The snippet of a `secrets` finding ends at the first secret of
+its line. Nothing after that shows. No description names an entropy or a length that was
+measured from the value. It says "of low entropy" where that is the reason for the filter.
 
 **What to do:** if a report with a finding of a password left your hands, change that password.
 **The `fingerprint` of such a finding changes once.** A baseline or a suppression that uses it
 must be made again. After that it does not depend on the value, so two assignments in one file
-that differ only in the value have the same fingerprint.
+that differ only in the value have the same fingerprint. They are still two findings.
 
 ### Fixed for security — the password of a connection string, in any engine's finding
 
@@ -207,7 +208,8 @@ it. After `pip install --user`, with the system Python of Debian or Ubuntu, and 
 `--target` into a project that has a file `rules/semgrep-praetor.yaml`, it used that file as
 its own. The rules are now in the folder `praetor_rules` beside the modules, whatever the way
 of the install, and an installed PRAETOR looks nowhere else. `PRAETOR_RULES_DIR` still names
-another folder. The folder `share/praetor/rules` is gone.
+another folder. The folder `share/praetor/rules` is gone. A copy of only `scripts` and `rules`,
+without `pyproject.toml`, needs that variable, or SAST is `error`.
 
 The check of the built wheel installs it in three ways, compares the rules, and needs a
 finding that was made with the rules of that install. It now runs on each pull request.
@@ -263,8 +265,8 @@ line of 4000 characters.
 
 What changes for a reader of reports:
 
-- A snippet can show more or less of its line than before, because a mask can be
-  shorter or longer than its credential.
+- A snippet can show more or less of its line than before. The snippet of a `secrets`
+  finding ends at the first secret.
 - A finding whose snippet changes can get a new fingerprint.
 
 What can still print:
@@ -277,8 +279,8 @@ What can still print:
   most 1000 characters and holds the whole string;
 - a password that also stands where a variable name stands, or once more on another line
   where no pattern finds it;
-- the end of a connection-string password that holds an `@` and after it a `/`, a quote or
-  white space;
+- in the finding of an engine other than `secrets`: the end of a connection-string password
+  that holds an `@` and after it a `/`, a quote or white space;
 - a private key on one line with a header such as `Proc-Type`, or a space before its body;
 - a value that PRAETOR does not report as a secret: a key glued to other letters or to
   a second key of the same kind, a short password of low entropy, a placeholder, or a
@@ -287,7 +289,7 @@ What can still print:
 - a key in an MCP server or hook command with a JSON escape beside it, because
   the pattern sees the decoded text.
 
-The Rust port, which is not wired into the CLI, still cuts first.
+The Rust port, which is not wired into the CLI, masks only the secret of the finding itself.
 
 ### Fixed — a variable name could filter its own secret finding
 

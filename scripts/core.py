@@ -637,6 +637,9 @@ class Finding:
     fingerprint: str = ""
 
     def __post_init__(self):
+        # Compare first, mask last: two packages whose names look like tokens are two.
+        if self.category == "VULNERABLE_DEPENDENCY":
+            self.compute_dedup_key()
         # Redact provider-shaped credentials at the shared Finding boundary so
         # every engine receives the same report-safety guarantee. This covers
         # only formats known to the secrets provider table; unknown formats may
@@ -767,32 +770,15 @@ def split_lines(text: str) -> list:
 # --------------------------------------------------------------------------- #
 
 
-def _is_provider_key(text: str) -> bool:
-    try:
-        from engine_secrets import PROVIDERS
-    except (ImportError, AttributeError):
-        return False
-    return 20 <= len(text) <= 4096 and any(row[2].fullmatch(text) for row in PROVIDERS)
+def redact(secret: str) -> str:
+    """Eight stars, for every secret. Its ends and its length are a help to guess it."""
+    return "*" * 8 if secret else ""
 
 
-def redact(secret: str, keep: int = 4) -> str:
-    """
-    Mask a secret. Only the key of a provider shows its ends and its length, to find it and
-    rotate it. The rest shows nothing: the ends of a password are most of it, and a long text
-    can be a URL, a label or two values that overlap, with a short password at an end.
-    """
-    if secret is None:
-        return ""
-    s = str(secret)
-    if not _is_provider_key(s):
-        return "*" * 8
-    return f"{s[:keep]}{'*' * 8}{s[-keep:]} (len={len(s)})"
-
-
-def redact_line(line: str, secret: str, keep: int = 4) -> str:
+def redact_line(line: str, secret: str) -> str:
     """Redact every occurrence of `secret`, and every provider credential, within
     a source line for safe display. The line is cut only after that."""
-    return mask_spans(line, credential_spans(line, [secret]), keep=keep).strip()[:200]
+    return mask_spans(line, credential_spans(line, [secret])).strip()[:200]
 
 
 #: On a longer text, a value is masked where a pattern matched it, but its other
@@ -846,7 +832,7 @@ def merge_spans(spans) -> list:
     return merged
 
 
-def mask_spans(text: str, spans, lo: int = 0, hi=None, keep: int = 4) -> str:
+def mask_spans(text: str, spans, lo: int = 0, hi=None) -> str:
     """text[lo:hi] with each of the merged `spans` redacted. A span that crosses
     an end is redacted as a whole, so a cut never shows a part of it."""
     hi = len(text) if hi is None else hi
@@ -855,7 +841,7 @@ def mask_spans(text: str, spans, lo: int = 0, hi=None, keep: int = 4) -> str:
         if end <= lo or start >= hi:
             continue
         out.append(text[pos:start])
-        out.append(redact(text[start:end], keep))
+        out.append(redact(text[start:end]))
         pos = end
     out.append(text[pos:hi])
     return "".join(out)
@@ -896,17 +882,8 @@ def mask_runs(text: str, lo: int, hi: int) -> str:
     tail = _CUT_RUN.match(piece[::-1]).end() if hi < len(text) else 0
     if head + tail >= len(piece):
         return "*" * 8
-    # No ends: a run can hold a label and a short password, `DB_PASS=...`.
     body = _TOKEN_RUN.sub("*" * 8, piece[head:len(piece) - tail])
     return ("*" * 8 if head else "") + body + ("*" * 8 if tail else "")
-
-
-def token_runs(text: str, lo: int, hi: int) -> list:
-    """(start, end) of each run long enough to be a credential that shows in
-    text[lo:hi]. The search goes 15 characters past each end, so a run that an
-    end cuts is found although only a few of its characters show."""
-    lo, hi = max(0, lo - 15), hi + 15
-    return [(lo + m.start(), lo + m.end()) for m in _TOKEN_RUN.finditer(text[lo:hi])]
 
 
 def mask_text(text: str) -> str:

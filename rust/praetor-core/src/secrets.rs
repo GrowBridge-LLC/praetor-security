@@ -396,13 +396,11 @@ fn path_is_test_or_example(relpath: &str) -> bool {
     .any(|segment| low.contains(segment))
 }
 
+/// The line up to the secret, then eight stars. Nothing after that shows.
 fn redact_line(line: &str, secret: &str) -> String {
-    let redacted = if secret.is_empty() {
-        line.trim().to_string()
-    } else {
-        line.replace(secret, "********").trim().to_string()
-    };
-    redacted.chars().take(200).collect()
+    let head = line.split(secret).next().unwrap_or_default();
+    let head: String = head.trim_start().chars().take(200).collect();
+    format!("{head}********")
 }
 
 fn finding(
@@ -641,10 +639,7 @@ fn scan_one(relpath: &str, text: &str, findings: &mut Vec<Finding>) {
                         Confidence::Low,
                         relpath,
                         line_no,
-                        format!(
-                            "A {}-char string with entropy {entropy:.1} bits/char may be a secret.",
-                            token.chars().count()
-                        ),
+                        "A long string of high entropy may be a secret.",
                         redact_line(line, token),
                         "Confirm whether this is a credential; if so, rotate and externalize it.",
                     ));

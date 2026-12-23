@@ -295,7 +295,7 @@ def bundled_rules_folder(modules: str) -> str:
     """
     beside = os.path.join(modules, "praetor_rules")
     root, folder = os.path.split(modules)
-    if folder != "scripts" or os.path.isdir(beside) or glob.glob(os.path.join(
+    if folder.lower() != "scripts" or os.path.isdir(beside) or glob.glob(os.path.join(
             glob.escape(modules), "praetor_security-*.dist-info")):
         return beside
     try:
@@ -1126,9 +1126,8 @@ def count_code_files(scan_files, bundled_rules: str = None) -> int:
     """Count files eligible under the pinned bundled ruleset.
 
     This is a compatibility API used by downstream receipt adapters, not a
-    second eligibility authority.  Source and vendored layouts both keep the
-    rules directory beside ``scripts``; the CLI passes its already-resolved
-    installed rules path explicitly.
+    second eligibility authority.  The CLI passes its already-resolved rules
+    path explicitly; ``bundled_rules_folder`` says where they are.
     """
     if bundled_rules is None:
         bundled_rules = _default_bundled_rules_path()
@@ -1762,7 +1761,7 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
                 # semgrep breaks long lines, so a part of the URL can be on this one.
                 return None, (f"exit {r.returncode}, no output; the message of semgrep is not "
                               "shown, because it can hold the private part of a config URL")
-            return None, (split_lines(err)[-1] if err else f"exit {r.returncode}, no output")
+            return None, (core.mask_text(split_lines(err)[-1]) if err else f"exit {r.returncode}, no output")
         try:
             return json.loads(out), ("" if r.returncode in (0, 1)
                                      else f"semgrep ended with exit {r.returncode}")

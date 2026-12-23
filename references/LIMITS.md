@@ -44,10 +44,9 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   engine reports, for example a password after `password =`. The same secret can print once
   more on another line. A secret that PRAETOR does not report prints, and so does a file name.
   CHANGELOG lists the known cases under "What can still print".
-- **What a mask shows.** A masked secret prints as eight stars. The key of a provider with 20
-  or more characters can show its first and last four characters and its length. The finding of
-  a high-entropy string names its length and entropy. The confidence of a finding, and the
-  words "low entropy", tell a little about the value.
+- **What a mask shows.** A masked secret prints as eight stars, without its length. The snippet
+  of a `secrets` finding ends at the first secret of the line. The confidence of a finding,
+  and the words "low entropy" or "high entropy", tell a little about the value.
 - **A fingerprint is a hash of the snippet as it is shown.** Where a snippet holds a password
   in clear, somebody can test guesses against the fingerprint too.
 - **The path of a config URL prints.** The report shows a `--semgrep-config` URL without its

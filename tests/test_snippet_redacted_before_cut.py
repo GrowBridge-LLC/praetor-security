@@ -335,7 +335,7 @@ def test_ordinary_short_snippets_are_byte_identical():
 
     key = "AKIA" + "Q7RTZWMK9L2VD4NB"
     hits = _assert_finding_kept(_scan_secrets("aws=" + key + "\n"), "aws-access-key-id")
-    assert hits[0].snippet == "aws=AKIA********D4NB (len=20)"
+    assert hits[0].snippet == "aws=********"
 
 
 def test_redact_line_masks_before_it_cuts():
@@ -358,8 +358,8 @@ def test_the_long_line_snippet_reads_only_text_near_the_match():
 
     secret = _token(40)
     line = Line("- " * 50000 + secret + " -" * 50000)
-    shown = engine_secrets._bounded_snippet(line, secret, 100000, [(100000, 100040)])
-    assert "sk-a********" in shown
+    shown = engine_secrets._line_snippet(line, [100000], [secret])
+    assert shown.startswith("...******** - -") and shown.endswith("- ********")
     assert sum(copied) < 1000, copied
 
 
@@ -491,15 +491,14 @@ def test_a_key_that_the_cut_frees_from_other_letters_is_masked():
     those letters away, and then the report holds a key that its pattern matches."""
     token = "xo" + "xb-" + _numbered("7", 30)
     freed = 0
-    for start in range(120, 200):
-        line = "pass" + 'word="aB3dE6gHq9" '
-        line += "!" * (start - len(line)) + token + "_x tail"
+    for gap in range(90, 170):
+        line = "x_" + token + " " + "!" * gap + " pass" + 'word="aB3dE6gHq9"'
         for f in _scan_secrets(line + "\n"):
             if f.category == "SECRET":
-                freed += "********" in f.snippet[60:]
+                freed += "********" in f.snippet[:-20]
                 for _id, _t, pattern, *_ in engine_secrets.PROVIDERS:
-                    assert not pattern.search(f.snippet), (start, f.snippet)
-    assert freed, "no cut fell at the end of the key"
+                    assert not pattern.search(f.snippet), (gap, f.snippet)
+    assert freed, "no cut fell at the start of the key"
 
 
 def test_a_model_member_name_is_masked_before_it_is_cut():

@@ -2,7 +2,7 @@
 A report must not show a part of a short secret.
 
 The mask showed the first and the last four characters and the length. Of a password with
-9 characters it hid one. Now only the key of a provider shows its ends. The text also held the entropy, measured from the value.
+9 characters it hid one. The text also held the entropy, measured from the value.
 """
 
 import json
@@ -10,6 +10,8 @@ import json
 import pytest
 
 import core
+import engine_secrets
+import interpret
 import praetor
 
 _KEY = "pass" + "word"
@@ -58,13 +60,35 @@ def test_nothing_in_a_finding_depends_on_the_value_of_a_short_password(tmp_path,
     assert reports[0] and all(found == reports[0] for found in reports[1:])
 
 
-def test_only_the_key_of_a_provider_shows_its_ends():
-    key = "AK" + "IA" + "Q3ZX7RTLW5BVN2MK"
-    assert core.redact(key) == key[:4] + "********" + key[-4:] + " (len=20)"
-    for other in ("x", "xo" + "xb-" + "Zq7vX4k9mQ", "Zq7vX4k9" * 3, "postgres" + "://app:Zq7vX4k9@db", "DB_PASSWORD=Zq7vX4k9mm",
-                  key + '","password":"' + "Zq7vX4k9", "/var/backup-root-Zq7vX4k9"):
-        assert core.redact(other) == "********"
+def test_the_mask_is_the_same_for_every_secret():
+    for secret in ("x", "Zq7vX4k9" * 3, "AK" + "IA" + "Q3ZX7RTLW5BVN2MK"):
+        assert core.redact(secret) == "********"
     assert core.cut_snippet("a-long-label-" + "Zq7vX4k9 " + "x " * 600, 200).startswith("******** x x")
+
+
+@pytest.mark.parametrize("line, shown", [
+    ("DB_" + _KEY.upper() + "=BlueRiverCompany!2026", "DB_" + _KEY.upper() + "=********"),
+    ("DB_" + _KEY.upper() + "=BlueRiverCompany@123 # x", "DB_" + _KEY.upper() + "=********"),
+    (_KEY + ": Zq7vX4k9mQ2wLp8s$Tn5Rb", _KEY + ": ********"),
+    (_KEY + """ = "Zq7vX4k9'mQ2wLp" """, _KEY + ' = "********'),
+    ('{"' + _KEY + '": "Zq7vX4k9\\"mQ2wLp"}', '{"' + _KEY + '": "********'),
+    ("DB=mysql" + "://root:Wint@ab/Zq7vX4k9mQ@h/x", "DB=mysql" + "://root:********"),
+    ("TW=mysql" + "://root:twilio_auth" + "_token=" + "0123456789abcdef" * 2 + "@h/x",
+     "TW=mysql" + "://root:********"),
+])
+def test_nothing_after_the_start_of_the_first_secret_shows(line, shown):
+    """A pattern finds the start of a password. Its end can be any character."""
+    found = engine_secrets.scan([core.ScanFile("a.env", "a.env", 99)], lambda _p: line + "\n")
+    assert found and {f.snippet for f in found} == {shown}, [f.snippet for f in found]
+
+
+def test_two_secrets_of_a_line_stay_two_findings():
+    """They show the same text and have one fingerprint. The key holds the place."""
+    line = f'{_KEY}_a = "Zq7vX4k9mQ"; {_KEY}_b = "Wm3tR8n5Lc"; {_KEY}_c = "Zq7vX4k9mQ"'
+    found = engine_secrets.scan([core.ScanFile("a.py", "a.py", 99)], lambda _p: line + "\n")
+    kept = interpret.interpret(found)["active"]
+    assert len({f.dedup_key for f in kept}) == len(kept) == 2, kept
+    assert len({f.fingerprint for f in kept}) == 1
 
 
 @pytest.mark.parametrize("line", [

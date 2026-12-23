@@ -88,6 +88,7 @@ def test_an_installed_program_uses_only_the_rules_beside_its_modules(tmp_path, c
 
 @pytest.mark.parametrize("name, project, ours", [
     ("scripts", "praetor-security", True),
+    ("Scripts", "praetor-security", True),      # Windows opens a folder in any spelling
     ("scripts", "other", False),        # modules without their rules, copied into a project
     ("scripts", None, False),
     ("tools", "praetor-security", False),

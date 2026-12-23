@@ -111,8 +111,8 @@ blind spot is knowingly accepted.
   skim it; suppression is a judgment call, not proof of safety.
 - Always read the **LIMITS** section. A clean result means "nothing matched these
   rules," never "this code is safe." See `references/LIMITS.md`.
-- Detected secrets are **redacted** where a pattern finds them, but not in every case. The key
-  of a provider can show its first and last four characters. Treat a report as private.
+- Detected secrets are **redacted** where a pattern finds them, but not in every case.
+  Treat a report as private.
 
 ## Prerequisites and graceful degradation
 

@@ -635,6 +635,23 @@ def test_the_private_part_of_a_config_url_is_never_shown(
     assert "https://" in detail or case in ("scan fails", "message in two lines"), detail
 
 
+def test_the_failure_text_of_semgrep_goes_through_the_mask(semgrep, capsys, monkeypatch):
+    _write(semgrep, app__py="# text")
+    semgrep.answer = lambda cmd: (7, "") if "--config" in cmd else None
+    real = core.run_tool
+
+    def with_message(cmd, **kw):
+        done = real(cmd, **kw)
+        if done.returncode == 7:
+            done.stderr = "bad line: DB=postgres" + "://app:Zq7vX4k9@db/x"
+        return done
+
+    monkeypatch.setattr(core, "run_tool", with_message)
+    _rc, _found, sast, _ = _praetor(semgrep, capsys)
+    assert sast["status"] == "error"
+    assert "bad line: DB=postgres" + "://app:********@db/x" in sast["detail"], sast
+
+
 def test_a_config_without_a_private_part_is_shown_as_it_is():
     detail = "ran configs=['p/x', 'https://rules.example/r.yaml']; at https://other.example/a?b=c"
     assert engine_sast.hide_config_secrets(detail, ["p/x"]) == detail
