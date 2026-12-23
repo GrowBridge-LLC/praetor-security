@@ -580,10 +580,15 @@ def _set_line_keys(findings: list, values: list) -> None:
 
     The key is in the report. So it holds the place of the secret among those of the line,
     and no hash of it: with a hash, a reader of the report can test guesses of a password.
+    They all show the same text, so the fingerprint holds the place among the same rule too:
+    a second password on a known line is new for a tool that compares two reports.
     """
     places: dict = {}
+    of_rule: dict = {}
     for finding, value in zip(findings, values):
         place = places.setdefault(value, len(places))
+        same_rule = of_rule.setdefault(finding.rule_id, {})
+        finding.compute_fingerprint(same_rule.setdefault(value, len(same_rule)))
         basis = f"{file_identity(finding.file)}|{finding.line}|secret|{place}"
         finding.dedup_key = hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
 

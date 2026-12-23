@@ -190,7 +190,8 @@ measured from the value. It says "of low entropy" where that is the reason for t
 **What to do:** if a report with a finding of a password left your hands, change that password.
 **The `fingerprint` of such a finding changes once.** A baseline or a suppression that uses it
 must be made again. After that it does not depend on the value, so two assignments in one file
-that differ only in the value have the same fingerprint. They are still two findings.
+that differ only in the value have the same fingerprint. They are still two findings. The
+fingerprint holds the place of the secret on its line, so a second secret on a known line is new.
 
 ### Fixed for security — the password of a connection string, in any engine's finding
 
@@ -283,8 +284,9 @@ What can still print:
   that holds an `@` and after it a `/`, a quote or white space;
 - a private key on one line with a header such as `Proc-Type`, or a space before its body;
 - a value that PRAETOR does not report as a secret: a key glued to other letters or to
-  a second key of the same kind, a short password of low entropy, a placeholder, or a
-  password that is assigned on a line of more than 4000 characters;
+  a second key of the same kind, a short password of low entropy, a password with a space, a
+  placeholder, or a password that is assigned on a line of more than 4000 characters;
+- the characters of a password in front of a quote that stands inside it, in rare cases;
 - an encoded or decoded form of a reported secret;
 - a key in an MCP server or hook command with a JSON escape beside it, because
   the pattern sees the decoded text.

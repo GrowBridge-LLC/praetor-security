@@ -82,13 +82,37 @@ def test_nothing_after_the_start_of_the_first_secret_shows(line, shown):
     assert found and {f.snippet for f in found} == {shown}, [f.snippet for f in found]
 
 
+def test_the_cut_is_at_the_first_secret_at_every_distance():
+    """The window before a secret holds the end of a password that stands before it."""
+    key, url = "AK" + "IA" + "Q3ZX7RTLW5BVN2MK", "mysql" + "://root:%s@h/x"
+    signs, glued = "Zq7v!X4k9#mQ2w", "Wm3t!" + key
+    for gap in range(60, 175):
+        for line, part in (
+                (_KEY + """="Zq7vX4k9'mQ2wLp" """ + "." * gap + " k=" + key, "mQ2w"),
+                ("x " * 3100 + signs + " " + "." * gap + " " + url % signs, "mQ2w"),
+                ("x " * 3100 + glued + " " + "." * gap + " " + url % glued, "Wm3t")):
+            found = engine_secrets.scan([core.ScanFile("a", "a", 9999)], lambda _p: line + "\n")
+            assert found and not [f.snippet for f in found if part in f.snippet], (gap, part)
+
+
+def test_the_text_of_a_high_entropy_string_is_fixed():
+    line = 'k = "' + "q8Zr2Lw5" + "Xk1Vb7Nc" + "4Mt9Yp3H" + "s6Dg0JfUeA" + '"'
+    found, = engine_secrets.scan([core.ScanFile("a", "a", 99)], lambda _p: line + "\n")
+    assert found.rule_id == "high-entropy-string"
+    assert found.description == "A long string of high entropy may be a secret."
+
+
 def test_two_secrets_of_a_line_stay_two_findings():
-    """They show the same text and have one fingerprint. The key holds the place."""
+    """They show the same text. The key and the fingerprint hold the place, and no value."""
     line = f'{_KEY}_a = "Zq7vX4k9mQ"; {_KEY}_b = "Wm3tR8n5Lc"; {_KEY}_c = "Zq7vX4k9mQ"'
     found = engine_secrets.scan([core.ScanFile("a.py", "a.py", 99)], lambda _p: line + "\n")
     kept = interpret.interpret(found)["active"]
     assert len({f.dedup_key for f in kept}) == len(kept) == 2, kept
-    assert len({f.fingerprint for f in kept}) == 1
+    assert len({f.fingerprint for f in kept}) == 2
+    first = engine_secrets.scan([core.ScanFile("a.py", "a.py", 99)],
+                                lambda _p: f'{_KEY}_a = "Zq7vX4k9mQ"\n')
+    known = {f.fingerprint for f in interpret.interpret(first)["active"]}
+    assert len({f.fingerprint for f in kept} - known) == 1, "the second password must be new"
 
 
 @pytest.mark.parametrize("line", [

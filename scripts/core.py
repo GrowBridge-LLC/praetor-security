@@ -675,7 +675,7 @@ class Finding:
         self.dedup_key = hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
         return self.dedup_key
 
-    def compute_fingerprint(self) -> str:
+    def compute_fingerprint(self, nth: int = 0) -> str:
         """Identity that survives the finding MOVING within its file.
 
         Consumed by anything that compares one scan to another: a dashboard
@@ -699,7 +699,7 @@ class Finding:
         """
         norm_file = self.file.replace("\\", "/").lower()
         norm_snip = re.sub(r"\s+", " ", (self.snippet or "")).strip().lower()[:200]
-        basis = f"{self.rule_id}|{norm_file}|{norm_snip}"
+        basis = f"{self.rule_id}|{norm_file}|{norm_snip}" + (f"|{nth}" if nth else "")
         self.fingerprint = hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
         return self.fingerprint
 

@@ -307,6 +307,11 @@ record: the issue did not change, the tool's opinion of it did.
 there is nothing to tell them apart. Group by fingerprint and count. SARIF's own
 `partialFingerprints` has the same property for the same reason.
 
+For a `secrets` finding, the fingerprint holds the text before the first secret of the line
+and the place of the secret on it, and nothing of its value. A second secret on a known line is
+new. Another value in the same place is not, and a new line in the same file with the same text
+before its secret shares the fingerprint too.
+
 ⚠️ The snippet is redacted at the `Finding` boundary before the fingerprint is
 computed. A secret that still shows in a snippet is in the fingerprint as a hash:
 see `references/LIMITS.md`. `tests/test_finding_fingerprint.py` tests the order.
