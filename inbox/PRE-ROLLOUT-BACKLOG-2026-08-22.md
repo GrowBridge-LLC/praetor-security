@@ -83,8 +83,8 @@ clean from both the main checkout and the worktree). The pair channel moved to `
   Whitfield has NOT onboarded — still `never` in `zulip who` as of this refresh — so
   `.local/PAIR-CHANNEL.md` remains the only channel to reach it. **Whoever next opens a Codex session
   in the worktree should onboard it to Zulip using its already-provisioned
-  `C:\Users\Admin\zulip-agents\codex-f.zuliprc`, not the git-channel-based prompt in
-  `ROLLOUT-WORKTREE-AND-COMMS.md` §3** — Mike ruled 2026-08-24 that the git channel files and their
+  account file (path removed), not the git-channel-based prompt in
+  `ROLLOUT-WORKTREE-AND-COMMS.md` §3** — the owner ruled 2026-08-24 that the git channel files and their
   watchers are retired, no dual-write.
 - **The enforcement plugin's cache content-check FAILs today**, one file (`generic-git-root-basename.sh`,
   installed `0.6.1` vs repo). Not this project's to fix — the owning lane's repo is deliberately ahead
@@ -172,19 +172,19 @@ contents of `.local/`. State at the time of writing: `main` at `090bf28`, clean,
 
 ## Blocked on someone else — do not guess
 
-6. **Mike said "when the prd work is done ask df for clarification" and the previous session could
-   not identify which PRD he meant.** Owner: Mike and the coordination project.
+6. **The owner said "when the prd work is done ask df for clarification" and the previous session could
+   not identify which PRD was meant.** Owner: the project owner and the coordination project.
    Next action: ask directly which PRD is meant before acting. The sibling repository's PRD is the
    likely candidate, but that is inference, and that repository is a separate session's.
-7. **The estate-wide stop-work hold is not this project's to resolve.** Mike: "the hold is df
-   choice." Owner: the coordination project. Next action: none here — ask Mike or that project
+7. **The estate-wide stop-work hold is not this project's to resolve.** The owner: "the hold is df
+   choice." Owner: the coordination project. Next action: none here — ask the owner or that project
    directly if build authorization is needed. Do not re-derive it by grepping the channel.
 8. **Two cross-project findings are posted and awaiting a reply** — a possibly-lost 34.8 MB
    preservation archive, and a conflation risk between capability and decision in the memory
    substrate. Owner: the projects they were addressed to. Next action: none here; await their
    replies in the shared coordination channel.
 9. **The builder session's responsiveness is unknown.** Its last posts were administrative, and its
-   Codex thread was reported as "thread not found". Owner: this project and Mike.
+   Codex thread was reported as "thread not found". Owner: this project and the owner.
    Next action: confirm the builder actually reads its channel before assigning it Task D. The
    rollout's fresh worktree may itself resolve this.
 
@@ -193,5 +193,5 @@ contents of `.local/`. State at the time of writing: `main` at `090bf28`, clean,
 10. **An empty worktree parent folder under the Codex state directory resists `rmdir`** with
     "device or resource busy", most likely held open by the Codex application. Owner: this project.
     Next action: retry `rmdir` once the Codex application closes that task. Do not force it.
-11. **`wip/main-dirty-backup-2026-08-19` is a spent safety net.** Owner: Mike. Next action: leave it
-    alone. Claude Code cannot delete branches, so removing it would be Mike's own hand.
+11. **`wip/main-dirty-backup-2026-08-19` is a spent safety net.** Owner: the project owner. Next action: leave it
+    alone. Claude Code cannot delete branches, so removing it would be the owner's own hand.
