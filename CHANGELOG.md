@@ -38,7 +38,7 @@ CLI.
 - Part of a credential could print in a report.
 - The scanned tree could hide a finding: with a comment, with a long line, with a quoted
   word, with a variable name, or with a `#!` line.
-- One hostile Python file could stop the whole report.
+- One hostile Python file, or one file name, could stop the whole report.
 
 **Not covered**
 
@@ -111,6 +111,16 @@ Where the two lines met, the stricter behaviour of each one is kept:
   except on Windows. Their findings on the same line were merged into one, for every
   engine. The `dedup_key` of a file with a capital letter in its path changes. The
   fingerprint does not.
+
+### Fixed — a file name could stop or forge the text report
+
+A finding in a file whose name is not valid UTF-8 ended the command with exit 2
+and no text report. A line break or an escape sequence in a name went to the
+terminal as it was, so a name could add a line to the report. The text report
+now shows control, invisible and invalid characters as escapes, such as
+`\x1b`. A line break in a value continues the entry behind a bar. The messages on
+the error stream do the same with a name or an engine detail. A console that
+cannot show a character gets an escape for it. JSON and SARIF do not change.
 
 ### Fixed — one hostile Python file could stop the whole report
 

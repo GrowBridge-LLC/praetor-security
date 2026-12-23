@@ -31,7 +31,7 @@ did not pass `--honor-inline-ignores`.
 - A comment, a long line, a quoted word or a variable name in the scanned tree could hide a
   finding.
 - A `#!` line could remove a finding or hide a script from SAST.
-- One hostile Python file could stop the whole report.
+- One hostile Python file, or one file name, could stop the whole report.
 - An MCP manifest that cannot be parsed was reported as clean.
 
 These fixes can make a gate fail that passed before. The finding was there before.
