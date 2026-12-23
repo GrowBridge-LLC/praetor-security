@@ -75,18 +75,20 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   symbolic link in the target is not followed, so a script outside it is not scanned.
   A file in `.git/hooks` is scanned, but no `*.sample` file there is: git never runs one.
 - **A script that semgrep reports as not parsed blocks a gate.** The status is
-  `partial-parse` or `error`, and `--fail-on` gives exit 3. A Python zipapp (a `#!` line and then zip
-  data) can be such a file.
+  `partial-parse` or `error`, and `--fail-on` gives exit 3. A Python zipapp (a `#!` line
+  and then zip data) can be such a file.
 - **A second scan reads a copy with another name.** A rule with a path filter (`paths:
   include` or `exclude`) does not see the real path of a script that its suffix hides. It
   can miss that script, or report it although the filter leaves it out. PRAETOR does not
   apply the filter itself. The detail names the source, the number of such rules and the
   number of files, and ends with `SAST: PATH FILTER GAP (<language>)`. It also names a
   source that the target controls as not checked, whether it has a filter or not. The text
-  report shows `[ran+GAP]`. A rule with a path filter is no coverage of these scripts, but the gap alone does not block `--fail-on`, also when
-  the filters leave out every copy of a language. When each rule for a language has an
-  `include` filter, its scripts get no second scan, and the report says only `NO COVERAGE
-  (<language>)`. How many registry rules have a path filter was not counted.
+  report shows `[ran+GAP]`. A rule with a path filter is no coverage of these scripts, but
+  the gap alone does not block `--fail-on`, also when the filters leave out every copy of
+  a language. When each rule for a language has an `include` filter, or comes from a
+  source that the target controls, its scripts get no second scan, and the report says
+  `NO COVERAGE (<language>)` without a word about the filter. How many registry rules have a path filter was not
+  counted.
 
 ### sca
 - Sees only **declared dependencies in supported lockfiles/manifests**, checked

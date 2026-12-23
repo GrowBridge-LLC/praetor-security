@@ -545,6 +545,14 @@ def test_the_samples_of_git_are_no_scripts_of_the_project(semgrep, capsys):
     assert sorted(findings) == [(".git/hooks/own-tool", RULE), ("hooks/run.sample", RULE)]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a backslash cannot be in a file name there")
+def test_a_backslash_in_a_name_makes_no_git_hook(semgrep, capsys):
+    (semgrep.target / "x\\.git\\hooks\\tool.sample").write_text(
+        UNPROVEN + "\nx()\n", encoding="utf-8")
+    _, findings, _, _ = _praetor(semgrep, capsys)
+    assert len(findings) == 1 and findings[0][1] == RULE
+
+
 @pytest.mark.parametrize("name,line", [("helper.py", "# text"), ("helper.PY", "# text"),
                                        ("helper.py", "#!/usr/bin/env python3")])
 @pytest.mark.parametrize("target", [".", ".git/hooks", ".git/hooks/{}"])

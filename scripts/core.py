@@ -1359,7 +1359,8 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
     elif mode == "script":
         # Git's own examples. It never runs a `.sample`, so none is a script of the
         # project (engine_aisec._is_git_hook has the same rule). Elsewhere it is one.
-        if fn.endswith(".sample") and re.search(r"[\\/]\.git[\\/]hooks[\\/][^\\/]+\Z", ap):
+        if fn.endswith(".sample") and (
+                os.path.normpath(ap).split(os.sep)[-3:-1] == [".git", "hooks"]):
             return None
         if not script_candidate(ap):
             return None

@@ -68,8 +68,8 @@ Where the two lines met, the stricter behaviour of each one is kept:
 - When such a file is not scanned (too large, unreadable, no time left, semgrep failed),
   SAST is `error`, the detail gives the number and the first names, and the findings of
   the other files stay. When semgrep reports that it cannot parse a script, SAST is
-  `partial-parse` or `error`, and both end a gated scan with exit 3. A Python zipapp, which is a
-  `#!` line and then zip data, can be such a file.
+  `partial-parse` or `error`, and both end a gated scan with exit 3. A Python zipapp,
+  which is a `#!` line and then zip data, can be such a file.
 - A `node` line on a `.ts` or `.tsx` file means TypeScript, so the file is not parsed as
   JavaScript as well.
 - A file in `.git/hooks` is scanned as a copy too, whatever its suffix is. The scan of the
@@ -109,17 +109,19 @@ Where the two lines met, the stricter behaviour of each one is kept:
   the merge. The number depends on the machine and its load. Registry packs need more.
 - In Docker the first command may have to pull the semgrep image. It gets all that is left
   of the budget.
-- A rule with a path filter (`paths: include` or `exclude`) sees the name of the copy
-  and not the real path of a script. It can miss the script or report it wrongly. The
-  detail says for how many rules of which source and for how many files this is so, and
-  ends with the named gap `SAST: PATH FILTER GAP (<language>)`. The text report shows
-  `[ran+GAP]`. This holds for each source that semgrep runs, also for a rule file in the
-  target, and for rules in any language that opens the copy, regex and generic included. A
-  source that the target controls is not resolved. Its filters are named as not checked,
-  whether it has any or not. A rule with a path filter does not count as coverage of these scripts. The gap alone does not make the status
-  untrusted, also when the filters leave out every copy of a language.
-- When each rule for a language has an `include` filter, its scripts get no second scan. The
-  report then says `NO COVERAGE (<language>)` and does not name the filter as the reason.
+- A rule with a path filter (`paths: include` or `exclude`) sees the name of the copy and
+  not the real path of a script. It can miss the script or report it wrongly. The detail
+  says for how many rules of which source and for how many files this is so, and ends with
+  the named gap `SAST: PATH FILTER GAP (<language>)`. The text report shows `[ran+GAP]`.
+  This holds for each source that semgrep runs, also for a rule file in the target, and
+  for rules in any language that opens the copy, regex and generic included. A source that
+  the target controls is not resolved. Its filters are named as not checked, whether it
+  has any or not. A rule with a path filter does not count as coverage of these scripts.
+  The gap alone does not make the status untrusted, also when the filters leave out every
+  copy of a language.
+- When each rule for a language has an `include` filter, or comes from a source that the
+  target controls, its scripts get no second scan. The report then says `NO COVERAGE
+  (<language>)`. It does not name a filter as the reason.
 - Two files whose names differ only in case, such as `a.py` and `a.PY`, are two files,
   except on Windows. Their findings on the same line were merged into one, for every
   engine. For the same secret, `.env` and `env` were merged as well. The `dedup_key` changes
@@ -141,22 +143,23 @@ the two. No Rust crate was published under the earlier field.
 ### Fixed — a file name could stop or forge the text report
 
 A finding in a file whose name is not valid UTF-8 ended the command with an
-empty text report: with exit 2 on the main line, and with exit 1 in 1.2.0. A
-line break or an escape sequence in a name went to the terminal as it was, so a
-name could add a line to the report. The text report now shows control,
-invisible and invalid characters as escapes, such as `\x1b`. A line break in a
-value continues the entry behind a bar. The messages on the error stream do the
-same with a name or an engine detail. A console that cannot show a character
-gets an escape for it. JSON and SARIF do not change.
+empty text report: with exit 1 from the installed command, and with exit 2 from
+`python scripts/praetor.py`. A line break or an escape sequence in a name went
+to the terminal as it was, so a name could add a line to the report. The text
+report now shows control, invisible and invalid characters as escapes, such as
+`\x1b`. A line break in a value continues the entry behind a bar. The messages
+on the error stream do the same with a name or an engine detail. A console that
+cannot show a character gets an escape for it. JSON and SARIF do not change.
 
 ### Fixed — one hostile Python file could stop the whole report
 
 Python's parser raises `MemoryError`, not `SyntaxError`, for a source that is
 nested too deeply. Three passes read a Python file without expecting that, so
 one such file in the scanned tree ended the command with an empty report: with
-exit 2 on the main line, and with exit 1 in 1.2.0. The file now counts as one
-that cannot be parsed: it gets no docstring or reachability suppression, and the
-other files are scanned as usual.
+exit 1 from the installed command, and with exit 2 from `python
+scripts/praetor.py`. The file now counts as one that cannot be parsed: it gets
+no docstring or reachability suppression, and the other files are scanned as
+usual.
 
 ### Fixed — part of a credential could print in a report
 
