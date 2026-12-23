@@ -12,6 +12,12 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+### Changed — the Rust workspace states the same licence as the package
+
+`rust/Cargo.toml` still named the licence that PRAETOR used until 2026-09-04. It
+now says `AGPL-3.0-or-later`, the same as the Python package. A test compares
+the two. No Rust crate was published under the earlier field.
+
 ### Fixed — a file name could stop or forge the text report
 
 A finding in a file whose name is not valid UTF-8 ended the command with exit 2
