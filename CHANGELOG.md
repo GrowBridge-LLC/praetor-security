@@ -132,6 +132,12 @@ The check of the built wheel accepted the engine status `error`, which is what m
 rules give. It now compares each rule file and needs a finding of a bundled rule. A tag
 that is not the version in `pyproject.toml` stops the release as well.
 
+### Changed — the Rust workspace states the same licence as the package
+
+`rust/Cargo.toml` still named the licence that PRAETOR used until 2026-09-04. It
+now says `AGPL-3.0-or-later`, the same as the Python package. A test compares
+the two. No Rust crate was published under the earlier field.
+
 ### Fixed — a file name could stop or forge the text report
 
 A finding in a file whose name is not valid UTF-8 ended the command with an
