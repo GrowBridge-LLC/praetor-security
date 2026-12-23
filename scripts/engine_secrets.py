@@ -577,16 +577,21 @@ def _path_is_test_or_example(relpath: str) -> bool:
     return any(seg in low for seg in ("/test", "test/", "/tests", "tests/", "fixture", "example", "sample", "mock", "__mocks__", "spec/"))
 
 
-def _secret_dedup_key(relpath: str, line: int, raw_secret: str) -> str:
-    """Give equal raw secrets one identity without retaining their display text."""
-    raw_hash = hashlib.sha256(str(raw_secret).encode("utf-8", "replace")).hexdigest()
-    basis = f"{file_identity(relpath)}|{line}|secret|{raw_hash}"
-    return hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
+def _set_line_keys(findings: list, values: list) -> None:
+    """Equal secrets of one line get one key, and different ones get different keys.
+
+    The key is in the report. So it holds the place of the secret among those of the line,
+    and no hash of it: with a hash, a reader of the report can test guesses of a password.
+    """
+    places: dict = {}
+    for finding, value in zip(findings, values):
+        place = places.setdefault(value, len(places))
+        basis = f"{file_identity(finding.file)}|{finding.line}|secret|{place}"
+        finding.dedup_key = hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _add_line_secret(findings: list, values: list, finding: Finding, raw_secret: str) -> None:
-    """Retain raw-value identity until every value on this line is redacted."""
-    finding.dedup_key = _secret_dedup_key(finding.file, finding.line, raw_secret)
+    """Keep the raw value beside its finding until the whole line is done."""
     findings.append(finding)
     values.append(raw_secret)
 
@@ -727,6 +732,7 @@ def scan(scan_files, read_text) -> list:
                         (at, at + len(v)) for at, v in zip(line_starts, line_secrets)])
                     for finding, at, v in zip(line_findings, line_starts, line_secrets):
                         finding.snippet = _bounded_snippet(line, v, at, spans)
+                    _set_line_keys(line_findings, line_secrets)
                     findings.extend(line_findings)
                 continue
 
@@ -806,6 +812,7 @@ def scan(scan_files, read_text) -> list:
                     line, credential_spans(line, line_secrets)).strip()[:200])
                 for finding in line_findings:
                     finding.snippet = shared_snippet
+                _set_line_keys(line_findings, line_secrets)
                 findings.extend(line_findings)
         if skipped:
             findings.append(Finding(

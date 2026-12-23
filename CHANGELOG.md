@@ -12,6 +12,14 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+### Fixed for security — a report no longer holds a hash of a secret
+
+`dedup_key` in the JSON report was made with the value of the secret. Somebody with a report
+could test guesses of a weak password against it. The key now holds the place of the secret
+on its line and nothing of its value. A long random key could not be found in this way.
+**What to do:** if a report with a finding of a weak password left your hands, change that
+password. Each `dedup_key` of a secret changes once. The `fingerprint` does not.
+
 ## 2.0.0 — one main line ([release notes](references/RELEASE-NOTES-2.0.0.md))
 
 1.2.0 was cut from a branch that did not hold the changes below. 2.0.0 holds both: the
