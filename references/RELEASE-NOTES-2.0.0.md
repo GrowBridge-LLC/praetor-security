@@ -15,14 +15,15 @@ command does not use it. The license remains AGPL-3.0-or-later.
 | Python 3.10 is the oldest version that is supported. | Upgrade Python. This is new for users of 1.1.1 and older. |
 | More scans end with exit 3. | Read the detail of the engine. It names what was not scanned. |
 | A tool inside the scanned tree is refused, such as one in `./.venv`. | Install semgrep, pip-audit and osv-scanner outside the target. |
-| `--semgrep-timeout` covers all SAST processes, not only the scan. | Raise a short value. One small file needed 9 seconds on the test machine, with the bundled rules only. |
+| `--semgrep-timeout` covers all SAST processes, not only the scan. | Raise a short value. One small file needed about 9 seconds on the test machine, with the bundled rules only. The number depends on the machine and its load. |
 | Fingerprints can change, because snippets are masked in another way. | Make a stored baseline again. An old finding can show as new. |
 | The report has `schema_version` 5.2. | Nothing, if your reader ignores keys that it does not know. |
 
-Exit 3 has these new causes. Semgrep ended with exit 2 or more. Semgrep did not answer the
-query for its engine path or its list of file types. A script was too large, could not be
-read or was not opened. The time budget ended. Semgrep rejected `--disable-nosem` and you
-did not pass `--honor-inline-ignores`.
+Exit 3 has these new causes. Semgrep ended with exit 2 or more. Semgrep did not answer
+the query for its engine path or its list of file types. A script was too large, could
+not be read, was not opened or could not be parsed. A Python zipapp can be such a
+script. The time budget ended. Semgrep rejected `--disable-nosem` and you did not pass
+`--honor-inline-ignores`.
 
 ## What is fixed for security
 
@@ -43,8 +44,9 @@ These fixes can make a gate fail that passed before. The finding was there befor
 - A value that no pattern recognises can still print in a snippet. A file name can hold a
   credential, and it prints.
 - A script whose suffix hides its language is scanned as a copy with another name. A rule
-  with a path filter does not see the real path. The report names this as a gap and does not
-  count the rule as coverage. The gap alone does not fail a gate.
+  with a path filter does not see the real path. The report names this as a gap, or says that
+  the filters of a source were not checked. It does not count the rule as coverage. The
+  gap alone does not fail a gate.
 - Shell has no bundled rules. The report says `NO COVERAGE (shell)`.
 - A match on a very long line can be missed when it is itself longer than 1024 characters.
 - The SCA tools send the names and versions of your packages to their advisory services.

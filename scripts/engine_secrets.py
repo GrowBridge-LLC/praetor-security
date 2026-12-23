@@ -28,7 +28,7 @@ import math
 import re
 
 from core import (Finding, Severity, Confidence, split_lines,
-                  credential_spans, mask_spans, merge_spans,
+                  credential_spans, file_identity, mask_spans, merge_spans,
                   redact_finding_snippet, token_runs)
 
 OWASP_SECRET = "A07:2021 Identification and Authentication Failures"
@@ -579,9 +579,8 @@ def _path_is_test_or_example(relpath: str) -> bool:
 
 def _secret_dedup_key(relpath: str, line: int, raw_secret: str) -> str:
     """Give equal raw secrets one identity without retaining their display text."""
-    norm_file = (relpath or "").replace("\\", "/").lstrip("./").lower()
     raw_hash = hashlib.sha256(str(raw_secret).encode("utf-8", "replace")).hexdigest()
-    basis = f"{norm_file}|{line}|secret|{raw_hash}"
+    basis = f"{file_identity(relpath)}|{line}|secret|{raw_hash}"
     return hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
 
 

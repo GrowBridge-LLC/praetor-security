@@ -1087,6 +1087,25 @@ def test_live_case_divergent_suffix_keeps_semgrep_finding(
     assert payload["meta"]["engines"]["sast"]["status"] == core.ENGINE_OK
 
 
+def test_live_a_node_line_does_not_make_typescript_a_parse_error(
+        tmp_path, monkeypatch, capsys):
+    """The JavaScript parser rejects this type assertion, and the TypeScript one takes it."""
+    _live_runtime(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_sast, "detect_runtime", _REAL_DETECT_RUNTIME)
+    monkeypatch.setattr(engine_sast, "_resolve_rule_source", _REAL_RESOLVE_RULE_SOURCE)
+    target = tmp_path / "typescript-target"
+    target.mkdir()
+    (target / "tool.ts").write_text(
+        "#!/usr/bin/env node\nconst name = <string>read();\nnew Function(name);\n",
+        encoding="utf-8")
+
+    rc, payload = _run_json(target, capsys, "--engines", "sast", "--fail-on", "HIGH")
+
+    assert payload["meta"]["engines"]["sast"]["status"] == core.ENGINE_OK, payload["meta"]
+    assert "praetor-js-eval" in {finding["rule_id"] for finding in payload["findings"]}
+    assert rc == 1
+
+
 @pytest.mark.parametrize("name,shebang,body,rule_id", [
     ("app.PY", "", "exec(user_input)", "praetor-py-eval-exec"),
     ("app.Py", "", "exec(user_input)", "praetor-py-eval-exec"),

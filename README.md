@@ -37,7 +37,7 @@ dangerous auto-run hooks.
 
 | Engine | Finds | Backend | Requires |
 |--------|-------|---------|----------|
-| **sast** | Bundled pinned coverage for Python, JavaScript and TypeScript `.ts`/`.tsx`; optional registry packs may add findings in other languages but do not establish pinned coverage | [Semgrep](https://semgrep.dev) (OSS) + bundled offline rules | `semgrep` (native / WSL / Docker) |
+| **sast** | Bundled pinned coverage for Python, JavaScript and TypeScript `.ts`/`.tsx`; enabled registry packs and trusted `--semgrep-config` rules add coverage for their languages, and the report names the source | [Semgrep](https://semgrep.dev) (OSS) + bundled offline rules | `semgrep` (native / WSL / Docker) |
 | **secrets** | Hardcoded API keys & tokens (AWS, GCP, GitHub, Slack, Stripe, OpenAI, Anthropic, Google, Twilio, SendGrid, npm, JWT), PEM private keys, DB connection-string passwords, base64-wrapped secrets, high-entropy strings | built-in (stdlib) | nothing |
 | **sca** | Known-vulnerable dependencies with CVE/GHSA IDs, severity, and upgrade path | [osv-scanner](https://github.com/google/osv-scanner) -> [pip-audit](https://github.com/pypa/pip-audit) -> `npm audit` | one of those (optional) |
 | **aisec** | Prompt-injection payloads, invisible-Unicode / [Trojan Source](https://trojansource.codes/) smuggling, data exfiltration, dangerous auto-run hooks (Claude Code, Cursor, Windsurf, Cline / git / npm lifecycle), safety-bypass instructions | built-in (stdlib) | nothing |
@@ -241,8 +241,9 @@ measures it, a gated scan still exits `3` (`NOTHING WAS MEASURED`). On a mixed
 Python/shell target, Python is scanned and the text report uses `[ran+GAP]` with
 the shell phrase appended to the engine detail. SARIF carries each gap as a
 warning tool-execution notification. `SAST: PATH FILTER GAP (python)` is also a named
-gap: rules with a path filter did not see the real paths of some scripts, and the detail
-says which source and how many. It does not block a gated scan.
+gap: rules with a path filter saw only the name of a copy for some scripts, or the filters
+of a source were not checked. The detail says which source and how many files. It does
+not block a gated scan.
 
 Enabled registry packs and trusted `--semgrep-config` sources can enlarge
 in-effect eligibility and replace a named gap with evidence naming the covering

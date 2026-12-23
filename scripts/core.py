@@ -1,7 +1,7 @@
 """
 PRAETOR core: shared data model, severity model, and a safe file walker.
 
-This module has ZERO third-party dependencies (Python 3.8+ standard library only)
+This module has ZERO third-party dependencies (Python 3.10+ standard library only)
 so it runs anywhere Python does and stays fully auditable. Nothing here executes,
 imports, or evaluates the code being scanned -- PRAETOR is a static analyzer.
 """
@@ -139,7 +139,7 @@ ENGINE_PARTIAL_PARSE = "partial-parse"
 
 _GAP = r"SAST: (?:NO COVERAGE|PATH FILTER GAP) \([a-z0-9+#.-]+\)"
 _GAP_PHRASE = re.compile(_GAP)
-_GAP_SUFFIX = re.compile(rf"{_GAP}(?:[,;] {_GAP})*$")
+_GAP_SUFFIX = re.compile(rf"{_GAP}(?:[,;] {_GAP})*\Z")
 
 
 def sast_gap_details(detail: str) -> list:
@@ -576,6 +576,11 @@ def engines_that_measured(engine_meta: dict) -> list:
 # --------------------------------------------------------------------------- #
 
 
+def file_identity(path: str) -> str:
+    """A path as part of a dedup key. `a.py` and `a.PY` are two files, except on Windows."""
+    return os.path.normcase(path or "").replace("\\", "/")
+
+
 @dataclass
 class Finding:
     """A single normalized security finding, engine-agnostic."""
@@ -654,8 +659,7 @@ class Finding:
             weakness on the same line, however phrased or whichever engine found
             it (bundled rule vs registry vs aisec), merges and corroborates.
         """
-        # `a.py` and `a.PY` are two files, except on Windows.
-        norm_file = os.path.normcase(self.file).replace("\\", "/")
+        norm_file = file_identity(self.file)
         if self.category == "VULNERABLE_DEPENDENCY":
             basis = f"{norm_file}|dep|{self.snippet}|{self.rule_id}"
         elif self.category == "SECRET":
@@ -1303,7 +1307,7 @@ class ScanFile:
     contains_nul: bool = False
 
 
-def _is_inside_git_dir(rel: str) -> bool:
+def is_inside_git_dir(rel: str) -> bool:
     """True for a path under `.git/`, which today means `.git/hooks/` only.
 
     Used to keep git's own files out of the `kept_code_files` census. They are
@@ -1353,6 +1357,10 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
         if not model_candidate(fn):
             return None
     elif mode == "script":
+        # Git's own examples. It never runs a `.sample`, so none is a script of the
+        # project (engine_aisec._is_git_hook has the same rule). Elsewhere it is one.
+        if fn.endswith(".sample") and re.search(r"[\\/]\.git[\\/]hooks[\\/][^\\/]+\Z", ap):
+            return None
         if not script_candidate(ap):
             return None
     else:
@@ -1444,7 +1452,7 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
     # ⚠️ The hook is still SCANNED. It just does not count as evidence that the
     # target's source code was measured, which is the only question this counter
     # answers.
-    if stats is not None and is_code(fn) and not _is_inside_git_dir(rel):
+    if stats is not None and is_code(fn) and not is_inside_git_dir(rel):
         stats["kept_code_files"] += 1
     return ScanFile(ap, rel, size, has_nul)
 

@@ -25,8 +25,12 @@ adding it here.
 `references/VERSIONING.md` is the policy this file enforces.
 """
 
+import json
+import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -158,6 +162,64 @@ def test_the_required_checks_report_under_their_exact_names(required):
     assert step["env"]["RESULT"] == "${{ needs.%s-matrix.result }}" % required
     # The last command decides the job. Anything but success is a failure.
     assert step["run"].splitlines()[-1] == '[ "$RESULT" = success ]'
+
+
+def _publish_step(name, cwd, **env):
+    """Run the real script of one step of the publish workflow, as the runner does."""
+    from test_precommit_runtime import _bash
+    workflow = yaml.safe_load((_ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
+    script, = [step["run"] for step in workflow["jobs"]["build"]["steps"]
+               if step.get("name", "").startswith(name)]
+    return subprocess.run([_bash(), "-e", "-c", script], cwd=cwd, env={**os.environ, **env},
+                          capture_output=True, text=True, encoding="utf-8")
+
+
+@pytest.mark.parametrize("tag,good", [
+    ("v{}", True), ("v{}.1", False), ("v0.0.1", False), ("{}", False), ("", False)])
+def test_a_tag_that_is_not_the_version_is_not_published(tag, good):
+    done = _publish_step("Verify that the tag", _ROOT, GITHUB_REF_NAME=tag.format(praetor.VERSION))
+    assert (done.returncode == 0) is good, done
+
+
+#: Stands in for `python -m venv <folder>`. Its pip "installs" what the case names, and
+#: its praetor writes the report of the case.
+_FAKE_VENV = r"""#!/bin/sh
+mkdir -p "$3/bin" "$3/share/praetor"
+printf '#!/bin/sh\ncp -r "$WHEEL_RULES" "%s/share/praetor/rules"\n' "$3" > "$3/bin/pip"
+printf '#!/bin/sh\nif [ "$1" = --version ]; then exit 0; fi\n' > "$3/bin/praetor"
+printf 'mkdir report\nprintf %%s "$REPORT" > report/praetor-report.json\nexit "$RC"\n' >> "$3/bin/praetor"
+printf '#!/bin/sh\nexec "$REAL_PYTHON" "$@"\n' > "$3/bin/python"
+chmod +x "$3/bin/"*
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the step runs on a Linux runner only")
+@pytest.mark.parametrize("case,good", [
+    ("complete", True), ("no rules", False), ("one rule file missing", False),
+    ("another rule file", False), ("error", False), ("error with exit 0", False),
+    ("unavailable", False), ("no finding", False)])
+def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good):
+    """`error` passed here once: the check refused only the word `unavailable`."""
+    rules, fake = tmp_path / "wheel-rules", tmp_path / "path"
+    shutil.copytree(_ROOT / "rules", rules)
+    if case == "no rules":
+        for path in rules.glob("*.*"):
+            path.unlink()
+    elif case == "one rule file missing":
+        (rules / "aisec-flag-allowlist.json").unlink()
+    elif case == "another rule file":
+        (rules / "semgrep-praetor.yaml").write_text("rules: []\n", encoding="ascii")
+    fake.mkdir()
+    (fake / "python").write_text(_FAKE_VENV, encoding="utf-8")
+    (fake / "python").chmod(0o755)
+    status = case.split()[0] if case.startswith(("error", "unavailable")) else "ok"
+    found = [{"rule_id": "praetor-py-eval-exec"}] if case != "no finding" and status == "ok" else []
+    done = _publish_step(
+        "Verify the bundled ruleset", _ROOT, RUNNER_TEMP=str(tmp_path), WHEEL_RULES=str(rules),
+        PATH=f"{fake}{os.pathsep}{os.environ['PATH']}", REAL_PYTHON=sys.executable,
+        RC="3" if case == "error" else "0", REPORT=json.dumps(
+            {"meta": {"engines": {"sast": {"status": status}}}, "findings": found}))
+    assert (done.returncode == 0) is good, done
 
 
 def test_every_tracked_semgrep_install_surface_uses_the_same_exact_pin():

@@ -52,7 +52,8 @@ def semgrep(tmp_path, monkeypatch):
         if os.path.isdir(folder):
             files = sorted(os.path.join(at, name) for at, _, names in os.walk(folder)
                            for name in names)
-            files = [path for path in files if stat.S_ISREG(os.lstat(path).st_mode)]
+            files = [path for path in files if stat.S_ISREG(os.lstat(path).st_mode)
+                     and not (".git" in cmd and "/.git/" in path)]  # `--exclude .git`
         target = folder.startswith(str(state.target))
         if not target:
             state.copies.append({name: os.stat(name).st_mode for name in files})
@@ -80,7 +81,7 @@ def semgrep(tmp_path, monkeypatch):
         if answer is None:
             answer = ("/trusted/semgrep-core\n" if "--dump-engine-path" in cmd
                       else EXTENSIONS if "-dump_extensions" in cmd
-                      else DUMP % "Python; Javascript; Typescript" if "dump-config" in cmd
+                      else DUMP % "Python; Js; Ts" if "dump-config" in cmd
                       else scan(cmd) if "--json" in cmd else "1.177.0\n")
         code, output = answer if isinstance(answer, tuple) else (0, answer)
         return subprocess.CompletedProcess(cmd, code, output, "")
@@ -365,8 +366,8 @@ def test_a_rule_with_a_path_filter_is_a_named_gap_for_scripts(semgrep, tmp_path,
     rc, findings, sast, _ = _praetor(semgrep, capsys, *option)
     assert ("run", RULE) in findings and rc == 1
     assert sast["status"] == core.ENGINE_OK, "each scan with registry packs would fail"
-    assert (f"SAST: 1 python rule(s) of {source} have a path filter and did not see the "
-            "real path of 2 script(s)") in sast["detail"], sast
+    assert (f"SAST: 1 rule(s) of {source} applied a path filter to the name of a copy, not "
+            "to the real path, for 2 python file(s)") in sast["detail"], sast
     assert core.sast_gap_details(sast["detail"]) == ["SAST: PATH FILTER GAP (python)"]
     text = "\n".join(report._engine_status_block({"engines": {"sast": sast}}))
     assert "[ran+GAP]" in text and "DEGRADED" not in text
@@ -404,9 +405,190 @@ def test_a_rule_without_a_path_filter_is_no_such_gap(semgrep, tmp_path, capsys):
     assert sast["status"] == core.ENGINE_OK and "PATH FILTER" not in sast["detail"]
 
 
+def _three_reports(semgrep, tmp_path, *option):
+    """(exit code, the sast block, text report, SARIF gap notes) of one scan."""
+    out = tmp_path / "out"
+    rc = praetor.main([str(semgrep.target), "--format", "json", "--out", str(out), "--quiet",
+                       "--no-registry", "--engines", "sast", "--fail-on", "HIGH", *option])
+    document = json.loads((out / "praetor-report.json").read_text(encoding="utf-8"))
+    run, = json.loads((out / "praetor-report.sarif").read_text(encoding="utf-8"))["runs"]
+    notes = [note["message"]["text"]
+             for note in run["invocations"][0].get("toolExecutionNotifications", [])]
+    text = (out / "praetor-report.txt").read_text(encoding="utf-8")
+    return rc, document["meta"]["engines"]["sast"], text, notes
+
+
+def _source(semgrep, tmp_path, where, *rules):
+    """A config with (language or None, `paths` text) rules. `where` says why it is ignored."""
+    folder = {"target": semgrep.target / ".semgrep", "trusted": tmp_path / "rules",
+              "dead link": tmp_path / "rules"}[where]
+    folder.mkdir()
+    config = folder / "x.yaml"
+    config.write_text("rules: []\n", encoding="ascii")
+    if where == "dead link":
+        (folder / "gone.yaml").symlink_to("nowhere.yaml")
+        config = folder
+    head, rule, tail = (DUMP % "?").partition('{ Rule.id = ("r", _);\n')
+    body, end = tail.split("}];")
+    dump = head + ";\n".join(
+        rule + body.replace("paths = None", paths).replace(
+            "(Some [?])", f"(Some [{language}])" if language else "None") + "}"
+        for language, paths in rules) + "];" + end
+    semgrep.answer = lambda cmd: dump if cmd[-2:] == ["dump-config", str(config)] else None
+    return ["--semgrep-config", str(config)], f"operator config {config}"
+
+
+@pytest.mark.parametrize("where", ["target", "trusted", "dead link"])
+@pytest.mark.parametrize("language", ["Python", "Python2", "Brand_new", None],
+                         ids=["known", "python2", "unknown", "regex"])
+def test_the_path_filter_gap_is_named_for_every_source_and_rule(
+        semgrep, tmp_path, where, language):
+    """Semgrep runs a source that PRAETOR ignores for coverage, and `python2` on a copy."""
+    (semgrep.target / "pre-commit").write_text(
+        "#!/usr/bin/env python3\ny()\n", encoding="utf-8")
+    (semgrep.target / "app.py").write_text("y()\n", encoding="utf-8")
+    option, source = _source(semgrep, tmp_path, where, (language, INCLUDE))
+    rc, sast, text, notes = _three_reports(semgrep, tmp_path, *option)
+    assert (rc, sast["status"]) == (0, core.ENGINE_OK), sast
+    assert (f"SAST: 1 rule(s) of {source} applied a path filter to the name of a copy, not "
+            "to the real path, for 1 python file(s)" if where == "trusted" else
+            f"SAST: the path filters of {source} were not checked for the copies of "
+            "1 python file(s)") in sast["detail"], sast
+    assert notes == ["SAST: PATH FILTER GAP (python)"]
+    assert "[ran+GAP]" in text and notes[0] in text
+    assert f"covered by {source}" not in sast["detail"], "this grants no coverage"
+
+
+@pytest.mark.parametrize("where", ["target", "dead link"])
+@pytest.mark.parametrize("paths", [INCLUDE, NO_FILTER], ids=["filter", "no filter"])
+def test_a_source_that_the_target_controls_is_never_resolved(semgrep, tmp_path, where, paths):
+    """A resolved rule is up to 1000 times larger than its source: the target could use up
+    the time or the memory of the scan with one rule file, and its findings with them."""
+    _write(semgrep, run=UNPROVEN)
+    option, source = _source(semgrep, tmp_path, where, ("Python", paths))
+    semgrep.seconds = lambda cmd: 9999.0 if cmd[-2:] == ["dump-config", option[1]] else 1.0
+    rc, sast, _, notes = _three_reports(semgrep, tmp_path, *option)
+    assert [cmd for cmd, _ in semgrep.started if cmd[-2:] == ["dump-config", option[1]]] == []
+    assert (rc, sast["status"]) == (1, core.ENGINE_OK), "the finding of the script stays"
+    assert (f"SAST: the path filters of {source} were not checked for the copies of "
+            "1 python file(s)") in sast["detail"], sast
+    assert notes == ["SAST: PATH FILTER GAP (python)"]
+
+
+@pytest.mark.parametrize("script,language,paths", [
+    (False, "Python", INCLUDE),  # no copy exists
+    (True, "Python", NO_FILTER), (True, "Ruby", INCLUDE)])  # no filter, or it opens no copy
+def test_no_path_filter_gap_without_a_filtered_rule_that_meets_a_copy(
+        semgrep, tmp_path, script, language, paths):
+    _write(semgrep, app__py="# text", **({"run": UNPROVEN} if script else {}))
+    option, _ = _source(semgrep, tmp_path, "trusted", (language, paths))
+    _, sast, text, notes = _three_reports(semgrep, tmp_path, *option)
+    assert "PATH FILTER" not in sast["detail"] and notes == [] and "[ran]" in text, sast
+
+
+@pytest.mark.parametrize("case", [
+    "filters only", "one rule without a filter", "no list of files", "one copy opened",
+    "an unknown source"])
+def test_copies_that_only_filters_leave_out_are_a_gap_and_no_error(semgrep, tmp_path, case):
+    (semgrep.target / "app.py").write_text("y()\n", encoding="utf-8")
+    for name in ("run", "start"):
+        (semgrep.target / name).write_text("#!/bin/bash\ny()\n", encoding="utf-8")
+    rules = [("Bash", EXCLUDE)] + [("Bash", NO_FILTER)] * (case == "one rule without a filter")
+    option, _ = _source(semgrep, tmp_path, "trusted", *rules)
+    if case == "an unknown source":
+        (semgrep.target / "own.yaml").write_text("rules: []\n", encoding="ascii")
+        option += ["--semgrep-config", str(semgrep.target / "own.yaml")]
+    dump = semgrep.answer
+
+    def answer(cmd):
+        if semgrep.of_copies(cmd):
+            opened = [cmd[-1] + "/0.sh"] if case == "one copy opened" else []
+            return json.dumps({"results": [], "errors": [],
+                               "paths": {} if case == "no list of files" else {"scanned": opened}})
+        return (2, "") if cmd[-1].endswith("own.yaml") and "dump-config" in cmd else dump(cmd)
+
+    semgrep.answer = answer
+    rc, sast, text, notes = _three_reports(semgrep, tmp_path, *option)
+    assert "SAST: PATH FILTER GAP (shell)" in notes, sast
+    if case == "filters only":
+        assert (rc, sast["status"]) == (0, core.ENGINE_OK) and "[ran+GAP]" in text, sast
+        assert ("2 file(s) not scanned as shell: every rule for it has a path filter, and "
+                "semgrep opened no copy") in sast["detail"]
+        assert "did not open it" not in sast["detail"]
+        assert notes == ["SAST: PATH FILTER GAP (shell)", "SAST: NO COVERAGE (shell)"]
+    else:
+        assert (rc, sast["status"]) == (3, core.ENGINE_ERROR), sast
+        assert "(semgrep did not open it)" in sast["detail"], sast
+
+
 def test_a_path_filter_gap_alone_does_not_make_no_coverage_trusted():
     gap = {"status": core.ENGINE_NO_COVERAGE, "detail": "SAST: PATH FILTER GAP (python)"}
     assert core.engine_blind_spots({"sast": gap}) and core.engine_malfunctions({"sast": gap})
+
+
+# -- git's own folder, TypeScript, docker ----------------------------------------
+
+def test_the_samples_of_git_are_no_scripts_of_the_project(semgrep, capsys):
+    hooks = semgrep.target / ".git" / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "pre-commit.sample").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (hooks / "update.sample").write_text("#!/usr/bin/env python3\nx()\n", encoding="utf-8")
+    (semgrep.target / "app.py").write_text("y()\n", encoding="utf-8")
+    rc, findings, sast, _ = _praetor(semgrep, capsys)
+    assert (rc, findings, core.sast_gap_details(sast["detail"])) == (0, [], []), sast
+    assert len(semgrep.scans()) == 1
+    # Only there, and only that suffix.
+    (hooks / "own-tool").write_text(UNPROVEN + "\nx()\n", encoding="utf-8")
+    (semgrep.target / "hooks").mkdir()
+    (semgrep.target / "hooks" / "run.sample").write_text(UNPROVEN + "\nx()\n", encoding="utf-8")
+    _, findings, _, _ = _praetor(semgrep, capsys)
+    assert sorted(findings) == [(".git/hooks/own-tool", RULE), ("hooks/run.sample", RULE)]
+
+
+@pytest.mark.parametrize("name,line", [("helper.py", "# text"), ("helper.PY", "# text"),
+                                       ("helper.py", "#!/usr/bin/env python3")])
+@pytest.mark.parametrize("target", [".", ".git/hooks", ".git/hooks/{}"])
+def test_a_file_in_git_hooks_is_scanned_as_a_copy(semgrep, capsys, name, line, target):
+    """The scan of the folder leaves out .git, so nothing there may be expected from it."""
+    hooks = semgrep.target / ".git" / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / name).write_text(line + "\nx()\n", encoding="utf-8")
+    rc, findings, sast, _ = _praetor(
+        semgrep, capsys, target=semgrep.target / target.format(name))
+    assert len(findings) == 1 and findings[0][1] == RULE and rc == 1, sast
+    assert findings[0][0].endswith(name)
+    assert sast["status"] == core.ENGINE_OK and "not scanned" not in sast["detail"], sast
+
+
+@pytest.mark.parametrize("name", ["tool.ts", "tool.tsx", "tool.TS"])
+@pytest.mark.parametrize("line", ["#!/usr/bin/env node", "#!/opt/node/bin/node --test"])
+def test_a_node_line_on_a_typescript_file_is_typescript(semgrep, capsys, monkeypatch, name, line):
+    monkeypatch.setitem(globals(), "EXTENSIONS", EXTENSIONS + "typescript->.tsx\n")
+    _write(semgrep, **{name.replace(".", "__"): line})
+    _, _, sast, _ = _praetor(semgrep, capsys)
+    copies = [os.path.basename(path) for scan in semgrep.copies for path in scan]
+    assert copies == (["0.ts"] if name == "tool.TS" else []), "never a .js copy"
+    assert sast["status"] == core.ENGINE_OK and "typescript covered by" in sast["detail"], sast
+    assert "javascript" not in sast["detail"].split("; SAST:", 1)[1]
+
+
+def test_docker_gets_the_time_to_pull_the_image(semgrep, monkeypatch):
+    """The query for the engine path is the first command that needs the image."""
+    def timeouts(mode, pull):
+        monkeypatch.setattr(engine_sast, "detect_runtime", lambda *a, **kw: {
+            "mode": mode, "prefix": ["/trusted/" + mode], "available": True, "detail": "x"})
+        semgrep.started.clear()
+        semgrep.clock, semgrep.seconds = 100.0, lambda cmd: (
+            pull if "--dump-engine-path" in cmd else 0.0)
+        coverage = engine_sast.language_coverage(
+            ["app.py"], praetor.BUNDLED_SEMGREP, target=str(semgrep.target), timeout=900)
+        return coverage["metadata_error"], [timeout for _, timeout in semgrep.started][:2]
+
+    assert timeouts("docker", 300.0) == (None, [900.0, 600.0])
+    with pytest.raises(engine_sast.RulesetEligibilityError,
+                       match="engine-path query failed: timed out; .*not scanned: every file"):
+        timeouts("docker", 9999.0)
+    assert timeouts("native", 0.0) == (None, [15.0, 15.0])
 
 
 # -- what scripts can cost, and what they cannot take away ---------------------

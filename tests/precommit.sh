@@ -101,9 +101,10 @@ echo "== PRAETOR pre-commit gate =="
 # somebody raising the number without looking -- which is how a pin becomes a
 # rubber stamp. A floor cannot fall silently, and `SKIPPED == 0` is what actually
 # catches the disappearing-test class.
-# 2026-12-22: 232 -> 1400. The merge of two lines is where a test file can get lost, and
-# 232 would not have seen it: 1459 tests ran.
-MIN_PY=1400
+# 2026-12-22: 232 -> 1800. The merge of two lines is where a test file can get lost, and
+# 232 would not have seen it. 1835 tests ran when this was set. Raise it with the suite.
+# MIN_CI in .github/workflows/invariants.yml is the same number.
+MIN_PY=1800
 PYOUT="$(PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "${PYTHON_CMD[@]}" -m pytest tests/ -q 2>&1)"
 PYPASS="$(printf '%s' "$PYOUT" | grep -oE '[0-9]+ passed' | tail -1 | grep -oE '^[0-9]+')"
 PYSKIP="$(printf '%s' "$PYOUT" | grep -oE '[0-9]+ (skipped|deselected|xfailed)' | grep -oE '^[0-9]+' | awk '{s+=$1} END{print s+0}')"

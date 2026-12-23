@@ -471,30 +471,40 @@ nonblocking when another selected engine actually measured, and a mixed target
 remains measured when SAST ran for a covered language while naming another
 language's gap.
 
-The scan has two stages. Stage 1 is one Semgrep scan of the target, and it names no
-file of it. Stage 2 is for each file that needs a language `L` for which its suffix
-is not admitted by the list of file extensions. A file needs `L` when its `#!` line
-proves or only mentions `L`, or when its suffix is one of `L` in other letter case.
-All such files of one language are copied, never through a link, into a private
-directory outside the target, under generated names with a suffix that is admitted
-for `L`, and that directory gets one scan. Nothing in it is run, and each finding is
-reported for the original file and line. No finding of either stage is filtered
-because of a `#!` line. A mention alone is not coverage; without a rule for `L` it is
-a named gap.
+The scan has two stages. Stage 1 is one Semgrep scan of the target, and it names no file
+of it. Stage 2 is for each file that needs a language `L` for which its suffix is not
+admitted by the list of file extensions, and for each file in `.git/hooks`, which stage
+1 leaves out by default. A file needs `L` when its `#!` line proves or only mentions
+`L`, or when its suffix is one of `L` in any letter case. On a `.ts` or `.tsx`
+file a `node` line means TypeScript. Git never runs a `*.sample` file in `.git/hooks`, so
+none is a script of the target. All such files of one language are copied, never through a link, into a
+private directory outside the target, under generated names with a suffix that is
+admitted for `L`, and that directory gets one scan. Nothing in it is run, and each
+finding is reported for the original file and line. No finding of either stage is
+filtered because of a `#!` line. A mention alone is not coverage; without a rule for `L`
+it is a named gap.
 
 A rule with a path filter (`paths.include` or `paths.exclude`) sees the generated name
 of a copy and not the real path. PRAETOR does not apply the filter itself. Such a rule
-never counts for a file of stage 2. When a source has such rules for `L` and stage 2 has
-files for `L`, the report names the source, the number of these rules, `L` and the
-number of files, and it emits `SAST: PATH FILTER GAP (<language>)` before any
-`NO COVERAGE` line. This named gap alone does not make the status untrusted: a registry
-pack can hold such rules, and then every scan with it would fail.
+never counts for a file of stage 2. When a source has such rules that can open the copies
+for `L`, the report names the source, the number of these rules, `L` and the number of
+files, and it emits `SAST: PATH FILTER GAP (<language>)` before any `NO COVERAGE` line.
+This is asked of every source that Semgrep runs, also of one that never counts because
+of the target, and of rules with any language id, regex and generic included. A source
+that never counts is not resolved, because a rule file of the target could use up the time
+or the memory of the scan. The report says that its path filters were not checked, whether
+it has any or not, and it emits the same gap. This named gap
+alone does not make the status untrusted: a registry pack can hold such rules, and then
+every scan with it would fail.
 
 A file counts as scanned for `L` only when its suffix is admitted for `L` and stage 1
 opened it, or when stage 2 for `L` opened its copy. A path that a generic or regex
 rule opened proves nothing. When a file that needs `L` is not scanned (stage 2 failed
 or ended early, or the file is too large or cannot be read), the status is an error
-that gives the number of files and the first names. Findings of stage 1 stay active
+that gives the number of files and the first names. One case is no error: stage 2 for
+`L` succeeded and opened no copy at all, and every rule of every source that can open one
+has a path filter. Then both named gaps stand for `L`, and the detail gives the number of
+files. Findings of stage 1 stay active
 whatever stage 2 does. A Semgrep exit code of 2 or more is an error also beside
 valid output, and the findings in that output stay.
 

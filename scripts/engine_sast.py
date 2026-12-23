@@ -612,7 +612,7 @@ def _resolved_language_population(rules):
     return frozenset(canonical), frozenset(unknown)
 
 
-def _runtime_filename_extensions(runtime: dict, timeout: int = 30, tools=None) -> dict:
+def _runtime_filename_extensions(runtime: dict, timeout: float = 30, tools=None) -> dict:
     """Ask the selected engine for its filename metadata, without a target.
 
     Neither invocation reads/imports target code. Remote commands use argv, no
@@ -623,8 +623,13 @@ def _runtime_filename_extensions(runtime: dict, timeout: int = 30, tools=None) -
 
     The launcher names the engine binary, and that binary is started here and by
     the scan. One that lies inside the target raises: the scan must not start.
+
+    `timeout` is for both commands together. In docker the first one may have to pull
+    the image, so there it is all that the scan has left. Elsewhere 30 seconds are
+    enough, and each command gets half.
     """
     tools = tools or core.ToolFinder()
+    deadline = _monotonic() + timeout
     mode = runtime.get("mode")
     if mode == "native":
         launcher = []
@@ -639,8 +644,11 @@ def _runtime_filename_extensions(runtime: dict, timeout: int = 30, tools=None) -
     semgrep = "semgrep" if mode == "docker" else runtime["prefix"][-1]
 
     def ask(query, command):
+        left = _seconds_left(deadline) if mode == "docker" else min(timeout, 30) / 2
+        if left <= 0:
+            raise FilenameMetadataQueryError(query, _BUDGET_ENDED)
         try:
-            done = core.run_tool(command, timeout=timeout / 2, tools=tools, env=_SEMGREP_QUIET)
+            done = core.run_tool(command, timeout=left, tools=tools, env=_SEMGREP_QUIET)
         except subprocess.TimeoutExpired as exc:
             raise FilenameMetadataQueryError(query, "timed out") from exc
         except (OSError, subprocess.SubprocessError) as exc:
@@ -681,6 +689,12 @@ def _runtime_suffixes(language: str, extensions: dict) -> set:
 def _filename_admitted(path: str, language: str, extensions: dict) -> bool:
     # Semgrep's suffix matching is case-sensitive, unlike source discovery.
     return any(map(path.endswith, _runtime_suffixes(language, extensions)))
+
+
+def _suffix_says(path: str, language: str, extensions: dict) -> bool:
+    """The same in any letter case. Semgrep opens such a file only as a copy."""
+    return path.casefold().endswith(tuple(
+        suffix.casefold() for suffix in _runtime_suffixes(language, extensions)))
 
 
 def _suffix_for_copy(path: str, language: str, extensions: dict) -> str:
@@ -761,6 +775,37 @@ def _shebang(path: str) -> tuple:
         _SHEBANG_INTERPRETERS[word] for word in words if word in _SHEBANG_INTERPRETERS)
 
 
+def _path_filters_of_copies(scripts: dict, resolved, extensions: dict) -> tuple:
+    """({language: evidence}, languages whose copies meet only rules with a path filter).
+
+    `resolved` is (label, rules) of EVERY source that semgrep runs, or (label, None) for
+    one that is not resolved. The language id of a rule does not have to be one that
+    PRAETOR knows: `python2` opens a `.py` copy as well, and a regex or generic rule opens
+    every copy. An id without a suffix list counts for every copy, because nothing shows
+    that it does not open it.
+    """
+    evidence, filter_only = {}, set()
+    for language, members in scripts.items():
+        suffixes = {suffix for _path, suffix in members}
+
+        def meets(rule):
+            return not rule["languages"] or any(
+                suffix.endswith(extensions.get(name, ""))
+                for name in rule["languages"] for suffix in suffixes)
+
+        found, unfiltered = [], False
+        for label, rules in resolved:
+            met = [rule["has_filter"] for rule in rules or () if meets(rule)]
+            if rules is None or any(met):
+                found.append({"source": label, "count": None if rules is None else sum(met)})
+            unfiltered = unfiltered or rules is None or not all(met)
+        if found:
+            evidence[language] = tuple(found)
+            if not unfiltered:
+                filter_only.add(language)
+    return evidence, frozenset(filter_only)
+
+
 def _root_of(scan_files) -> str:
     """The directory that `relpath` counts from, or "" when no file says so."""
     for sf in (scan_files or []):
@@ -819,8 +864,7 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
         left = _seconds_left(deadline)
         if left <= 0:
             raise FilenameMetadataQueryError("engine-path query", _BUDGET_ENDED)
-        extensions = _runtime_filename_extensions(
-            runtime, timeout=min(left, 30), tools=tools)
+        extensions = _runtime_filename_extensions(runtime, timeout=left, tools=tools)
         unlisted = [language for language in sorted(declared_pinned_languages)
                     if not _runtime_suffixes(language, extensions)]
         if unlisted:
@@ -849,22 +893,29 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
                 proven, mentioned = _shebang(path)
             except OSError:
                 unread.append(path)
+        if "javascript" in mentioned and _suffix_says(path, "typescript", extensions):
+            # Node runs TypeScript too. The JavaScript parser rejects some of its syntax.
+            proven = "typescript" if proven == "javascript" else proven
+            mentioned = frozenset("typescript" if language == "javascript" else language
+                                  for language in mentioned)
         # A name such as pre-commit is a hint, and a proven line replaces it. A mapped
         # suffix stays: a file can be both.
         if proven and (os.path.splitext(os.path.basename(path))[1].casefold()
                        not in core.SOURCE_LANGUAGE_BY_EXTENSION):
             named = None
         states = {named, proven} - {None, core.NON_SAST}
+        # The scan of the folder leaves out .git, and the walk lists the hooks in it. So a
+        # file there is always scanned as a copy, whatever its suffix is.
         admitted = {language for language in states | mentioned
-                    if _filename_admitted(path, language, extensions)}
+                    if _filename_admitted(path, language, extensions)
+                    and not core.is_inside_git_dir(path)}
         if not listed:
             # The walker dropped it for its size or its bytes, and the report says so.
             states -= admitted
         claimed.update(((path, language), True) for language in states)
         walked.update(((path, language), True) for language in states & admitted)
         for language in (states | mentioned) - admitted:
-            if language in mentioned or path.casefold().endswith(tuple(
-                    s.casefold() for s in _runtime_suffixes(language, extensions))):
+            if language in mentioned or _suffix_says(path, language, extensions):
                 copied[path, language] = True
     detected = {language for _path, language in claimed}
     mentions = {language for _path, language in copied}
@@ -886,7 +937,7 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
     # The same for the copies: a rule with a path filter sees the name of the copy and
     # not the real path, so it says nothing about the script.
     copy_sources = {language: [] for language in mentions}
-    path_filters = {language: [] for language in mentions}
+    resolved = []
     unresolved = []
     ignored_target_configs = []
     resolved_optional = []
@@ -899,9 +950,9 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
             continue
         remaining = _seconds_left(deadline)
         if remaining <= 0:
-            raise RulesetEligibilityError(
-                f"SAST rule resolution timeout before {label}; {_NOTHING_SCANNED}"
-            )
+            raise RulesetEligibilityError("; ".join(filter(None, [
+                metadata_error, f"SAST rule resolution timeout before {label}",
+                _NOTHING_SCANNED])))
         rules = _resolve_rule_source(config, runtime, timeout=remaining, tools=tools)
         if rules is None:
             raise RulesetEligibilityError(
@@ -930,6 +981,7 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
                 raise RulesetEligibilityError(
                     "pinned SAST rule language resolution drift: " + "; ".join(details)
                 )
+        resolved.append((label, rules))
         if not pinned:
             resolved_optional.append(label)
         rule_counts = _source_rule_counts(rules)
@@ -937,8 +989,7 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
             pinned_languages.update(rule_counts)
         for evidence, counts in (
                 (sources, rule_counts),
-                (copy_sources, _source_rule_counts(rules, lambda r: not r["has_filter"])),
-                (path_filters, _source_rule_counts(rules, lambda r: r["has_filter"]))):
+                (copy_sources, _source_rule_counts(rules, lambda r: not r["has_filter"]))):
             for language, count in counts.items():
                 if language in evidence:
                     evidence[language].append({"source": label, "count": count})
@@ -948,6 +999,11 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
                         for path, wanted in sorted(copied) if wanted == language)
         for language in sorted(mentions)
         if sources[language] and _runtime_suffixes(language, extensions)}
+    # Semgrep runs the ignored sources too, so their path filters are a gap for the copies.
+    # They are named and NOT resolved: a resolved rule is up to 1000 times larger than its
+    # source, so a rule file of the target could use up the time or the memory of the scan.
+    resolved.extend((label, None) for label in ignored_target_configs)
+    path_filters, filter_only = _path_filters_of_copies(scripts, resolved, extensions)
     # A mention without any rule that counts for the copy is a gap as well: the file may
     # be what it says. The same without any suffix that semgrep takes for the language.
     gaps = {language for language in mentions
@@ -974,8 +1030,8 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
         "expected_files": len(expected),
         "eligible_paths": expected if extensions else (),
         "scripts": scripts,
-        "path_filters": {language: tuple(path_filters[language]) for language in scripts
-                         if path_filters[language]},
+        "path_filters": path_filters,
+        "filter_only": filter_only,
         "unread": tuple(unread),
         "pinned": frozenset(pinned_languages),
         "sources": sources,
@@ -1013,10 +1069,12 @@ def coverage_detail(coverage: dict) -> str:
         details.append("ignored scanned-target config: " + ", ".join(ignored))
     unseen = coverage.get("path_filters", {})
     for language, language_sources in unseen.items():
-        scripts = len(coverage["scripts"][language])
+        copies = len(coverage["scripts"][language])
         details.extend(
-            f"SAST: {source['count']} {language} rule(s) of {source['source']} have a path "
-            f"filter and did not see the real path of {scripts} script(s)"
+            f"SAST: the path filters of {source['source']} were not checked for the "
+            f"copies of {copies} {language} file(s)" if source["count"] is None else
+            f"SAST: {source['count']} rule(s) of {source['source']} applied a path filter to "
+            f"the name of a copy, not to the real path, for {copies} {language} file(s)"
             for source in language_sources)
     # Named gaps stay at the end in the stable grammar consumed by the
     # fail-closed exit gate. Evidence may precede them, never follow them.
@@ -1456,7 +1514,7 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         extra_configs=None, prefer: str = "auto", wsl_distro: str = "Ubuntu",
         timeout: int = _SEMGREP_TIMEOUT, excludes=None,
         enumerated_code_files: int = -1, skip_dirs=None,
-        eligible_paths=(), scripts=None, unread=(),
+        eligible_paths=(), scripts=None, unread=(), filter_only=(),
         honor_inline_ignores: bool = False, deadline=None) -> dict:
     """
     Returns {findings: [...],
@@ -1473,6 +1531,8 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
              `scripts` is {language: ((path, suffix), ...)}, files that it does not
              open for that language: they get a scan of their own, as copies with
              that suffix. `unread` are files whose first line could not be read.
+             `filter_only` are the languages of `scripts` for which every rule has a
+             path filter, so that semgrep can leave out all copies.
     """
     tools = core.ToolFinder(target)
     if deadline is None:
@@ -1838,10 +1898,15 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             opened = {os.path.basename(path)
                       for path in (found.get("paths") or {}).get("scanned") or []}
         copies_opened |= {rel for name, rel in copies.items() if name in opened}
+        # A list that is there and empty: a missing one says nothing.
+        if copies and not why and language in filter_only and _scanned_count(found) == 0:
+            left_out[language] = len(copies)
+            return left
         return left + [f"{rel} ({why or 'semgrep did not open it'})"
                        for name, rel in copies.items() if why or name not in opened]
 
     copies_opened: set = set()
+    left_out: dict = {}
     # Nothing says that these are scripts: the first line is not known.
     not_scanned = {None: [_relative_to_report_root(path, root) for path in unread]}
     for language, members in (scripts or {}).items():
@@ -1870,6 +1935,10 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             what = f"as {language}" if language else "and not readable, first line unknown"
             detail += (f"; {len(names)} file(s) not scanned {what}: "
                        + ", ".join(sorted(names)[:5]) + more)
+    for language, number in left_out.items():
+        # No error: the coverage names both gaps, NO COVERAGE and PATH FILTER GAP.
+        detail += (f"; {number} file(s) not scanned as {language}: every rule for it has a "
+                   "path filter, and semgrep opened no copy")
     if n_errors:
         # 🔴 A COUNT, NOT A STATUS ON ITS OWN. `scan errors=N` used to sit in
         # `detail` next to an unconditional `status: "ok"` -- printed,

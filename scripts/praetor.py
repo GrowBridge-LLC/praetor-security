@@ -1878,6 +1878,7 @@ def main(argv=None):
                     eligible_paths=coverage.get("eligible_paths", ()),
                     scripts=coverage.get("scripts"),
                     unread=coverage.get("unread", ()),
+                    filter_only=coverage.get("filter_only", ()),
                     # The SAME skip set the walker used. Passing it rather than
                     # letting the engine re-read the constant is what keeps the two
                     # components agreeing about scope under --no-default-skips.

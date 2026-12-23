@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 jobs:
-  # A SECOND JOB, because the one below deliberately installs no tools -- the
-  # invariant tests must not need the tools they guard.
+  # A SECOND JOB, because the invariant tests in the one below must not need the
+  # tools they guard: they capture argv and start nothing.
   #
   # 🔴 WHY THIS EXISTS. engine_sast pins `--x-ignore-semgrepignore-files`, which is
   # what stops a `.semgrepignore` committed to a scanned repo from switching the
@@ -96,12 +96,12 @@ jobs:
           # covered code-point sets (142,179 -> 137,877); the value changes with tables.
           python-version: ${{ matrix.python-version }}
 
-      # Deliberately no requirements install: the invariant tests must not need
-      # the tools they guard. They capture argv without executing anything, which
-      # is the same property they assert about PRAETOR itself.
+      # The invariant tests do not need the tools they guard. They capture argv
+      # without executing anything, which is the same property they assert about
+      # PRAETOR itself. Semgrep is installed for the SAST coverage tests in this
+      # suite, which compare PRAETOR with the pinned version; without it they fail.
       #
-      # PyYAML is not one of those tools and not a runtime dependency -- PRAETOR
-      # has none, on purpose. It parses the bundled ruleset so
+      # PyYAML is not a runtime dependency -- PRAETOR has none, on purpose. It parses the bundled ruleset so
       # test_bundled_ruleset_is_wellformed.py can validate it. Without it that
       # module hit `pytest.importorskip` and CI silently collected SIX FEWER
       # TESTS than either developer machine ("collected 188 items / 1 skipped"),
@@ -133,7 +133,7 @@ jobs:
           # this was cheap.
           COLLECTED="$(grep -oE 'collected [0-9]+ items' pytest.out | grep -oE '[0-9]+' | head -1)"
           COLLECTED="${COLLECTED:-0}"
-          MIN_CI=1400
+          MIN_CI=1800
           if [ "$COLLECTED" -lt "$MIN_CI" ]; then
             echo "::error::collected $COLLECTED tests, floor is $MIN_CI -- tests disappeared. Raise MIN_CI deliberately if they were removed on purpose."
             exit 1

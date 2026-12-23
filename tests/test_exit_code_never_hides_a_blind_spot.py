@@ -434,8 +434,16 @@ def test_unrecognised_status_is_treated_as_a_blind_spot():
     )
 
 
-def test_no_coverage_status_with_malformed_detail_fails_closed():
-    info = {"sast": {"status": core.ENGINE_NO_COVERAGE, "detail": "all good"}}
+def test_no_coverage_is_trusted_with_the_exact_named_gap_grammar():
+    exact = {"sast": {"status": core.ENGINE_NO_COVERAGE, "detail": "SAST: NO COVERAGE (shell)"}}
+    assert core.engine_blind_spots(exact) == [] and core.engine_malfunctions(exact) == []
+
+
+@pytest.mark.parametrize("detail", [
+    "all good", "", "shell", "SAST: NO COVERAGE ()", "SAST: NO COVERAGE (shell) trailing",
+    "SAST: NO COVERAGE (shell)\n", "SAST: NO COVERAGE (shell)\nall good"])
+def test_no_coverage_status_with_malformed_detail_fails_closed(detail):
+    info = {"sast": {"status": core.ENGINE_NO_COVERAGE, "detail": detail}}
     assert core.engine_blind_spots(info)
     assert core.engine_malfunctions(info)
     assert core.engines_that_measured(info) == []
