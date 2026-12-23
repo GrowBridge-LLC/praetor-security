@@ -297,7 +297,7 @@ def extract_facts(relpath: str, source: str):
         return None
     try:
         tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
     facts = _ModuleFacts(_module_name(relpath), relpath)
