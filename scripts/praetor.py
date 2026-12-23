@@ -2148,6 +2148,9 @@ def main(argv=None):
         _atomic_write_text(os.path.join(args.out, "praetor-report.sarif"), sarif_doc)
         _log(args.quiet, f"  reports written to {args.out}")
 
+    # A console that cannot show a character must not cost the whole report.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     if args.format in ("text", "both"):
         print(text)
     if args.format in ("json", "both"):
@@ -2238,7 +2241,7 @@ def main(argv=None):
                 "fully measured.\n"
             )
             for name, status, detail in blind:
-                sys.stderr.write(f"  [{status}] {name}: {detail}\n")
+                sys.stderr.write(report.printable(f"  [{status}] {name}: {detail}") + "\n")
             if has_findings:
                 sys.stderr.write(
                     "  A real finding was also reported above -- that verdict stands "
@@ -2382,7 +2385,8 @@ def main(argv=None):
                 "scan did not cover its whole target.\n"
             )
             for path, why in (unreadable + unreadable_binary)[:5]:
-                sys.stderr.write(f"  {os.path.relpath(path, target)}: {why}\n")
+                sys.stderr.write(
+                    report.printable(f"  {os.path.relpath(path, target)}: {why}") + "\n")
             if total_unreadable > 5:
                 sys.stderr.write(f"  ... and {total_unreadable - 5} more\n")
             sys.stderr.write(
@@ -2405,9 +2409,8 @@ def main(argv=None):
             )
             for name in sorted(engine_meta or {}):
                 info = engine_meta[name] or {}
-                sys.stderr.write(
-                    f"  [{info.get('status', '?')}] {name}: {info.get('detail', '')}\n"
-                )
+                sys.stderr.write(report.printable(
+                    f"  [{info.get('status', '?')}] {name}: {info.get('detail', '')}") + "\n")
             sys.stderr.write(
                 "  Every engine's silence was individually trustworthy and none of "
                 "them ran. That is not a clean result.\n"
@@ -2424,7 +2427,7 @@ def main(argv=None):
         if broken:
             sys.stderr.write("praetor: ENGINE MALFUNCTION -- the scan did not complete.\n")
             for name, status, detail in broken:
-                sys.stderr.write(f"  [{status}] {name}: {detail}\n")
+                sys.stderr.write(report.printable(f"  [{status}] {name}: {detail}") + "\n")
             sys.stderr.write(
                 "  This is a report-only run, not permission to treat a broken engine "
                 "as a successful scan. Re-run after repair, or pass --allow-degraded "

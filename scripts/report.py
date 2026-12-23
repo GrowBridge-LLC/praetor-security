@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import unicodedata
 
 import capability
 import core
@@ -127,6 +128,27 @@ def _engine_status_block(meta: dict) -> list:
         lines.append("  🔴 SCAN DEGRADED -- " + ", ".join(n for n, _, _ in blind) +
                      " did not measure. Their zero is not evidence of anything.")
     return lines
+
+
+#: Unicode categories that a terminal or a log reader acts on instead of showing:
+#: control, format (bidi, zero width, tags), half of a surrogate pair, separators.
+_NOT_PRINTABLE = ("Cc", "Cf", "Cs", "Zl", "Zp")
+
+
+def printable(entry: str) -> str:
+    """One entry of the text report, with nothing in it that the reader acts on.
+
+    A file name, a server name and a source line come from the scanned tree. A
+    name that is not valid UTF-8 stopped the report with no output at all, and a
+    line break or an escape sequence in a name could forge a line of it. So such
+    a character is shown as an escape, and a line break continues the entry
+    behind a bar.
+    """
+    shown = "".join(
+        ch if ch in "\n\t" or unicodedata.category(ch) not in _NOT_PRINTABLE
+        else ch.encode("unicode_escape", "surrogatepass").decode("ascii")
+        for ch in entry)
+    return shown.replace("\n", "\n              | ")
 
 
 def render_text(result: dict, meta: dict, redacted: bool = True) -> str:
@@ -316,7 +338,7 @@ def render_text(result: dict, meta: dict, redacted: bool = True) -> str:
     out.append("-" * 74)
     out.append(LIMITS_TEXT)
     out.append("=" * 74)
-    return "\n".join(out)
+    return "\n".join(entry if entry is LIMITS_TEXT else printable(entry) for entry in out)
 
 
 def render_json(result: dict, meta: dict) -> str:
