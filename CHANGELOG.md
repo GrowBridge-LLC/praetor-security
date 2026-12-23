@@ -32,6 +32,12 @@ CLI.
   then show an old finding as new. Make the baseline again after the upgrade.
 - `schema_version` is 5.2. It only adds a key.
 
+**What 1.2.0 cannot do**
+
+- With the default registry packs, SAST in 1.2.0 ends as `error` and runs no rule, not even
+  a bundled one. A gated scan then ends with exit 3, or with exit 1 for a finding of another
+  engine. Only `--no-registry` works there. 2.0.0 runs the packs and the bundled rules.
+
 **Fixed for security**
 
 - The scanned tree could supply code that the scan runs.
@@ -116,17 +122,55 @@ Where the two lines met, the stricter behaviour of each one is kept:
   This holds for each source that semgrep runs, also for a rule file in the target, and
   for rules in any language that opens the copy, regex and generic included. A source that
   the target controls is not resolved. Its filters are named as not checked, whether it
-  has any or not. A rule with a path filter does not count as coverage of these scripts.
-  The gap alone does not make the status untrusted, also when the filters leave out every
-  copy of a language.
+  has any or not. The same applies to a source that cannot be resolved. A rule with a path
+  filter does not count as coverage of these scripts. The gap alone does not make the
+  status untrusted, also when the filters leave out every copy of a language.
 - When each rule for a language has an `include` filter, or comes from a source that the
-  target controls, its scripts get no second scan. The report then says `NO COVERAGE
-  (<language>)`. It does not name a filter as the reason.
+  target controls or that cannot be resolved, its scripts get no second scan. The report
+  then says `NO COVERAGE (<language>)`. It does not name a filter as the reason.
 - Two files whose names differ only in case, such as `a.py` and `a.PY`, are two files,
   except on Windows. Their findings on the same line were merged into one, for every
   engine. For the same secret, `.env` and `env` were merged as well. The `dedup_key` changes
   for a file with a capital letter in its path, and in the secrets engine for a path that
   starts with a dot. The fingerprint does not.
+
+### Fixed — SAST ran no rule with the default registry packs
+
+1.2.0 asks semgrep for the rules of each source before the scan. It could not read the
+answer for `p/owasp-top-ten` and `p/security-audit`: it counted quotes and brackets, and
+semgrep prints compiled regexes and single characters with quotes and brackets that have
+no partner. One source that was not understood then stopped all of SAST. So a scan without
+`--no-registry` ended as `error` and had no SAST finding. The tests and the live check
+all used `--no-registry`.
+
+- The rules of the three default packs are now read. For each of their 812 rules, the
+  languages and the path filters were compared with the YAML of the pack: no difference.
+  A text inside a rule that looks like a part of the answer makes the source unresolved.
+- A registry pack or a `--semgrep-config` that cannot be resolved no longer stops the
+  scan, whatever the reason is. It still runs and its findings count. It grants no
+  coverage, the detail names it after `unresolved:`, and its path filters are named as not
+  checked. A fault in the bundled rules is still an error.
+- The questions about these sources get at most half of the time that is left when they
+  start. In a native or WSL run, each of the two questions about file types gets at most a
+  quarter of the time that is left, so a higher `--semgrep-timeout` gives them more.
+- The live check and the check of the built wheel now also run once with the packs.
+
+A default scan of one small file took about 13 seconds on the test machine, and 6 seconds
+without these questions. The largest process, semgrep itself, needed about 400 MB for the
+answer about `p/owasp-top-ten`, and 200 MB for the scan.
+
+### Fixed — the private part of a config URL was in the report
+
+The detail of the SAST engine names each `--semgrep-config`. For a URL with a signature or
+a password, that part went to every report and to the error stream, so into a CI log. The
+detail now shows such a URL without its query and fragment, and a URL with an `@` as the
+scheme only. A message of semgrep that can hold a part of it is not shown. The path of the
+URL is still shown, so do not put a secret there.
+
+### Fixed — the bundled rules were not found after `pip install --user`
+
+PRAETOR looked below the prefix of Python and not below the user base. SAST was then
+`error`, and the scan ended with exit 3.
 
 ### Fixed — a release without the bundled rules could be published
 

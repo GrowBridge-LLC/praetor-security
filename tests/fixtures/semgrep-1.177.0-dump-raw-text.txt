@@ -1,0 +1,156 @@
+{ Rule_fetching.rules =
+  [{ Rule.id = ("spacegrep-characters", _);
+     mode =
+     `Search ({ Rule.f =
+                (Rule.P
+                   { Xpattern.pat =
+                     (Xpattern.Spacegrep
+                        [(Atom ((), (Word "door")));
+                          (Atom ((), (Punct '='))); (Atom ((), (Punct '"')));
+                          (Atom ((), (Punct '{'))); (Dots ((), None));
+                          (Atom ((), (Punct ']'))); (Dots ((), None)); End]);
+                     pstr = ("door = \"{ ... ] ...", _); pid = 0 });
+                conditions = []; focus = []; fix = None; as_ = None });
+     message = "a quote \" and a brace {"; severity = `Warning;
+     target_selector = None;
+     target_analyzer = Analyzer.AnalyzerType.LSpacegrep; options = None;
+     fix = None; fix_regexp = None;
+     paths =
+     (Some { Rule.require =
+             [{ Rule.source_pattern = "*.door*";
+                compiled_pattern =
+                pattern at <pattern>, line 1: *.door*:
+\A/+(?:[^/]* (?:/+ [^/]*)*)?(?<![^/])(?=[^/])[^/]*\.door[^/]*(?: (?<![^/]) | (?![^/]) )
+                }
+               ];
+             exclude = [] });
+     product = `SAST; dependency_formula = None; validators = None;
+     metadata = None; min_version = None; max_version = None };
+    { Rule.id = ("two-languages", _);
+      mode =
+      `Search ({ Rule.f =
+                 (Rule.P
+                    { Xpattern.pat =
+                      (Xpattern.Sem (
+                         (E
+                            { e =
+                              (Call (
+                                 { e =
+                                   (N
+                                      (Id (("open_door", _),
+                                         { id_resolved = ref (None);
+                                           id_resolved_alternatives =
+                                           ref ([]); id_type = ref (None);
+                                           id_svalue = ref (Unknown);
+                                           id_flags = ref (0); id_info_id = _
+                                           }
+                                         )));
+                                   e_id = 0; e_range = None;
+                                   is_implicit_return = false;
+                                   facts = <opaque> },
+                                 (_,
+                                  [(Arg
+                                      { e =
+                                        (N
+                                           (Id (("$X", _),
+                                              { id_resolved = ref (None);
+                                                id_resolved_alternatives =
+                                                ref ([]);
+                                                id_type = ref (None);
+                                                id_svalue = ref (Unknown);
+                                                id_flags = ref (0);
+                                                id_info_id = _ }
+                                              )));
+                                        e_id = 0; e_range = None;
+                                        is_implicit_return = false;
+                                        facts = <opaque> })
+                                    ],
+                                  _)
+                                 ));
+                              e_id = 0; e_range = None;
+                              is_implicit_return = false; facts = <opaque> }),
+                         Python));
+                      pstr = ("open_door($X)", _); pid = 1 });
+                 conditions = []; focus = []; fix = None; as_ = None });
+      message = "x"; severity = `Error;
+      target_selector = (Some [Python; Js]);
+      target_analyzer = (Analyzer.AnalyzerType.L (Python, [Js]));
+      options = None; fix = None; fix_regexp = None; paths = None;
+      product = `SAST; dependency_formula = None; validators = None;
+      metadata = None; min_version = None; max_version = None };
+    { Rule.id = ("aliengrep-regex", _);
+      mode =
+      `Search ({ Rule.f =
+                 (Rule.P
+                    { Xpattern.pat =
+                      (Xpattern.Aliengrep
+                         { Pat_compile.pcre =
+                           {|# definitions
+(?(DEFINE)(?<lwb> (?<![0-9A-Z_a-z])))
+(?(DEFINE)(?<rwb> (?![0-9A-Z_a-z])))
+(?(DEFINE)(?<not_in_word> (?!(?<=[0-9A-Z_a-z])[0-9A-Z_a-z])))
+(?(DEFINE)(?<ws> [[:space:]]*+))
+(?(DEFINE)(?<word> (?&lwb)[0-9A-Z_a-z]++))
+(?(DEFINE)(?<other> [^[:space:]0-9A-Z_a-z]))
+(?(DEFINE)(?<sl_bracket> \((?: [[:blank:]]*+ (?!\)) (?: (?>(?&sl_node)) [[:blank:]]*+)*? )??\)
+  | \[(?: [[:blank:]]*+ (?!]) (?: (?>(?&sl_node)) [[:blank:]]*+)*? )??]
+  | \{(?: [[:blank:]]*+ (?!}) (?: (?>(?&sl_node)) [[:blank:]]*+)*? )??}))
+(?(DEFINE)(?<sl_node> (?&word)|(?&sl_bracket)|(?&other)))
+(?(DEFINE)(?<ml_bracket> \((?: [[:space:]]*+ (?!\)) (?: (?>(?&ml_node)) [[:space:]]*+)*? )??\)
+  | \[(?: [[:space:]]*+ (?!]) (?: (?>(?&ml_node)) [[:space:]]*+)*? )??]
+  | \{(?: [[:space:]]*+ (?!}) (?: (?>(?&ml_node)) [[:space:]]*+)*? )??}))
+(?(DEFINE)(?<ml_node> (?&word)|(?&ml_bracket)|(?&other)))
+
+# entry point
+(?&lwb)door(?&rwb)
+(?&ws)
+"
+(?&ws)
+\[
+(?&ws)
+"
+(?&ws)
+((?:  (?>(?&ml_node)) (?: [[:space:]]*+  (?>(?&ml_node)))*? )??)
+(?&ws)
+\z
+|};
+                           metavariable_groups =
+                           [(11,
+                             { Pat_compile.kind =
+                               Pat_compile.Metavariable_ellipsis;
+                               bare_name = "KEY" })
+                             ]
+                           });
+                      pstr = ("door \"[\" $...KEY", _); pid = 2 });
+                 conditions = []; focus = []; fix = None; as_ = None });
+      message = "x"; severity = `Info; target_selector = None;
+      target_analyzer = Analyzer.AnalyzerType.LAliengrep;
+      options = (Some {"generic_engine":"aliengrep"}); fix = None;
+      fix_regexp = None;
+      paths =
+      (Some { Rule.require = [];
+              exclude =
+              [{ Rule.source_pattern = "**/locked/*";
+                 compiled_pattern =
+                 pattern at <pattern>, line 1: **/locked/*:
+\A/+(?:[^/]* (?:/+ [^/]*)*)?(?<![^/])(?=[^/])locked/+(?<![^/])(?=[^/])[^/]*(?: (?<![^/]) | (?![^/]) )
+                 }
+                ]
+              });
+      product = `SAST; dependency_formula = None; validators = None;
+      metadata = None; min_version = None; max_version = None };
+    { Rule.id = ("plain-regex", _);
+      mode =
+      `Search ({ Rule.f =
+                 (Rule.P
+                    { Xpattern.pat =
+                      (Xpattern.Regexp "door\\s*=\\s*[\"{\\]]");
+                      pstr = ("door\\s*=\\s*[\"{\\]]", _); pid = 3 });
+                 conditions = []; focus = []; fix = None; as_ = None });
+      message = "x"; severity = `Warning; target_selector = None;
+      target_analyzer = Analyzer.AnalyzerType.LRegex; options = None;
+      fix = None; fix_regexp = None; paths = None; product = `SAST;
+      dependency_formula = None; validators = None; metadata = None;
+      min_version = None; max_version = None }
+    ];
+  invalid_rules = []; origin = (Rule_fetching.Local_file /tmp/own.yaml) }

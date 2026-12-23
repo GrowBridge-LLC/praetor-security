@@ -33,6 +33,7 @@ import json
 import os
 import re
 import shutil  # noqa: F401 -- unused here; tests patch shutil.which through this module
+import site
 import subprocess
 import sys
 import time
@@ -106,6 +107,36 @@ def _is_registry_config(config: str) -> bool:
             or set(value.split(",")) <= _SEMGREP_PRODUCTS)
 
 
+def _shown_url(url: str) -> str:
+    """A URL without the parts that can hold a password or a signature."""
+    scheme, mark, rest = url.partition("://")
+    if not mark:
+        return url
+    if "@" in rest:
+        # A password can hold any character, so nothing says where it ends.
+        return scheme + mark + "***"
+    place = re.split("[?#]", rest, maxsplit=1)[0]
+    return scheme + mark + place + ("?***" if place != rest else "")
+
+
+def hide_config_secrets(detail: str, configs) -> str:
+    """`detail` without the private parts of the operator's config URLs.
+
+    A presigned URL is a credential, and the detail goes to every report and to the CI
+    log. The config itself is replaced first, because it can hold a space or a quote.
+    Then each other URL: a tool can print the config in another spelling.
+    """
+    urls = sorted((config for config in configs or [] if "://" in config), key=len, reverse=True)
+    if not urls:
+        return detail
+    for url in urls:
+        for spelling in (url, repr(url)[1:-1]):
+            detail = detail.replace(spelling, _shown_url(url))
+    # The punctuation after a URL belongs to the sentence.
+    return re.sub(r"([A-Za-z][\w+.-]*://[^\s'\"<>]*?)([;,)\]]*(?=[\s'\"<>]|\Z))",
+                  lambda match: _shown_url(match[1]) + match[2], detail)
+
+
 def _without_config_folder(rule_id: str, folders) -> str:
     """semgrep's rule id without the path of the folder that `--config` named.
 
@@ -136,22 +167,22 @@ _INLINE_LANGUAGES = re.compile(r"^    languages\s*:\s*\[([^]]*)\]\s*(?:#.*)?$")
 _RULE_START = re.compile(r"^  -\s+id\s*:\s*(\S.*?)\s*$")
 _RULE_KEY = re.compile(r"^    ([A-Za-z][A-Za-z0-9_-]*)\s*:")
 _DUMP_RULE_START = re.compile(
-    r'(?m)^\s*\[?\{\s*Rule\.id\s*=\s*\(\s*"[^"]+"\s*,\s*_\s*\)\s*;'
+    r'(?:  \[| {3,4})\{ Rule\.id\s*=\s*\(\s*"[^"]+"\s*,\s*_\s*\)\s*;'
 )
-_DUMP_RULE_FIELD = re.compile(r'(?m)^\s*(?:\[?\{\s*)?Rule\.id\s*=')
-_DUMP_INVALID_RULES_FIELD = re.compile(r"(?m)^  invalid_rules\s*=")
-_DUMP_RECORD_START = re.compile(r"(?m)^\{\s*Rule_fetching\.rules\s*=")
+_DUMP_INVALID_RULES_FIELD = re.compile(r"  invalid_rules\s*=")
+_DUMP_RECORD_START = re.compile(r"\{ Rule_fetching\.rules\s*=")
 _DUMP_RULES_HEADER = re.compile(r"(?:Rule_fetching\.rules|\brules)\s*=")
+# Each token starts with its plain text: that is what makes a search in 70 MB fast.
+_DUMP_TARGET_TOKEN = re.compile(r"target_selector\s*=")
 _DUMP_TARGET_FIELD = re.compile(
-    r"\btarget_selector\s*=\s*(?:(?:\(Some\s*\[([^]]+)\]\))|None)\s*;\s*"
+    r"target_selector\s*=\s*(?:(?:\(Some\s*\[([^]]+)\]\))|None)\s*;\s*"
     r"target_analyzer\s*=",
 )
-_DUMP_TARGET_TOKEN = re.compile(r"\btarget_selector\s*=")
+_DUMP_PATH_TOKEN = re.compile(r"paths(?<=\bpaths)\s*=")
 _DUMP_PATH_FIELD = re.compile(
-    r"\bpaths\s*=\s*(?:(None\s*;)|\(Some\s*\{\s*Rule\.require\s*=\s*"
+    r"paths\s*=\s*(?:(None\s*;)|\(Some\s*\{\s*Rule\.require\s*=\s*"
     r"(\[\]|\[)(\s*;\s*exclude\s*=\s*\[\])?)",
 )
-_DUMP_PATH_TOKEN = re.compile(r"\bpaths\s*=")
 
 #: The one eligibility alias authority. Keys are PRAETOR's detected-language
 #: names; values are the Semgrep language IDs PRAETOR recognizes.
@@ -254,6 +285,15 @@ def _is_local_config(config: str) -> bool:
     return os.path.isabs(config) and os.path.exists(config)
 
 
+def installed_rules_folders(modules: str) -> list:
+    """Where a wheel puts the bundled rules. `modules` is the folder of the modules."""
+    prefixes = [sys.prefix, os.path.dirname(sys.prefix)]
+    if os.path.realpath(modules) == os.path.realpath(site.getusersitepackages()):
+        # `pip install --user`. Only then: another version can be below sys.prefix.
+        prefixes.insert(0, site.getuserbase())
+    return [os.path.join(prefix, "share", "praetor", "rules") for prefix in prefixes]
+
+
 def _default_bundled_rules_path() -> str:
     candidates = []
     configured = os.environ.get("PRAETOR_RULES_DIR")
@@ -263,9 +303,8 @@ def _default_bundled_rules_path() -> str:
         os.path.abspath(os.path.join(
             os.path.dirname(__file__), os.pardir, "rules", "semgrep-praetor.yaml"
         )),
-        os.path.join(sys.prefix, "share", "praetor", "rules", "semgrep-praetor.yaml"),
-        os.path.join(os.path.dirname(sys.prefix), "share", "praetor", "rules",
-                     "semgrep-praetor.yaml"),
+        *(os.path.join(folder, "semgrep-praetor.yaml")
+          for folder in installed_rules_folders(os.path.dirname(os.path.abspath(__file__)))),
     ])
     for candidate in candidates:
         if os.path.isfile(candidate):
@@ -324,90 +363,78 @@ def pinned_rule_languages(bundled_rules: str) -> frozenset:
     return frozenset(declared - {None})
 
 
+def _dump_lines(output: str, word: str, line):
+    """Where the lines start that match `line`, or None if `word` is anywhere else as well.
+
+    🔴 THE TEXT OF A RULE CAN LOOK LIKE ANY LINE OF THE DUMP. Semgrep prints a compiled glob
+    or regex as it is, with its line breaks. So brackets and quotes cannot be counted, and
+    the look of a line proves nothing. But semgrep prints the source of that text as a
+    string, too. There a line break is an escape and the word stays, in a place where no
+    line starts. So one word that is not at its place makes the whole dump ambiguous.
+    """
+    starts = []
+    at = output.find(word)
+    while at >= 0:
+        start = output.rfind("\n", 0, at) + 1
+        if start in starts[-1:] or not line.match(output, start):
+            return None
+        starts.append(start)
+        at = output.find(word, at + 1)
+    return starts
+
+
 def _dump_rule_blocks(output: str, end: int):
-    """Return structurally balanced top-level rule objects, or fail closed."""
+    """The text of each rule before `end`, or None when the list is not understood."""
     header = _DUMP_RULES_HEADER.search(output, 0, end)
-    if header is None:
+    starts = _dump_lines(output, "Rule.id", _DUMP_RULE_START)
+    if header is None or starts is None:
         return None
-    list_start = output.find("[", header.end(), end)
-    if list_start < 0:
+    if not starts:
+        empty = re.fullmatch(r"\s*\[\s*\]\s*;\s*", output[header.end():end])
+        return [] if empty else None
+    if output[header.end():starts[0]].strip() or [
+            start for start in starts if output.startswith("  [", start)] != starts[:1]:
         return None
-    square_depth = 0
-    brace_depth = 0
-    rule_start = None
-    blocks = []
-    in_string = False
-    escaped = False
-    for index in range(list_start, end):
-        char = output[index]
-        if in_string:
-            if char == "\n":
-                # A physical newline inside a rendered string makes structural
-                # lines indistinguishable from attacker-controlled payload.
-                return None
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == '"':
-            in_string = True
-        elif char == "[":
-            square_depth += 1
-        elif char == "]":
-            square_depth -= 1
-            if square_depth < 0:
-                return None
-            if square_depth == 0:
-                if brace_depth or rule_start is not None:
-                    return None
-                return blocks
-        elif char == "{":
-            if square_depth == 1 and brace_depth == 0:
-                rule_start = index
-            brace_depth += 1
-        elif char == "}":
-            brace_depth -= 1
-            if brace_depth < 0:
-                return None
-            if brace_depth == 0 and rule_start is not None:
-                blocks.append(output[rule_start:index + 1])
-                rule_start = None
-    return None
+    blocks = [output[start:stop] for start, stop in zip(starts, [*starts[1:], end])]
+    closed = [re.search(r"\}\s*(\]?)\s*;\s*\Z", block[-200:]) for block in blocks]
+    if not all(closed) or [bool(match[1]) for match in closed] != (
+            [False] * (len(blocks) - 1) + [True]):
+        return None
+    return blocks
+
+
+def _dump_field(block: str, token, field):
+    """The one field of this name in a rule, or None. A second one can be text of the rule."""
+    places = [match.start() for match in token.finditer(block)]
+    return field.match(block, places[0]) if len(places) == 1 else None
 
 
 def _rules_from_semgrep_dump_record(output: str):
     """Parse one validated Rule_fetching record, or fail it closed."""
-    invalid_fields = list(_DUMP_INVALID_RULES_FIELD.finditer(output))
-    if len(invalid_fields) != 1:
+    invalid_fields = _dump_lines(output, "invalid_rules", _DUMP_INVALID_RULES_FIELD)
+    if invalid_fields is None or len(invalid_fields) != 1:
         return None
-    invalid_field = invalid_fields[0]
+    invalid_at = invalid_fields[0]
     if not re.fullmatch(
-            r"\s*\[\s*\]\s*;\s*(?:origin\s*=.*)?\}\s*",
-            output[invalid_field.end():], flags=re.DOTALL):
+            r"  invalid_rules\s*=\s*\[\s*\]\s*;\s*(?:origin\s*=.*)?\}\s*",
+            output[invalid_at:], flags=re.DOTALL):
         return None
-    invalid_at = invalid_field.start()
     blocks = _dump_rule_blocks(output, invalid_at)
-    if blocks is None or len(blocks) != len(_DUMP_RULE_FIELD.findall(output[:invalid_at])):
+    if blocks is None:
         # Partial parsing is more dangerous than total failure: a surviving
         # subset could falsely establish coverage for an optional source.
         return None
     rules = []
     for block in blocks:
-        starts = list(_DUMP_RULE_START.finditer(block))
-        if len(starts) != 1 or starts[0].start() != 0:
-            return None
         # Rule-controlled pattern, fix, and metadata text can contain strings
         # shaped like resolved fields on either side of the real fields. There
         # is no trustworthy way to choose among duplicates in this textual dump
         # format, so ambiguity invalidates the whole source fail-closed.
-        target_matches = list(_DUMP_TARGET_FIELD.finditer(block))
-        if (len(target_matches) != 1
-                or len(_DUMP_TARGET_TOKEN.findall(block)) != 1):
+        target_match = _dump_field(block, _DUMP_TARGET_TOKEN, _DUMP_TARGET_FIELD)
+        paths_match = _dump_field(block, _DUMP_PATH_TOKEN, _DUMP_PATH_FIELD)
+        if target_match is None or paths_match is None:
+            # A future dump shape cannot safely establish coverage either.
             return None
-        target_match = target_matches[0]
         # generic, regex, and none resolve with target_selector=None. Preserve
         # the validated rule in the population, but give it no language IDs so
         # it cannot count for any detected language.
@@ -416,12 +443,6 @@ def _rules_from_semgrep_dump_record(output: str):
             item.strip().lower() for item in raw_languages.split(";")
             if item.strip()
         ) if raw_languages is not None else frozenset()
-        path_matches = list(_DUMP_PATH_FIELD.finditer(block))
-        if (len(path_matches) != 1
-                or len(_DUMP_PATH_TOKEN.findall(block)) != 1):
-            # A future dump shape cannot safely establish coverage.
-            return None
-        paths_match = path_matches[0]
         has_include = paths_match.group(1) is None and paths_match.group(2) != "[]"
         # Any text that does not prove two empty lists is a filter.
         has_filter = has_include or (
@@ -439,18 +460,17 @@ def _rules_from_semgrep_dump(output: str):
     subset while another record is malformed would falsely establish coverage.
     Older Semgrep dump shapes are one implicit record and remain supported.
     """
-    record_starts = list(_DUMP_RECORD_START.finditer(output))
+    record_starts = _dump_lines(output, "Rule_fetching.rules", _DUMP_RECORD_START)
+    if record_starts is None:
+        return None
     if not record_starts:
         records = [output]
     else:
-        if output[:record_starts[0].start()].strip():
+        if output[:record_starts[0]].strip():
             return None
         records = [
-            output[start.start():(
-                record_starts[index + 1].start()
-                if index + 1 < len(record_starts) else len(output)
-            )]
-            for index, start in enumerate(record_starts)
+            output[start:stop]
+            for start, stop in zip(record_starts, [*record_starts[1:], len(output)])
         ]
     resolved = []
     for record in records:
@@ -574,11 +594,11 @@ def _resolve_rule_source(config: str, runtime: dict, timeout: int = 60, tools=No
         return None
     try:
         completed = core.run_tool(command, timeout=timeout, tools=tools, env=_SEMGREP_QUIET)
-    except (OSError, subprocess.SubprocessError):
+        if completed.returncode != 0:
+            return None
+        return _rules_from_semgrep_dump(completed.stdout or "")
+    except (OSError, subprocess.SubprocessError, MemoryError):
         return None
-    if completed.returncode != 0:
-        return None
-    return _rules_from_semgrep_dump(completed.stdout or "")
 
 
 def _source_rule_counts(rules, counts_if=lambda rule: not rule["has_include"]) -> dict:
@@ -612,7 +632,7 @@ def _resolved_language_population(rules):
     return frozenset(canonical), frozenset(unknown)
 
 
-def _runtime_filename_extensions(runtime: dict, timeout: float = 30, tools=None) -> dict:
+def _runtime_filename_extensions(runtime: dict, timeout: float = 60, tools=None) -> dict:
     """Ask the selected engine for its filename metadata, without a target.
 
     Neither invocation reads/imports target code. Remote commands use argv, no
@@ -625,8 +645,8 @@ def _runtime_filename_extensions(runtime: dict, timeout: float = 30, tools=None)
     the scan. One that lies inside the target raises: the scan must not start.
 
     `timeout` is for both commands together. In docker the first one may have to pull
-    the image, so there it is all that the scan has left. Elsewhere 30 seconds are
-    enough, and each command gets half.
+    the image, so there it is all that the scan has left. Elsewhere each command gets a
+    quarter of what is left, so that a query that hangs does not take the time of the scan.
     """
     tools = tools or core.ToolFinder()
     deadline = _monotonic() + timeout
@@ -644,7 +664,7 @@ def _runtime_filename_extensions(runtime: dict, timeout: float = 30, tools=None)
     semgrep = "semgrep" if mode == "docker" else runtime["prefix"][-1]
 
     def ask(query, command):
-        left = _seconds_left(deadline) if mode == "docker" else min(timeout, 30) / 2
+        left = _seconds_left(deadline) / (1 if mode == "docker" else 4)
         if left <= 0:
             raise FilenameMetadataQueryError(query, _BUDGET_ENDED)
         try:
@@ -942,21 +962,32 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
     ignored_target_configs = []
     resolved_optional = []
     pinned_languages = set()
+    optional_deadline = None
     for label, config, pinned in source_specs:
         # `tools.target`, because the tree around a single scanned file is no more
         # trusted than the file.
         if not pinned and _config_crosses_target_trust_boundary(config, tools.target):
             ignored_target_configs.append(label)
             continue
-        remaining = _seconds_left(deadline)
-        if remaining <= 0:
+        if not pinned and optional_deadline is None:
+            # An answer about a source that the scan can do without. All of them together
+            # may not take the time of the scan itself.
+            optional_deadline = _monotonic() + _seconds_left(deadline) / 2
+        remaining = _seconds_left(deadline if pinned else optional_deadline)
+        if pinned and remaining <= 0:
             raise RulesetEligibilityError("; ".join(filter(None, [
                 metadata_error, f"SAST rule resolution timeout before {label}",
                 _NOTHING_SCANNED])))
-        rules = _resolve_rule_source(config, runtime, timeout=remaining, tools=tools)
-        if rules is None:
+        rules = (_resolve_rule_source(config, runtime, timeout=remaining, tools=tools)
+                 if remaining > 0 else None)
+        if rules is None and pinned:
             raise RulesetEligibilityError(
                 f"SAST rule source unresolved: {label}; {_NOTHING_SCANNED}")
+        if rules is None:
+            # Semgrep runs it all the same. It grants no coverage and its path filters
+            # are not known.
+            unresolved.append(label)
+            continue
         if pinned and not rules:
             raise RulesetEligibilityError(
                 f"pinned SAST rules are malformed or empty: {bundled_rules}"
@@ -1002,7 +1033,7 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
     # Semgrep runs the ignored sources too, so their path filters are a gap for the copies.
     # They are named and NOT resolved: a resolved rule is up to 1000 times larger than its
     # source, so a rule file of the target could use up the time or the memory of the scan.
-    resolved.extend((label, None) for label in ignored_target_configs)
+    resolved.extend((label, None) for label in ignored_target_configs + unresolved)
     path_filters, filter_only = _path_filters_of_copies(scripts, resolved, extensions)
     # A mention without any rule that counts for the copy is a gap as well: the file may
     # be what it says. The same without any suffix that semgrep takes for the language.
@@ -1726,6 +1757,10 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         out = (r.stdout or "").strip()
         if not out:
             err = (r.stderr or "").strip()
+            if err and any("://" in c and _shown_url(c) != c for c in configs):
+                # semgrep breaks long lines, so a part of the URL can be on this one.
+                return None, (f"exit {r.returncode}, no output; the message of semgrep is not "
+                              "shown, because it can hold the private part of a config URL")
             return None, (split_lines(err)[-1] if err else f"exit {r.returncode}, no output")
         try:
             return json.loads(out), ("" if r.returncode in (0, 1)

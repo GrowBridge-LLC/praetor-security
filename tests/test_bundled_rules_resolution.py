@@ -14,6 +14,8 @@ a developer's edits win over an installed copy.
 """
 
 import os
+import shutil
+import subprocess
 import sys
 
 import praetor
@@ -65,3 +67,26 @@ def test_missing_everywhere_returns_a_path_rather_than_raising(tmp_path, monkeyp
     d, f = praetor._find_bundled_rules()
     assert isinstance(d, str) and f.endswith("semgrep-praetor.yaml")
     assert not os.path.isfile(f)
+
+
+def test_the_rules_of_a_user_install_are_found(tmp_path):
+    """`pip install --user` puts the rules below the user base, not below sys.prefix."""
+    base = str(tmp_path / "base")
+    env = {**os.environ, "PYTHONUSERBASE": base}
+    env.pop("PRAETOR_RULES_DIR", None)
+
+    def ask(code, folder):
+        return subprocess.run([sys.executable, "-c", code], env={**env, "PYTHONPATH": folder},
+                              cwd=str(tmp_path), capture_output=True, text=True, check=True,
+                              ).stdout.split()
+
+    folder, = ask("import site; print(site.getusersitepackages())", "")
+    os.makedirs(folder)
+    for name in os.listdir(praetor.HERE):
+        if name.endswith(".py"):
+            shutil.copy(os.path.join(praetor.HERE, name), folder)
+    rules = os.path.join(base, "share", "praetor", "rules")
+    shutil.copytree(os.path.join(praetor.HERE, "..", "rules"), rules)
+    code = ("import praetor, engine_sast; print(praetor.HERE, praetor.RULES_DIR, "
+            "engine_sast._default_bundled_rules_path())")
+    assert ask(code, folder) == [folder, rules, os.path.join(rules, "semgrep-praetor.yaml")]

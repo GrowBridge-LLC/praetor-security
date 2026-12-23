@@ -25,6 +25,14 @@ not be read, was not opened or could not be parsed. A Python zipapp can be such 
 script. The time budget ended. Semgrep rejected `--disable-nosem` and you did not pass
 `--honor-inline-ignores`.
 
+## What 1.2.0 could not do
+
+In 1.2.0, SAST ends as `error` and runs no rule when the default registry packs are on.
+You see it as `SAST rule source unresolved: registry config p/owasp-top-ten`. Only
+`--no-registry` works there. 2.0.0 runs the packs and the bundled rules. If the rules of a
+pack or of a `--semgrep-config` cannot be read, the scan still runs with them. The detail
+names that source after `unresolved:`, and it does not count as coverage.
+
 ## What is fixed for security
 
 - The scanned tree could supply code that the scan runs, as a tool or through a tool.
@@ -47,7 +55,7 @@ These fixes can make a gate fail that passed before. The finding was there befor
   with a path filter does not see the real path. The report names this as a gap, or says that
   the filters of a source were not checked. It does not count the rule as coverage. The
   gap alone does not fail a gate.
-- Shell has no bundled rules. The report says `NO COVERAGE (shell)`.
+- Shell has no bundled rules. With `--no-registry` the report says `NO COVERAGE (shell)`.
 - A match on a very long line can be missed when it is itself longer than 1024 characters.
 - The SCA tools send the names and versions of your packages to their advisory services.
 - The tool lookup on Windows, and the runs in WSL and Docker, were tested with stand-ins only.

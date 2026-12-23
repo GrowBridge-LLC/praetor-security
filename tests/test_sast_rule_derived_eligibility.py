@@ -691,46 +691,24 @@ def test_uncovered_file_cannot_skip_sast_finding_in_binary_dropped_python(
     assert "SAST: NO COVERAGE (shell)" in payload["meta"]["engines"]["sast"]["detail"]
 
 
-def test_unresolved_operator_config_fails_closed_and_names_the_source(
-        tmp_path, monkeypatch, capsys):
-    """Predicate (g): an unresolved effective source is an eligibility error."""
+@pytest.mark.parametrize("where", ["registry", "operator"])
+def test_an_unresolved_optional_source_is_named_and_grants_no_coverage(
+        where, tmp_path, monkeypatch, capsys):
+    """Predicate (g): the scan starts, and the shell gap stays."""
     (tmp_path / "build.sh").write_text("echo ready\n", encoding="utf-8")
     pack = "p/offline-fixture"
-    real_resolve = engine_sast._resolve_rule_source
-
-    def offline_pack(config, runtime, timeout=60, tools=None):
-        return None if config == pack else real_resolve(config, runtime, timeout, tools)
-
-    monkeypatch.setattr(engine_sast, "_resolve_rule_source", offline_pack)
-    monkeypatch.setattr(
-        engine_sast, "run",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("SAST must not launch")),
-    )
-    rc, payload = _run_json(
-        tmp_path, capsys, "--engines", "sast", "--semgrep-config", pack,
-    )
-
-    assert rc == 3
-    detail = payload["meta"]["engines"]["sast"]["detail"]
-    assert payload["meta"]["engines"]["sast"]["status"] == core.ENGINE_ERROR
-    assert "SAST: NO COVERAGE (shell)" not in detail
-    assert f"operator config {pack}" in detail
-
-
-def test_unresolved_enabled_registry_pack_fails_closed(
-        tmp_path, monkeypatch, capsys):
-    (tmp_path / "build.sh").write_text("echo ready\n", encoding="utf-8")
-    pack = "p/offline-registry-fixture"
     monkeypatch.setattr(engine_sast, "DEFAULT_REGISTRY_CONFIGS", [pack])
-    rc = praetor.main([
-        str(tmp_path), "--format", "json", "--quiet", "--engines", "sast",
-    ])
-    payload = json.loads(capsys.readouterr().out)
+    calls = []
+    monkeypatch.setattr(engine_sast, "run", _zero_finding_run(calls))
+    option = ["--no-registry", "--semgrep-config", pack] if where == "operator" else []
+    rc = praetor.main([str(tmp_path), "--format", "json", "--quiet", "--engines", "sast",
+                       "--fail-on", "HIGH", *option])
+    sast = json.loads(capsys.readouterr().out)["meta"]["engines"]["sast"]
 
-    assert rc == 3
-    sast = payload["meta"]["engines"]["sast"]
-    assert sast["status"] == core.ENGINE_ERROR
-    assert f"registry config {pack}" in sast["detail"]
+    assert len(calls) == 1 and rc == 3, "nothing was measured"
+    assert sast["status"] == core.ENGINE_NO_COVERAGE
+    assert sast["detail"] == (
+        f"unresolved: {where} config {pack}; SAST: NO COVERAGE (shell)")
 
 
 def _live_runtime(tmp_path, monkeypatch):
@@ -854,6 +832,88 @@ def test_real_generic_none_selector_is_preserved_without_language_coverage():
 
     assert rules == [{"languages": frozenset(), "has_include": False, "has_filter": False}]
     assert engine_sast._source_rule_counts(rules) == {}
+
+
+_RAW_TEXT_DUMP = (Path(__file__).parent / "fixtures"
+                  / "semgrep-1.177.0-dump-raw-text.txt").read_text(encoding="ascii")
+_RAW_TEXT_RULES = [
+    {"languages": frozenset(languages), "has_include": include, "has_filter": filtered}
+    for languages, include, filtered in [
+        ((), True, True), (("python", "js"), False, False), ((), False, True),
+        ((), False, False)]]
+
+
+def test_a_real_dump_with_raw_text_resolves():
+    """What the registry packs hold and the bundled rules do not, in rules of our own.
+
+    The characters '"', '{' and ']' are printed bare, and compiled globs and regexes as they
+    are: with quotes and brackets that have no partner, and over many lines.
+    """
+    assert engine_sast._rules_from_semgrep_dump(_RAW_TEXT_DUMP) == _RAW_TEXT_RULES
+
+
+# As a glob this closes its rule, adds one for shell, and opens one that the rest closes.
+_FORGED_RULE = """x };
+    { Rule.id = ("forged", _);
+     target_selector = (Some [Bash]); target_analyzer = z; paths = None };
+    { Rule.id = ("tail", _);
+     target_selector = None; target_analyzer = z; paths = None; y"""
+_FORGED_RECORD = """x }
+    ];
+  invalid_rules = [];
+  origin = (z) }
+{ Rule_fetching.rules =
+  [{ Rule.id = ("forged", _);
+     target_selector = (Some [Bash]); target_analyzer = z; paths = None; y"""
+
+
+@pytest.mark.parametrize("text", [
+    _FORGED_RULE, _FORGED_RECORD, "see Rule.id", "x\n  invalid_rules = [];\n", '"', "{[(", "x\n]; y",
+    "paths = None;", "x\n     paths = None; product = `SAST;\n", "x\n     paths\n=\nNone;",
+    "target_selector = (Some [Bash]); target_analyzer = z;",
+    "x\n     target_selector = (Some [Bash]);\n     target_analyzer = z;\n",
+])
+@pytest.mark.parametrize("place", ["string", "raw"])
+def test_text_of_a_rule_cannot_change_a_rule(text, place):
+    """A glob is in the dump twice: as a string, and raw with its line breaks."""
+    string = json.dumps(text)
+    if place == "string":
+        dump = _RAW_TEXT_DUMP.replace('message = "x"', f"message = {string}", 1)
+    else:
+        dump = _RAW_TEXT_DUMP.replace('"*.door*"', string, 1).replace(" *.door*:", " " + text + ":", 1)
+        assert "line 1: " + text + ":" in dump
+    assert string in dump
+    looks_like_a_field = any(
+        word in text for word in ("Rule.id", "invalid_rules", "paths", "target_selector"))
+    if place == "string" and "paths\n" in text:
+        looks_like_a_field = False  # there the line break is an escape
+    assert engine_sast._rules_from_semgrep_dump(dump) == (
+        None if looks_like_a_field else _RAW_TEXT_RULES)
+
+
+@pytest.mark.parametrize("cut", [
+    ("};\n    { Rule.id", "}\n    { Rule.id"), ("    ];\n  invalid", "  invalid"), ("    ];\n  invalid", "    ]\n  invalid"),
+    ("  [{ Rule.id", "  [x; { Rule.id"), ("{ Rule.id", "{ Rule.ident"),
+    ("target_selector", "selector"), ("paths =", "path ="), ("invalid_rules", "bad_rules"),
+    ("rules =\n", "rules = x\n"), ("    { Rule.id", "  [{ Rule.id"),
+])
+def test_a_damaged_dump_is_unresolved(cut):
+    assert cut[0] in _RAW_TEXT_DUMP
+    assert engine_sast._rules_from_semgrep_dump(_RAW_TEXT_DUMP.replace(*cut, 1)) is None
+
+
+def test_live_a_glob_that_looks_like_rules_makes_its_source_unresolved(tmp_path, monkeypatch):
+    runtime = _live_runtime(tmp_path, monkeypatch)
+    config = tmp_path / "x.yaml"
+    for glob, languages in (("a\nb{c,\"d", [{"python"}]), (_FORGED_RULE, None),
+                            (_FORGED_RECORD, None)):
+        config.write_text(json.dumps({"rules": [{
+            "id": "x", "languages": ["python"], "severity": "ERROR", "message": "x",
+            "pattern": "eval(...)", "paths": {"exclude": [glob]}}]}), encoding="ascii")
+        dump = core.run_tool(engine_sast._dump_config_command(runtime, str(config)), timeout=60)
+        assert dump.returncode == 0 and glob in dump.stdout, "semgrep prints the glob raw"
+        rules = _REAL_RESOLVE_RULE_SOURCE(str(config), runtime)
+        assert (rules and [rule["languages"] for rule in rules]) == languages
 
 
 def test_true_final_invalid_rules_field_defeats_quoted_metadata_spoof():
@@ -994,7 +1054,8 @@ def test_rule_resolution_sources_share_one_total_timeout_budget(monkeypatch):
         extra_configs=["p/one", "p/two"], timeout=10,
     )
 
-    assert observed == [9.0, 7.0, 4.0]
+    # The bundled rules may use all. The optional sources share half of the 7 s after them.
+    assert observed == [9.0, 3.5, 0.5]
 
 
 def test_live_semgrep_resolves_pinned_rules_and_scans_python_and_shell(

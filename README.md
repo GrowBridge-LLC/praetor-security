@@ -251,7 +251,9 @@ source and counting rules. Rules must validate, match a canonical language alias
 and have no `paths.include` filter; generic-only rules cannot establish coverage.
 Target-controlled configs cannot grant coverage, though explicitly supplied
 configs still run and their findings remain enforceable. A missing, unreadable
-or malformed bundled ruleset, or an unresolved enabled source, fails closed.
+or malformed bundled ruleset fails closed. A registry pack or `--semgrep-config` whose
+rules cannot be read still runs, but it grants no coverage, and the detail names it
+after `unresolved:`.
 See the [binding requirement](references/REQ-SAST-ELIGIBILITY.md) for the exact
 predicate and its disclosed limits. Consumers that exhaustively match status words must add `no-coverage`; that wire change is why this is schema
 major 5. The pinned-shell-rules follow-up is

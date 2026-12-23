@@ -187,7 +187,8 @@ _FAKE_VENV = r"""#!/bin/sh
 mkdir -p "$3/bin" "$3/share/praetor"
 printf '#!/bin/sh\ncp -r "$WHEEL_RULES" "%s/share/praetor/rules"\n' "$3" > "$3/bin/pip"
 printf '#!/bin/sh\nif [ "$1" = --version ]; then exit 0; fi\n' > "$3/bin/praetor"
-printf 'mkdir report\nprintf %%s "$REPORT" > report/praetor-report.json\nexit "$RC"\n' >> "$3/bin/praetor"
+printf 'for out; do [ "$out" != --no-registry ] || PACKS_REPORT=$REPORT; done\n' >> "$3/bin/praetor"
+printf 'mkdir "$out"\nprintf %%s "$PACKS_REPORT" > "$out/praetor-report.json"\nexit "$RC"\n' >> "$3/bin/praetor"
 printf '#!/bin/sh\nexec "$REAL_PYTHON" "$@"\n' > "$3/bin/python"
 chmod +x "$3/bin/"*
 """
@@ -197,7 +198,7 @@ chmod +x "$3/bin/"*
 @pytest.mark.parametrize("case,good", [
     ("complete", True), ("no rules", False), ("one rule file missing", False),
     ("another rule file", False), ("error", False), ("error with exit 0", False),
-    ("unavailable", False), ("no finding", False)])
+    ("unavailable", False), ("no finding", False), ("with the packs an error", False)])
 def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good):
     """`error` passed here once: the check refused only the word `unavailable`."""
     rules, fake = tmp_path / "wheel-rules", tmp_path / "path"
@@ -214,11 +215,12 @@ def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good
     (fake / "python").chmod(0o755)
     status = case.split()[0] if case.startswith(("error", "unavailable")) else "ok"
     found = [{"rule_id": "praetor-py-eval-exec"}] if case != "no finding" and status == "ok" else []
+    report = json.dumps({"meta": {"engines": {"sast": {"status": status}}}, "findings": found})
     done = _publish_step(
         "Verify the bundled ruleset", _ROOT, RUNNER_TEMP=str(tmp_path), WHEEL_RULES=str(rules),
         PATH=f"{fake}{os.pathsep}{os.environ['PATH']}", REAL_PYTHON=sys.executable,
-        RC="3" if case == "error" else "0", REPORT=json.dumps(
-            {"meta": {"engines": {"sast": {"status": status}}}, "findings": found}))
+        RC="3" if case == "error" else "0", REPORT=report, PACKS_REPORT=(
+            report if case != "with the packs an error" else report.replace('"ok"', '"error"')))
     assert (done.returncode == 0) is good, done
 
 

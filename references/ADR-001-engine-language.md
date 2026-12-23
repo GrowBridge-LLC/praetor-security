@@ -401,9 +401,10 @@ supplied to Semgrep: the built-in registry packs when registry use is enabled,
 and every `--semgrep-config`, including registry packs. Each source is resolved
 to its rule list through the same Semgrep config loader and validator the scan
 uses. A config found inside the scanned target never counts. When the target is
-a single file, the directory of that file is the target here. A config that
-cannot be resolved is an eligibility error that names the source and fails the
-scan closed. This applies equally to operator configs and enabled registry packs. A
+a single file, the directory of that file is the target here. Pinned rules that
+cannot be resolved are an eligibility error, and the scan fails closed. An operator
+config or registry pack that cannot be resolved, for any reason, does not stop the
+scan. Semgrep still runs it, it never counts, and the detail names it as unresolved. A
 local config directory that contains or is an ancestor of the scanned target is
 also target-controlled and never counts. No step of the resolution may lie in the
 target: the given path, each link, each linked parent folder and the final file.
@@ -435,10 +436,12 @@ each once and with at least one suffix; otherwise the query failed.
 Field-shaped rule-controlled text cannot supply eligibility facts: if the
 resolved dump contains ambiguous selector or paths fields, source resolution
 fails closed, including when a real field wraps and quoted text supplies the
-only single-line field-shaped string. Rule boundaries come from balanced
-top-level objects in the resolved rules list, never from a `Rule.id`-shaped
-payload line. A physical multiline rendered string is structurally ambiguous
-and fails closed. The one true top-level final
+only single-line field-shaped string. Rule boundaries come from the `Rule.id` lines.
+Quotes and brackets are not counted, because Semgrep prints characters, compiled globs
+and regexes bare, with their line breaks. Such text can hold a line that looks like a
+boundary. But its source is in the dump as a string too, where a line break is an
+escape. So one `Rule.id`, `Rule_fetching.rules` or `invalid_rules` that is not at its
+own place makes the source unresolved. The one true top-level final
 `invalid_rules` field in every `Rule_fetching` record must be empty. Multi-file
 config directories aggregate only when every emitted record validates;
 quoted metadata cannot spoof it. A validated `target_selector = None` rule is
@@ -491,8 +494,9 @@ for `L`, the report names the source, the number of these rules, `L` and the num
 files, and it emits `SAST: PATH FILTER GAP (<language>)` before any `NO COVERAGE` line.
 This is asked of every source that Semgrep runs, also of one that never counts because
 of the target, and of rules with any language id, regex and generic included. A source
-that never counts is not resolved, because a rule file of the target could use up the time
-or the memory of the scan. The report says that its path filters were not checked, whether
+that the target controls is not resolved, because a rule file of the target could use up
+the time or the memory of the scan. For such a source, and for one that cannot be
+resolved, the report says that its path filters were not checked, whether
 it has any or not, and it emits the same gap. This named gap
 alone does not make the status untrusted: a registry pack can hold such rules, and then
 every scan with it would fail.
@@ -513,8 +517,12 @@ the explicit CLI override when present, otherwise `PRAETOR_SEMGREP_TIMEOUT`,
 otherwise the shipped default. All SAST subprocesses of one scan share that one
 total budget: runtime probes, the filename-metadata queries, rule-source
 resolution, stage 1, and one stage 2 scan per language. Each one receives only the
-remaining time, and stage 1 is before stage 2. When the budget ends, the status is
-an error that names what was not scanned, and findings already returned stay.
+remaining time, and stage 1 is before stage 2. The resolution of all operator configs and
+registry packs together receives at most half of the time that is left when it starts. A
+source that is not resolved by then is unresolved. In native and WSL runtimes each
+filename-metadata query receives at most a quarter of the time that is left. When the
+budget ends, the status is an error that names what was not scanned, and findings already
+returned stay.
 There is no second timeout policy. Resolution disables metrics and version
 checks just as the scan does, propagating that policy inside native, WSL, and
 Docker runtimes rather than relying only on the parent process environment.

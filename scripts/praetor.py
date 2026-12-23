@@ -274,8 +274,7 @@ def _find_bundled_rules():
     if env:
         candidates.append(env)
     candidates.append(os.path.normpath(os.path.join(HERE, "..", "rules")))   # clone
-    candidates.append(os.path.join(sys.prefix, "share", "praetor", "rules"))  # wheel
-    candidates.append(os.path.join(os.path.dirname(sys.prefix), "share", "praetor", "rules"))  # venv edge
+    candidates.extend(engine_sast.installed_rules_folders(HERE))  # wheel
 
     for d in candidates:
         if os.path.isfile(os.path.join(d, "semgrep-praetor.yaml")):
@@ -1865,7 +1864,7 @@ def main(argv=None):
         )
         if coverage:
             semgrep_version = coverage.get("runtime_version")
-            _log(args.quiet, "  [sast] running semgrep (this may download rule packs on first run)...")
+            _log(args.quiet, "  [sast] running semgrep...")
             try:
                 res = engine_sast.run(
                     target, BUNDLED_SEMGREP,
@@ -1914,6 +1913,9 @@ def main(argv=None):
                 if coverage_evidence:
                     detail = f"{detail}; {coverage_evidence}"
                 engine_meta["sast"] = {"status": "error", "detail": detail}
+        # Here and not where a text is made: each report and each message reads this one.
+        engine_meta["sast"]["detail"] = engine_sast.hide_config_secrets(
+            engine_meta["sast"]["detail"], args.semgrep_config)
     else:
         engine_meta["sast"] = {"status": "disabled", "detail": "not selected"}
 

@@ -102,9 +102,10 @@ def _write(semgrep, **files):
         path.write_text(f"{line}\nx()\n", encoding="utf-8")
 
 
-def _praetor(semgrep, capsys, *extra, target=None):
+def _praetor(semgrep, capsys, *extra, target=None, registry=False):
     rc = praetor.main([str(target or semgrep.target), "--format", "json", "--quiet",
-                       "--no-registry", "--engines", "sast", "--fail-on", "HIGH", *extra])
+                       "--engines", "sast", "--fail-on", "HIGH",
+                       *([] if registry else ["--no-registry"]), *extra])
     report = json.loads(capsys.readouterr().out)
     active = [(f["file"], f["rule_id"]) for f in report["findings"]]
     return rc, active, report["meta"]["engines"]["sast"], report
@@ -227,7 +228,7 @@ def test_a_failed_metadata_query_is_an_error_that_keeps_the_findings(
     _write(semgrep, app__py="# text")
     asked = QUERIES[query]
     if failure == "timeout":
-        semgrep.seconds = lambda cmd: 60.0 if asked in cmd else 0.0
+        semgrep.seconds = lambda cmd: 9999.0 if asked in cmd else 0.0
     else:
         # Exit 2 beside a good answer: the exit code alone must be enough.
         good = "/trusted/semgrep-core\n" if query == "engine-path query" else EXTENSIONS
@@ -353,7 +354,7 @@ def _operator_rules(semgrep, tmp_path, language, *paths):
     config.write_text("rules: []\n", encoding="ascii")
     head, rule, tail = (DUMP % language).partition('{ Rule.id = ("r", _);\n')
     body, end = tail.split("}];")
-    dump = head + ";\n".join(
+    dump = head + ";\n    ".join(
         rule + body.replace("paths = None", text) + "}" for text in paths) + "];" + end
     semgrep.answer = lambda cmd: dump if cmd[-2:] == ["dump-config", str(config)] else None
     return ["--semgrep-config", str(config)], f"operator config {config}"
@@ -430,7 +431,7 @@ def _source(semgrep, tmp_path, where, *rules):
         config = folder
     head, rule, tail = (DUMP % "?").partition('{ Rule.id = ("r", _);\n')
     body, end = tail.split("}];")
-    dump = head + ";\n".join(
+    dump = head + ";\n    ".join(
         rule + body.replace("paths = None", paths).replace(
             "(Some [?])", f"(Some [{language}])" if language else "None") + "}"
         for language, paths in rules) + "];" + end
@@ -526,6 +527,124 @@ def test_a_path_filter_gap_alone_does_not_make_no_coverage_trusted():
     assert core.engine_blind_spots({"sast": gap}) and core.engine_malfunctions({"sast": gap})
 
 
+# -- a source that the scan can do without ---------------------------------------
+
+@pytest.mark.parametrize("where,config", [
+    ("registry", engine_sast.DEFAULT_REGISTRY_CONFIGS[0]), ("operator", "p/own")])
+@pytest.mark.parametrize("why", ["exit code", "time", "dump", "memory"])
+def test_a_source_that_cannot_be_resolved_does_not_stop_the_scan(
+        semgrep, capsys, where, config, why):
+    _write(semgrep, app__py="# text", run=UNPROVEN)
+    asked = ["dump-config", config]
+    semgrep.seconds = lambda cmd: 9999.0 if why == "time" and cmd[-2:] == asked else 1.0
+    bad = {"exit code": (2, DUMP % "Python"), "dump": "a new format\n"}.get(why)
+
+    def answer(cmd):
+        if cmd[-2:] == asked and why == "memory":
+            raise MemoryError
+        return bad if cmd[-2:] == asked else None
+
+    semgrep.answer = answer
+    option = ["--semgrep-config", config] if where == "operator" else []
+    rc, findings, sast, _ = _praetor(semgrep, capsys, *option, registry=where == "registry")
+    assert (rc, sast["status"]) == (1, core.ENGINE_OK), sast
+    assert findings == [("app.py", RULE), ("run", RULE)]
+    assert all(config in cmd for cmd in semgrep.scans()), "it still runs"
+    source = f"{where} config {config}"
+    named = next(part for part in sast["detail"].split("; ") if part.startswith("unresolved: "))
+    assert source in named and f"covered by {source}" not in sast["detail"], sast
+    assert (f"SAST: the path filters of {source} were not checked for the copies of "
+            "1 python file(s)") in sast["detail"], sast
+    assert core.sast_gap_details(sast["detail"]) == ["SAST: PATH FILTER GAP (python)"]
+
+
+@pytest.mark.parametrize("registry", [True, False], ids=["registry", "operator"])
+def test_the_optional_sources_share_half_of_the_time_that_is_left(semgrep, capsys, registry):
+    _write(semgrep, app__py="# text")
+    packs = engine_sast.DEFAULT_REGISTRY_CONFIGS if registry else ["p/one", "p/two", "p/three"]
+    option = [] if registry else [word for pack in packs for word in ("--semgrep-config", pack)]
+    kind = "registry" if registry else "operator"
+
+    def scan(seconds):
+        semgrep.started.clear()
+        semgrep.seconds = lambda cmd: seconds if cmd[-1] in packs else 1.0
+        rc, findings, sast, _ = _praetor(
+            semgrep, capsys, "--semgrep-timeout", "100", *option, registry=registry)
+        assert (rc, findings, sast["status"]) == (1, [("app.py", RULE)], core.ENGINE_OK), sast
+        unresolved = [pack for pack in packs
+                      if f"covered by {kind} config {pack}" not in sast["detail"]]
+        assert ("unresolved: " + ", ".join(f"{kind} config {pack}" for pack in unresolved)
+                in sast["detail"]) == bool(unresolved), sast
+        return ([left for cmd, left in semgrep.started if cmd[-1] in packs],
+                semgrep.started[-1][1], unresolved)
+
+    # Four processes of 1 s are before them, and one between them and the scan.
+    assert scan(9999.0) == ([48.0], 47.0, packs)
+    assert scan(20.0) == ([48.0, 28.0, 8.0], 47.0, packs[2:])
+    assert scan(1.0) == ([48.0, 47.0, 46.0], 92.0, [])
+
+
+# -- a config URL can be a credential --------------------------------------------
+
+_SIGN = "Fake" + "Signature0123"
+
+
+@pytest.mark.parametrize("url", [
+    "https://rules.example/r.yaml?X-Sig=%s", "https://rules.example/r.yaml#%s",
+    "https://user:%s@rules.example/r.yaml", "https://user:a/b?c#%s@rules.example/r.yaml",
+    "https://rules.example/r.yaml?a=b c'%s"])
+@pytest.mark.parametrize("case", ["scan works", "unresolved", "no time", "scan fails",
+                                  "scan cannot start", "message in two lines"])
+def test_the_private_part_of_a_config_url_is_never_shown(
+        semgrep, tmp_path, capsys, monkeypatch, url, case):
+    url %= _SIGN
+    _write(semgrep, run=UNPROVEN)
+
+    def answer(cmd):
+        if cmd[-2:] == ["dump-config", url] and case == "unresolved":
+            return (2, "")
+        if "--config" in cmd and case in ("scan fails", "message in two lines"):
+            return (7, "")
+        if "--config" in cmd and case == "scan cannot start":
+            raise OSError(f"cannot start {cmd}")
+        return None
+
+    semgrep.answer = answer
+    semgrep.seconds = lambda cmd: 9999.0 if case == "no time" and cmd[-1] == url else 1.0
+    real = core.run_tool
+
+    def with_message(cmd, **kw):
+        done = real(cmd, **kw)
+        if done.returncode == 7:
+            text = f"cannot fetch {url}"
+            done.stderr = (text.replace(_SIGN, _SIGN[:4] + "\n" + _SIGN[4:])
+                           if case == "message in two lines" else text)
+        return done
+
+    monkeypatch.setattr(core, "run_tool", with_message)
+    out = tmp_path / "out"
+    praetor.main([str(semgrep.target), "--format", "json", "--out", str(out), "--no-registry",
+                  "--engines", "sast", "--fail-on", "HIGH", "--semgrep-config", url])
+    said = capsys.readouterr()
+    shown = {path.name: path.read_text(encoding="utf-8") for path in out.iterdir()}
+    assert len(shown) >= 3
+    shown.update(stdout=said.out, stderr=said.err)
+    for name, text in shown.items():
+        assert _SIGN[4:] not in text and "a/b" not in text, name
+    detail = json.loads(shown["praetor-report.json"])["meta"]["engines"]["sast"]["detail"]
+    assert "https://" in detail or case in ("scan fails", "message in two lines"), detail
+
+
+def test_a_config_without_a_private_part_is_shown_as_it_is():
+    detail = "ran configs=['p/x', 'https://rules.example/r.yaml']; at https://other.example/a?b=c"
+    assert engine_sast.hide_config_secrets(detail, ["p/x"]) == detail
+    assert engine_sast.hide_config_secrets(detail, ["https://rules.example/r.yaml"]) == (
+        "ran configs=['p/x', 'https://rules.example/r.yaml']; at https://other.example/a?***")
+    url = "https://rules.example/r.yaml?a=b"
+    assert engine_sast.hide_config_secrets(f"no answer from {url}; (see {url})", [url]) == (
+        "no answer from https://rules.example/r.yaml?***; (see https://rules.example/r.yaml?***)")
+
+
 # -- git's own folder, TypeScript, docker ----------------------------------------
 
 def test_the_samples_of_git_are_no_scripts_of_the_project(semgrep, capsys):
@@ -582,21 +701,24 @@ def test_a_node_line_on_a_typescript_file_is_typescript(semgrep, capsys, monkeyp
 
 def test_docker_gets_the_time_to_pull_the_image(semgrep, monkeypatch):
     """The query for the engine path is the first command that needs the image."""
-    def timeouts(mode, pull):
+    def timeouts(mode, pull, budget=900):
         monkeypatch.setattr(engine_sast, "detect_runtime", lambda *a, **kw: {
             "mode": mode, "prefix": ["/trusted/" + mode], "available": True, "detail": "x"})
         semgrep.started.clear()
         semgrep.clock, semgrep.seconds = 100.0, lambda cmd: (
             pull if "--dump-engine-path" in cmd else 0.0)
         coverage = engine_sast.language_coverage(
-            ["app.py"], praetor.BUNDLED_SEMGREP, target=str(semgrep.target), timeout=900)
+            ["app.py"], praetor.BUNDLED_SEMGREP, target=str(semgrep.target), timeout=budget)
         return coverage["metadata_error"], [timeout for _, timeout in semgrep.started][:2]
 
     assert timeouts("docker", 300.0) == (None, [900.0, 600.0])
     with pytest.raises(engine_sast.RulesetEligibilityError,
                        match="engine-path query failed: timed out; .*not scanned: every file"):
         timeouts("docker", 9999.0)
-    assert timeouts("native", 0.0) == (None, [15.0, 15.0])
+    # Elsewhere a quarter of what is left, so that the operator can raise it.
+    assert timeouts("native", 0.0) == (None, [225.0, 225.0])
+    assert timeouts("native", 0.0, budget=60) == (None, [15.0, 15.0])
+    assert timeouts("native", 12.0, budget=60) == (None, [15.0, 12.0])
 
 
 # -- what scripts can cost, and what they cannot take away ---------------------

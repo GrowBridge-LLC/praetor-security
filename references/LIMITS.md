@@ -38,6 +38,9 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   path in the target runs, and its findings count, but the coverage line ignores it.
   The same applies if any link or folder on the way to a rule file lies in the target,
   also when it leads out again. A hard link or a mount of a target file is not recognised.
+- **The path of a config URL prints.** The report shows a `--semgrep-config` URL without its
+  password, query and fragment, but with its path. Other users of the machine can see the
+  whole URL in the process list while semgrep runs.
 - **The operator's own settings are trusted.** The tools run in an empty temporary
   directory, with PATH and PYTHONPATH entries that lead into the target removed.
   These are NOT checked: other variables that name code by an absolute path in the
@@ -65,8 +68,15 @@ finding as a lead to verify, and every clean result as an incomplete negative.
 - **Coverage equals the active ruleset.** The bundled rules plus the default
   registry packs are good but finite. A vulnerability class with no matching rule
   is invisible.
-- Registry packs require **network access** on first run (results are cached).
-  Offline mode (`--no-registry`) runs only the bundled baseline - fewer rules.
+- Registry packs require **network access** in every run. Without it semgrep ends the scan
+  after its retries, no rule runs, and SAST is `error`. Offline mode (`--no-registry`)
+  runs only the bundled baseline - fewer rules.
+- **A registry pack or `--semgrep-config` that cannot be resolved grants no coverage.**
+  PRAETOR reads the languages and path filters of each source from a dump that semgrep
+  makes. It does not use a dump that leaves a doubt, for example when the text of a rule
+  looks like a field of the dump. The source still runs, and its findings count. The
+  detail names it after `unresolved:`. All these sources together get at most half of the
+  time that is left, so that a slow registry does not take the time of the scan.
 - Some registry rules are Semgrep-Pro-gated; unauthenticated runs may have reduced
   depth for those specific rules.
 - **A script is scanned for the languages that its first line names, and for its suffix.**
@@ -82,13 +92,15 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   can miss that script, or report it although the filter leaves it out. PRAETOR does not
   apply the filter itself. The detail names the source, the number of such rules and the
   number of files, and ends with `SAST: PATH FILTER GAP (<language>)`. It also names a
-  source that the target controls as not checked, whether it has a filter or not. The text
+  source that the target controls, or that cannot be resolved, as not checked, whether it
+  has a filter or not. The text
   report shows `[ran+GAP]`. A rule with a path filter is no coverage of these scripts, but
   the gap alone does not block `--fail-on`, also when the filters leave out every copy of
   a language. When each rule for a language has an `include` filter, or comes from a
-  source that the target controls, its scripts get no second scan, and the report says
-  `NO COVERAGE (<language>)` without a word about the filter. How many registry rules have a path filter was not
-  counted.
+  source that the target controls or that cannot be resolved, its scripts get no second
+  scan, and the report says `NO COVERAGE (<language>)` without a word about the filter.
+  With semgrep 1.177.0 in December 2026, 58 of the 812 rules in the three default packs
+  had a path filter.
 
 ### sca
 - Sees only **declared dependencies in supported lockfiles/manifests**, checked

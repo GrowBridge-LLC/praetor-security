@@ -51,9 +51,9 @@ _VULN_NOSEM = _VULN.replace(")" + chr(10), ")  # nosemgrep" + chr(10))
 failures = []
 
 
-def run_praetor(target, *extra):
-    cmd = [sys.executable, PRAETOR, target, "--engines", "sast", "--no-registry",
-           "--format", "json", "--quiet", *extra]
+def run_praetor(target, *extra, registry=False):
+    cmd = [sys.executable, PRAETOR, target, "--engines", "sast",
+           *([] if registry else ["--no-registry"]), "--format", "json", "--quiet", *extra]
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
     return p
@@ -169,6 +169,25 @@ def main():
             check("this semgrep accepts --disable-nosem (no fallback)",
                   "rejected --disable-nosem" not in detail,
                   ("detail said: ..." + detail[-110:]) if "rejected" in detail else "")
+
+        # 6. WITH THE REGISTRY PACKS, as an operator runs it. Every other run here and in
+        #    pytest is offline, so nobody saw that the packs ended SAST as `error`. The
+        #    rule is a bundled one: this must not depend on what the packs hold today.
+        packs = os.path.join(td, "packs")
+        os.makedirs(packs)
+        with open(os.path.join(packs, "app.py"), "w", encoding="utf-8") as fh:
+            fh.write("ev" + "al(input())" + chr(10))
+        p6 = run_praetor(packs, "--fail-on", "HIGH", registry=True)
+        try:
+            data6 = json.loads(p6.stdout)
+            sast6 = data6["meta"]["engines"]["sast"]
+            rules6 = [finding["rule_id"] for finding in data6["findings"]]
+        except (ValueError, KeyError, TypeError) as exc:
+            sast6, rules6 = {"status": "no report: %r" % exc}, []
+        check("the default run with the registry packs works",
+              p6.returncode == 1 and sast6["status"] == "ok"
+              and "praetor-py-eval-exec" in rules6,
+              "rc=%d findings=%s sast=%s" % (p6.returncode, rules6, sast6))
 
     print("== %s ==" % ("ALL LIVE CHECKS PASSED" if not failures
                         else "LIVE CHECK FAILURES: " + ", ".join(failures)))
