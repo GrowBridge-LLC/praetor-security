@@ -32,8 +32,7 @@ import hashlib
 import json
 import os
 import re
-import shutil
-import shlex
+import shutil  # noqa: F401 -- unused here; tests patch shutil.which through this module
 import subprocess
 import sys
 import time
@@ -198,6 +197,26 @@ class RulesetRuntimeUnavailable(RuntimeError):
     """The rules are locally well-formed but Semgrep is unavailable to resolve them."""
 
 
+class FilenameMetadataQueryError(RuntimeError):
+    """The engine-path or extension-list query did not prove filename admission."""
+
+    def __init__(self, query: str, reason: str):
+        super().__init__(f"SAST {query} failed: {reason}")
+
+
+#: Linux BINPRM_BUF_SIZE. The kernel cuts a longer first line, so it proves nothing.
+_SHEBANG_LINE_LIMIT = 256
+#: The size limit of every scan, and of a script that a second scan reads.
+_MAX_TARGET_BYTES = 3_000_000
+#: Bytes copied for one language. The target decides how many scripts it has.
+_COPY_BOUND = 500_000_000
+#: Entries read in an operator rules folder. A larger folder grants no coverage.
+_CONFIG_WALK_BOUND = 20_000
+#: One wording for a SAST process that had no time left or ran out of it.
+_BUDGET_ENDED = "SAST time budget ended"
+_NOTHING_SCANNED = "not scanned: every file of this run"
+
+
 def _detected_language_for_id(name: str):
     value = name.strip().strip("'\"").lower()
     for detected, aliases in SAST_LANGUAGE_ALIASES.items():
@@ -253,13 +272,18 @@ def _default_bundled_rules_path() -> str:
     return candidates[0]
 
 
-def _pinned_rule_ids(bundled_rules: str) -> dict:
-    """``{rule id: declared Semgrep language ids}`` of the pinned bundled rules.
+def pinned_rule_languages(bundled_rules: str) -> frozenset:
+    """Detected-language names declared by the pinned bundled rules.
 
     A malformed, unreadable, or missing file raises rather than collapsing to an
     empty declaration population.
+
+    Compatibility/introspection API only. It does not implement ``covers(L)``:
+    it cannot validate rules or account for path filters and operator configs.
+    ``language_coverage`` is the eligibility authority and resolves rules with
+    Semgrep itself.
     """
-    rules = {}
+    declared = set()
     try:
         with open(bundled_rules, encoding="ascii") as fh:
             lines = fh.readlines()
@@ -295,27 +319,8 @@ def _pinned_rule_ids(bundled_rules: str) -> dict:
                 or any(not re.fullmatch(r"[A-Za-z0-9_+#.-]+", item)
                        for item in raw_items)):
             raise RulesetEligibilityError("pinned SAST rule has an empty languages list")
-        # Two rules with one id: keep the languages of both, so that neither is
-        # taken for a rule of another parser.
-        rule_id = _RULE_START.match(lines[start]).group(1).strip("'\"")
-        rules.setdefault(rule_id, set()).update(item.lower() for item in raw_items)
-    return rules
-
-
-def pinned_rule_languages(bundled_rules: str) -> frozenset:
-    """Detected-language names declared by the pinned bundled rules.
-
-    Compatibility/introspection API only. It does not implement ``covers(L)``:
-    it cannot validate rules or account for path filters and operator configs.
-    ``language_coverage`` is the eligibility authority and resolves rules with
-    Semgrep itself.
-    """
-    return frozenset(
-        detected
-        for items in _pinned_rule_ids(bundled_rules).values()
-        for item in items
-        if (detected := _detected_language_for_id(item)) is not None
-    )
+        declared.update(map(_detected_language_for_id, raw_items))
+    return frozenset(declared - {None})
 
 
 def _dump_rule_blocks(output: str, end: int):
@@ -451,47 +456,69 @@ def _rules_from_semgrep_dump(output: str):
     return resolved
 
 
+def _resolves_through(path: str, folder: str) -> bool:
+    """Whether the system enters `folder` anywhere on its way to `path`.
+
+    Raises OSError when `path` leads nowhere. `here` never contains a link, so a path
+    into `folder` must pass `folder` itself, and "is this the same folder" is enough.
+    """
+    goal = os.stat(folder)
+    drive, tail = os.path.splitdrive(path)
+    here, rest, links = drive + os.sep, tail.split(os.sep), 0
+    while not os.path.samestat(os.stat(here), goal):
+        if not rest:
+            return False
+        name = rest.pop(0)
+        if name == "..":
+            here = os.path.dirname(here)
+        elif name not in ("", "."):
+            step = os.path.join(here, name)
+            if not os.path.islink(step):
+                here = step
+                continue
+            links += 1
+            if links > 40:
+                raise OSError(f"too many links: {path}")
+            text = os.readlink(step).replace("/", os.sep)
+            drive, tail = os.path.splitdrive(text)
+            rest = tail.split(os.sep) + rest
+            if os.path.isabs(text):
+                here = drive + os.sep
+    return True
+
+
 def _config_crosses_target_trust_boundary(config: str, target: str) -> bool:
-    """Whether local config is target-owned or a directory that can load it."""
-    unresolved_config = _normalized_config_source(config)
-    unresolved_target = os.path.abspath(target) if target else ""
-    if not unresolved_target or not _is_local_config(unresolved_config):
+    """Whether the target has a say in which rules this local config holds.
+
+    🔴 EVERY STEP COUNTS, NOT ONLY WHERE THE PATH ENDS. Who owns one link of the
+    chain chooses the file behind it, and can choose one outside the target.
+    `os.walk` follows links to folders, because semgrep could load rules from behind
+    them. A loop, an unreadable folder, a dead link and the bound are "not proven".
+    """
+    config = _normalized_config_source(config)
+    if not target or not _is_local_config(config):
         return False
+
+    def owned(path):
+        # realpath as well: it also resolves what is not a link, as a Windows junction.
+        return any(_resolves_through(way, target) for way in {path, os.path.realpath(path)})
+
+    def unproven(error):
+        raise error
+
+    seen = 0
     try:
-        # Parent relationships must be derived from canonical paths. samefile()
-        # on an unresolved leaf does not make dirname(unresolved_leaf) canonical.
-        config_path = os.path.realpath(unresolved_config)
-        target_path = os.path.realpath(unresolved_target)
-        if not os.path.samefile(config_path, unresolved_config):
-            return True
-        if not os.path.samefile(target_path, unresolved_target):
-            return True
+        if not os.path.isdir(config):
+            return owned(config)
+        # A folder that holds the target leads into it, too.
+        for root, _dirs, files in os.walk(config, onerror=unproven, followlinks=True):
+            seen += 1 + len(files)
+            if seen > _CONFIG_WALK_BOUND or owned(root) or any(
+                    owned(os.path.join(root, name)) for name in files):
+                return True
     except (OSError, ValueError):
         return True
-
-    def within(child: str, parent: str):
-        """True/False by filesystem identity; None means fail-closed uncertainty."""
-        try:
-            if os.path.samefile(child, parent):
-                return True
-            current = child if os.path.isdir(child) else os.path.dirname(child)
-            while True:
-                if os.path.samefile(current, parent):
-                    return True
-                ancestor = os.path.dirname(current)
-                if ancestor == current:
-                    return False
-                current = ancestor
-        except (OSError, ValueError):
-            return None
-
-    config_inside_target = within(config_path, target_path)
-    target_inside_config = (
-        within(target_path, config_path) if os.path.isdir(config_path) else False
-    )
-    if config_inside_target is None or target_inside_config is None:
-        return True
-    return config_inside_target or target_inside_config
+    return False
 
 
 def _docker_local_config_mount(config: str):
@@ -584,9 +611,10 @@ def _runtime_filename_extensions(runtime: dict, timeout: int = 30, tools=None) -
     """Ask the selected engine for its filename metadata, without a target.
 
     Neither invocation reads/imports target code. Remote commands use argv, no
-    shell; Docker needs no target mount or network. Missing/changed metadata
-    proves no admission. Shebang-only admission is deliberately not inferred:
-    an unproven filename retains its named coverage gap.
+    shell; Docker needs no target mount or network. A failed or unparseable
+    query raises FilenameMetadataQueryError so the scan can still run and the
+    report can name the query. Shebang-only admission is deliberately not
+    inferred from a failed query.
 
     The launcher names the engine binary, and that binary is started here and by
     the scan. One that lies inside the target raises: the scan must not start.
@@ -601,65 +629,60 @@ def _runtime_filename_extensions(runtime: dict, timeout: int = 30, tools=None) -
         launcher = [*runtime["prefix"], "run", "--rm", "--network", "none",
                     _SEMGREP_DOCKER_IMAGE]
     else:
-        return {}
+        raise FilenameMetadataQueryError(
+            "engine-path query", f"runtime mode {mode!r} cannot be queried")
     semgrep = "semgrep" if mode == "docker" else runtime["prefix"][-1]
-    try:
-        located = core.run_tool(
-            launcher + [semgrep, "scan", "--dump-engine-path"],
-            timeout=timeout / 2, tools=tools, env=_SEMGREP_QUIET,
-        )
-        binary = (located.stdout or "").strip()
-        # The engine, not PATH or a target-relative filename, supplies this path.
-        absolute = (binary.startswith("/") if mode != "native"
-                    else os.path.isabs(binary))
-        if located.returncode or not absolute or "\n" in binary:
-            return {}
-        # In docker the path is one of the image, and no part of the target is there.
-        if (mode == "native" and tools.refuses("the semgrep engine", binary)
-                or mode == "wsl" and _refuses_in_wsl(tools, "the semgrep engine", binary)):
-            raise RulesetRuntimeUnavailable("semgrep names an engine that was refused")
-        dumped = core.run_tool(
-            launcher + [binary, "-dump_extensions"],
-            timeout=timeout / 2, tools=tools, env=_SEMGREP_QUIET,
-        )
-        if dumped.returncode:
-            return {}
-        lines = core.split_lines(dumped.stdout or "")
-        if not lines or lines[0] != "Language to supported file extension mappings:":
-            return {}
-        extensions = {}
-        for line in lines[1:]:
-            language, separator, values = line.strip().partition("->")
-            if not separator or not language or not values:
-                return {}
-            suffixes = tuple(value.strip() for value in values.split(","))
-            if not all(suffixes):
-                return {}
-            extensions[language] = suffixes
-        return extensions
-    except (OSError, subprocess.SubprocessError):
-        return {}
+
+    def ask(query, command):
+        try:
+            done = core.run_tool(command, timeout=timeout / 2, tools=tools, env=_SEMGREP_QUIET)
+        except subprocess.TimeoutExpired as exc:
+            raise FilenameMetadataQueryError(query, "timed out") from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise FilenameMetadataQueryError(query, str(exc)) from exc
+        if done.returncode:
+            raise FilenameMetadataQueryError(query, f"exit {done.returncode}")
+        return done.stdout or ""
+
+    unreadable = "output that cannot be parsed"
+    binary = ask("engine-path query", launcher + [semgrep, "scan", "--dump-engine-path"]).strip()
+    # The engine, not PATH or a target-relative filename, supplies this path.
+    absolute = (binary.startswith("/") if mode != "native"
+                else os.path.isabs(binary))
+    if not absolute or "\n" in binary:
+        raise FilenameMetadataQueryError("engine-path query", unreadable)
+    # In docker the path is one of the image, and no part of the target is there.
+    if (mode == "native" and tools.refuses("the semgrep engine", binary)
+            or mode == "wsl" and _refuses_in_wsl(tools, "the semgrep engine", binary)):
+        raise RulesetRuntimeUnavailable("semgrep names an engine that was refused")
+    lines = core.split_lines(ask("extension-list query", launcher + [binary, "-dump_extensions"]))
+    if not lines or lines[0] != "Language to supported file extension mappings:":
+        raise FilenameMetadataQueryError("extension-list query", unreadable)
+    extensions = {}
+    for line in lines[1:]:
+        language, separator, values = line.strip().partition("->")
+        suffixes = tuple(value.strip() for value in values.split(","))
+        if not separator or not language or not all(suffixes) or language in extensions:
+            raise FilenameMetadataQueryError("extension-list query", unreadable)
+        extensions[language] = suffixes
+    return extensions
+
+
+def _runtime_suffixes(language: str, extensions: dict) -> set:
+    return {suffix for alias in SAST_LANGUAGE_ALIASES.get(language, ())
+            for suffix in extensions.get(alias, ())}
 
 
 def _filename_admitted(path: str, language: str, extensions: dict) -> bool:
     # Semgrep's suffix matching is case-sensitive, unlike source discovery.
-    return any(path.endswith(suffix)
-               for alias in SAST_LANGUAGE_ALIASES.get(language, ())
-               for suffix in extensions.get(alias, ()))
+    return any(map(path.endswith, _runtime_suffixes(language, extensions)))
 
 
-def _filename_admitted_casefolded(path: str, language: str, extensions: dict) -> bool:
-    """PRAETOR's source kind is case-insensitive even when Semgrep's is not."""
+def _suffix_for_copy(path: str, language: str, extensions: dict) -> str:
+    """A suffix that semgrep admits for `language`: the file's own in other case, if it has one."""
+    suffixes = sorted(_runtime_suffixes(language, extensions), key=lambda s: (len(s), s))
     folded = path.casefold()
-    return any(folded.endswith(suffix.casefold())
-               for alias in SAST_LANGUAGE_ALIASES.get(language, ())
-               for suffix in extensions.get(alias, ()))
-
-
-def _filename_known_to_runtime(path: str, extensions: dict) -> bool:
-    """A known suffix selects Semgrep's parser even if the shebang disagrees."""
-    return any(path.endswith(suffix)
-               for suffixes in extensions.values() for suffix in suffixes)
+    return next((s for s in suffixes if folded.endswith(s.casefold())), suffixes[0])
 
 
 _SHEBANG_INTERPRETERS = {
@@ -670,33 +693,67 @@ _SHEBANG_INTERPRETERS = {
 }
 
 
-def _shebang_language(path: str) -> str | None:
-    """Read only the first line of a walker-admitted file; never run it."""
+#: Folders where a scanned tree cannot put a program of its own.
+_SHEBANG_FOLDERS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
+#: One option that cannot name other code. `-c`, `-m` and `-r` can: `ruby -rname`.
+_SHEBANG_OPTION = re.compile(r"-(?:I|[BEOSeilpsuvwx]+)|--[a-z][a-z-]*")
+
+
+def _proven_interpreter(line: bytes) -> str | None:
+    """The language that a `#!` line proves, or None.
+
+    🔴 THE ANSWER CAN REMOVE A NAMED GAP, AND THE SCANNED FILE WROTE THE LINE. So
+    this accepts the forms whose interpreter is certain, and does not try to list
+    the forms that lie. After `env` that is one optional `-S`, then a name:
+    `env -S -u node python3` runs Python. After the interpreter it is at most one
+    option: `sh wrapper` runs another file, which can hand this one to anything.
+
+    ⚠️ IT PROVES THE INTERPRETER AND NOT THE CONTENT. A shell script can start
+    Python on its own text (`exec python3 "$0"`); this cannot see that.
+    """
+    if (len(line) > _SHEBANG_LINE_LIMIT or not line.startswith(b"#!")
+            or not line.endswith(b"\n")):
+        return None
     try:
-        with open(path, "rb") as source:
-            first = source.readline(256)
-    except OSError:
+        text = line[2:-1].decode("ascii").replace("\t", " ")
+    except UnicodeError:
         return None
-    if not first.startswith(b"#!") or b"\n" not in first:
+    # The kernel splits at space and tab only. CR or NUL is part of a name there.
+    if not text.isprintable():
         return None
-    try:
-        words = shlex.split(first[2:].decode("ascii").strip())
-    except (UnicodeError, ValueError):
+    program, *arguments = text.split() or [""]
+    folder, _, interpreter = program.rpartition("/")
+    if folder not in _SHEBANG_FOLDERS:
         return None
-    if not words:
-        return None
-    interpreter = os.path.basename(words[0]).lower()
     if interpreter == "env":
-        args = words[1:]
-        if args and args[0] == "-S":
-            args = args[1:]
-        args = [arg for arg in args if not arg.startswith("-") and "=" not in arg]
-        if not args:
+        if arguments[:1] == ["-S"]:
+            arguments = arguments[1:]
+        if not arguments:
             return None
-        interpreter = os.path.basename(args[0]).lower()
-    if re.fullmatch(r"python3(?:\.\d+)?", interpreter):
+        interpreter, *arguments = arguments
+    if len(arguments) > 1 or not all(map(_SHEBANG_OPTION.fullmatch, arguments)):
+        return None
+    if re.fullmatch(r"python3\.\d+", interpreter):
         interpreter = "python3"
     return _SHEBANG_INTERPRETERS.get(interpreter)
+
+
+def _shebang(path: str) -> tuple:
+    """(the language that the `#!` line proves or None, all languages that it mentions).
+
+    Only the first line is read, and nothing is run. A mention is no evidence of
+    coverage, but the file is scanned for that language. Raises OSError when the file
+    cannot be read.
+    """
+    with core.open_regular(path) as source:
+        line = source.readline(4096)
+    # `#![allow(...)]` opens many Rust files. It is an attribute there.
+    if (not re.match(rb"(\xef\xbb\xbf)?#!", line)
+            or path.endswith(".rs") and line.startswith(b"#![")):
+        return None, frozenset()
+    words = re.findall(r"[a-z]+", line.decode("latin-1").lower())
+    return _proven_interpreter(line), frozenset(
+        _SHEBANG_INTERPRETERS[word] for word in words if word in _SHEBANG_INTERPRETERS)
 
 
 def _root_of(scan_files) -> str:
@@ -709,68 +766,103 @@ def _root_of(scan_files) -> str:
     return ""
 
 
-def language_coverage(scan_files, bundled_rules: str, *, target=None,
+def _seconds_left(deadline) -> float:
+    """What is left of the ONE time budget that all SAST processes of a scan share."""
+    return deadline - _monotonic()
+
+
+def language_coverage(scan_files, bundled_rules: str, *, scripts=(), target=None,
                       extra_configs=None, use_registry=False, prefer="auto",
-                      wsl_distro="Ubuntu", timeout=_SEMGREP_TIMEOUT) -> dict:
+                      wsl_distro="Ubuntu", timeout=_SEMGREP_TIMEOUT,
+                      deadline=None) -> dict:
     """Resolve in-effect rules and report coverage for each detected language.
 
     This starts semgrep several times, so it needs the target for the same reason
     as `run`: nothing may be started from there. A caller that gives no target gets
-    the directory that its own files count from.
+    the directory that its own files count from. `scripts` are files that start with
+    `#!`; one that is not in `scan_files` counts for that line and not for its name.
     """
     tools = core.ToolFinder(target or _root_of(scan_files))
     try:
         return _language_coverage(
-            scan_files, bundled_rules, tools, target, extra_configs,
-            use_registry, prefer, wsl_distro, timeout)
+            scan_files, scripts, bundled_rules, tools, target, extra_configs,
+            use_registry, prefer, wsl_distro, timeout, deadline)
     except (RulesetEligibilityError, RulesetRuntimeUnavailable) as exc:
         # The scan does not start after this, so nothing else reports a refusal.
         raise type(exc)(tools.disclose(str(exc))) from exc
 
 
-def _language_coverage(scan_files, bundled_rules, tools, target, extra_configs,
-                       use_registry, prefer, wsl_distro, timeout) -> dict:
+def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
+                       extra_configs, use_registry, prefer, wsl_distro, timeout,
+                       deadline=None) -> dict:
     # Validate the pinned artifact before runtime detection.  Runtime absence is
     # an ordinary ENGINE_UNAVAILABLE fact; a missing, unreadable, or malformed
     # trust root remains a scanner error even on a host without Semgrep.
     declared_pinned_languages = pinned_rule_languages(bundled_rules)
 
-    runtime = detect_runtime(prefer, wsl_distro, tools=tools)
+    if deadline is None:
+        deadline = _monotonic() + timeout
+    runtime = detect_runtime(prefer, wsl_distro, tools=tools, deadline=deadline)
     if not runtime["available"]:
+        if _seconds_left(deadline) <= 0:
+            raise RulesetEligibilityError(
+                f"{_BUDGET_ENDED}; {_NOTHING_SCANNED} ({runtime['detail']})")
         raise RulesetRuntimeUnavailable(runtime["detail"])
 
-    extensions = _runtime_filename_extensions(
-        runtime, timeout=min(timeout, 30), tools=tools)
+    metadata_error = None
+    try:
+        left = _seconds_left(deadline)
+        if left <= 0:
+            raise FilenameMetadataQueryError("engine-path query", _BUDGET_ENDED)
+        extensions = _runtime_filename_extensions(
+            runtime, timeout=min(left, 30), tools=tools)
+        unlisted = [language for language in sorted(declared_pinned_languages)
+                    if not _runtime_suffixes(language, extensions)]
+        if unlisted:
+            raise FilenameMetadataQueryError(
+                "extension-list query", "no suffix for " + ", ".join(unlisted))
+    except FilenameMetadataQueryError as exc:
+        extensions = {}
+        metadata_error = str(exc)
 
-    detected_files = []
-    shebang_by_path = {}
-    absolute_by_path = {}
-    extension_by_path = {}
-    for sf in (scan_files or []):
-        path = getattr(sf, "relpath", None) or getattr(sf, "abspath", "") or str(sf)
-        absolute = getattr(sf, "abspath", None)
+    def located(sf):
         # Absolute: semgrep does not run where the operator stands.
-        absolute_by_path[path] = os.path.abspath(
-            absolute or os.path.join(target or ".", path))
-        # Establish the suffix language before reading content. A shebang is
-        # additive evidence and must never replace a covered suffix.
-        extension = core.source_language(path)
-        mapped_suffix = (os.path.splitext(os.path.basename(path))[1].casefold()
-                         in core.SOURCE_LANGUAGE_BY_EXTENSION)
-        shebang = _shebang_language(absolute_by_path[path]) if extensions else None
-        # A basename such as pre-commit is a useful code hint, but it is not
-        # an extension. Its mapped shebang alone decides SAST eligibility.
-        if shebang and not mapped_suffix:
-            extension = None
-        if extension:
-            detected_files.append((path, extension))
-            if _filename_admitted_casefolded(path, extension, extensions):
-                extension_by_path[path] = extension
-        if shebang:
-            shebang_by_path[path] = shebang
-            if shebang != extension:
-                detected_files.append((path, shebang))
-    detected = frozenset(language for _, language in detected_files)
+        return os.path.abspath(getattr(sf, "abspath", None) or os.path.join(
+            target or ".", getattr(sf, "relpath", None) or str(sf)))
+
+    files = dict.fromkeys(map(located, scan_files or ()), True)
+    for script in scripts:
+        files.setdefault(located(script), False)
+    # Three sets of (path, language). In a dict, so that the order is that of the walk.
+    claimed, walked, copied = {}, {}, {}
+    unread = []
+    for path, listed in files.items():
+        named = core.source_language(path) if listed else None
+        proven, mentioned = None, frozenset()
+        if extensions:
+            try:
+                proven, mentioned = _shebang(path)
+            except OSError:
+                unread.append(path)
+        # A name such as pre-commit is a hint, and a proven line replaces it. A mapped
+        # suffix stays: a file can be both.
+        if proven and (os.path.splitext(os.path.basename(path))[1].casefold()
+                       not in core.SOURCE_LANGUAGE_BY_EXTENSION):
+            named = None
+        states = {named, proven} - {None, core.NON_SAST}
+        admitted = {language for language in states | mentioned
+                    if _filename_admitted(path, language, extensions)}
+        if not listed:
+            # The walker dropped it for its size or its bytes, and the report says so.
+            states -= admitted
+        claimed.update(((path, language), True) for language in states)
+        walked.update(((path, language), True) for language in states & admitted)
+        for language in (states | mentioned) - admitted:
+            if language in mentioned or path.casefold().endswith(tuple(
+                    s.casefold() for s in _runtime_suffixes(language, extensions))):
+                copied[path, language] = True
+    detected = {language for _path, language in claimed}
+    mentions = {language for _path, language in copied}
 
     source_specs = [(
         "pinned rules", _normalized_config_source(bundled_rules, force_local=True), True
@@ -785,26 +877,26 @@ def _language_coverage(scan_files, bundled_rules, tools, target, extra_configs,
         for config in (extra_configs or [])
     )
 
-    sources = {language: [] for language in detected}
+    sources = {language: [] for language in detected | mentions}
     unresolved = []
     ignored_target_configs = []
     resolved_optional = []
     pinned_languages = set()
-    resolution_deadline = _monotonic() + timeout
     for label, config, pinned in source_specs:
         # `tools.target`, because the tree around a single scanned file is no more
         # trusted than the file.
         if not pinned and _config_crosses_target_trust_boundary(config, tools.target):
             ignored_target_configs.append(label)
             continue
-        remaining = resolution_deadline - _monotonic()
+        remaining = _seconds_left(deadline)
         if remaining <= 0:
             raise RulesetEligibilityError(
-                f"SAST rule resolution timeout before {label}"
+                f"SAST rule resolution timeout before {label}; {_NOTHING_SCANNED}"
             )
         rules = _resolve_rule_source(config, runtime, timeout=remaining, tools=tools)
         if rules is None:
-            raise RulesetEligibilityError(f"SAST rule source unresolved: {label}")
+            raise RulesetEligibilityError(
+                f"SAST rule source unresolved: {label}; {_NOTHING_SCANNED}")
         if pinned and not rules:
             raise RulesetEligibilityError(
                 f"pinned SAST rules are malformed or empty: {bundled_rules}"
@@ -838,47 +930,34 @@ def _language_coverage(scan_files, bundled_rules, tools, target, extra_configs,
             if language in sources:
                 sources[language].append({"source": label, "count": count})
 
-    eligible = [(path, language) for path, language in detected_files
-                if sources[language] and (extension_by_path.get(path) == language
-                                          or shebang_by_path.get(path) == language)]
-    covered = frozenset(language for _, language in eligible)
-    uncovered = frozenset(language for path, language in detected_files
-                          if not sources[language]
-                          or (extension_by_path.get(path) != language
-                              and shebang_by_path.get(path) != language))
-    # For the scope guard in `run`. Without filename metadata nothing is eligible, and
-    # a guard that compares with 0 is off: a semgrep that opened nothing would pass.
-    # Then the count is by language alone.
-    expected_files = len({path for path, language in (eligible if extensions else detected_files)
-                          if sources[language]})
+    # A mention without any rule is a gap as well: the file may be what it says.
+    # The same without any suffix that semgrep takes for the language.
+    gaps = {language for language in mentions
+            if not sources[language] or not _runtime_suffixes(language, extensions)}
+    eligible = [entry for entry in claimed if sources[entry[1]] and (
+        entry in walked or entry in copied and entry[1] not in gaps)]
+    covered = frozenset(language for _path, language in eligible)
+    uncovered = gaps | {language for _path, language in claimed.keys() - set(eligible)}
+    # For the scope guard in `run`: what the scan of the folder must open. Without
+    # filename metadata that is not known, and a guard that compares with 0 is off: a
+    # semgrep that opened nothing would pass. Then the count is by language alone.
+    expected = tuple(dict.fromkeys(
+        path for path, language in (walked if extensions else claimed) if sources[language]))
     # One language may have both admitted and omitted source kinds.
     sources = {language: evidence if language in covered else []
                for language, evidence in sources.items()}
     return {
-        "detected": detected,
+        "detected": frozenset(detected | gaps),
         "covered": covered,
-        "uncovered": uncovered,
+        "uncovered": frozenset(uncovered),
         "eligible_files": len({path for path, _language in eligible}),
-        "expected_files": expected_files,
-        "eligible_paths": tuple(dict.fromkeys(path for path, _language in eligible)),
-        # Mixed-case suffixes and extensionless shebang scripts both need an
-        # explicit Semgrep target. The name is retained for caller compatibility.
-        "shebang_targets": tuple(dict.fromkeys(absolute_by_path[path]
-                                 for path, language in eligible
-                                 if not _filename_known_to_runtime(path, extensions))),
-        "shebang_languages": {
-            absolute_by_path[path]: shebang_by_path.get(path, extension_by_path.get(path))
-            for path, language in eligible
-            if not _filename_known_to_runtime(path, extensions)
-        },
-        "additional_languages": {
-            absolute_by_path[path]: shebang_by_path[path]
-            for path, language in eligible
-            if path in extension_by_path and path in shebang_by_path
-            and extension_by_path[path] != shebang_by_path[path]
-            and _filename_known_to_runtime(path, extensions)
-            and language == shebang_by_path[path]
-        },
+        "expected_files": len(expected),
+        "eligible_paths": expected if extensions else (),
+        "scripts": {
+            language: tuple((path, _suffix_for_copy(path, language, extensions))
+                            for path, wanted in sorted(copied) if wanted == language)
+            for language in sorted(mentions - gaps)},
+        "unread": tuple(unread),
         "pinned": frozenset(pinned_languages),
         "sources": sources,
         "unresolved": tuple(unresolved),
@@ -886,12 +965,15 @@ def _language_coverage(scan_files, bundled_rules, tools, target, extra_configs,
         "resolved_optional": tuple(resolved_optional),
         "rules_loaded": True,
         "runtime_version": runtime.get("version"),
+        "metadata_error": metadata_error,
     }
 
 
 def coverage_detail(coverage: dict) -> str:
     """Stable per-language coverage evidence, including unresolved sources."""
     details = []
+    if coverage.get("metadata_error"):
+        details.append(coverage["metadata_error"])
     unresolved = coverage.get("unresolved", ())
     ignored = coverage.get("ignored_target_configs", ())
     uncovered = []
@@ -932,7 +1014,11 @@ def count_code_files(scan_files, bundled_rules: str = None) -> int:
     """
     if bundled_rules is None:
         bundled_rules = _default_bundled_rules_path()
-    return language_coverage(scan_files, bundled_rules)["eligible_files"]
+    coverage = language_coverage(scan_files, bundled_rules)
+    if coverage.get("metadata_error"):
+        # A 0 from here would read as "no code".
+        raise RulesetEligibilityError(coverage["metadata_error"])
+    return coverage["eligible_files"]
 
 
 def _target_ignore_files(target: str) -> list:
@@ -971,14 +1057,6 @@ def _scanned_count(data: dict) -> int:
     if not isinstance(scanned, list):
         return -1
     return len(scanned)
-
-
-def _bundled_rule_languages(path: str) -> dict:
-    """Known bundled rule IDs for conservative cross-parser filtering."""
-    try:
-        return _pinned_rule_ids(path)
-    except RulesetEligibilityError:
-        return {}
 
 
 def _win_to_wsl(path: str) -> str:
@@ -1058,7 +1136,8 @@ def _report_root(mode: str, target: str) -> str:
     return os.path.abspath(target)
 
 
-def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu", tools=None) -> dict:
+def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu", tools=None,
+                   deadline=None) -> dict:
     """Return {mode, prefix, available, detail, version}. mode is native|wsl|docker|none.
 
     `tools` is the core.ToolFinder that knows where a program may not come from.
@@ -1078,10 +1157,18 @@ def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu", tools=None)
     why = []
     tools = tools or core.ToolFinder()
 
+    def _probe_budget(default):
+        return default if deadline is None else min(default, max(0, _seconds_left(deadline)))
+
     if prefer in ("native", "auto"):
         exe = tools.find("semgrep")
         if exe:
-            ok, detail = _probe_semgrep([exe], tools=tools)
+            probe_for = _probe_budget(60)
+            if probe_for <= 0:
+                why.append(f"{_BUDGET_ENDED} before the native runtime probe")
+                return {"mode": "none", "prefix": [], "available": False,
+                        "detail": "; ".join(why), "version": None}
+            ok, detail = _probe_semgrep([exe], timeout=probe_for, tools=tools)
             if ok:
                 return {"mode": "native", "prefix": [exe], "available": True,
                         "detail": detail, "version": detail.removeprefix("semgrep ")}
@@ -1095,12 +1182,15 @@ def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu", tools=None)
 
     wsl = tools.find("wsl") if prefer in ("wsl", "auto") else None
     if wsl:
-        exe = _wsl_semgrep_path(wsl, wsl_distro, tools=tools)
+        path_for = _probe_budget(60)
+        exe = _wsl_semgrep_path(wsl, wsl_distro, timeout=path_for, tools=tools) if path_for > 0 else ""
         if _refuses_in_wsl(tools, f"semgrep in wsl:{wsl_distro}", exe):
             why.append(f"semgrep in wsl:{wsl_distro} was refused")
         elif exe:
             prefix = [wsl, "-d", wsl_distro, exe]
-            ok, detail = _probe_semgrep(prefix, tools=tools)
+            probe_for = _probe_budget(60)
+            ok, detail = ((False, _BUDGET_ENDED) if probe_for <= 0
+                          else _probe_semgrep(prefix, timeout=probe_for, tools=tools))
             if ok:
                 return {"mode": "wsl", "prefix": prefix, "available": True,
                         "detail": f"{detail} (wsl:{wsl_distro})",
@@ -1132,7 +1222,9 @@ def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu", tools=None)
         #     it would not use.
         # Fixing the demonstrated case and then generalising from it in prose is
         # how a defect class survives its own repair.
-        ready, reason = _docker_daemon_ready(docker, tools=tools)
+        daemon_for = _probe_budget(10)
+        ready, reason = ((False, _BUDGET_ENDED) if daemon_for <= 0
+                         else _docker_daemon_ready(docker, timeout=daemon_for, tools=tools))
         if ready:
             # We do not pull here; caller runs with -v mount. Report as available-if-image.
             return {"mode": "docker", "prefix": [docker], "available": True,
@@ -1156,7 +1248,7 @@ def _docker_daemon_ready(docker: str, timeout: int = 10, tools=None) -> tuple:
         r = core.run_tool([docker, "version", "--format", "{{.Server.Version}}"],
                           timeout=timeout, tools=tools)
     except subprocess.TimeoutExpired:
-        return False, f"the daemon did not respond within {timeout}s"
+        return False, f"the daemon did not respond within {timeout:g}s"
     except Exception as e:  # noqa -- probe must never take the scan down
         return False, f"the daemon could not be probed ({e})"
     if r.returncode != 0 or not r.stdout.strip():
@@ -1193,7 +1285,7 @@ def _probe_semgrep(cmd: list, timeout: int = 60, tools=None) -> tuple:
     try:
         r = core.run_tool([*cmd, "--version"], timeout=timeout, tools=tools)
     except subprocess.TimeoutExpired:
-        return False, f"did not answer --version within {timeout}s"
+        return False, f"did not answer --version within {timeout:g}s"
     except Exception as e:  # noqa -- a probe must never take the scan down
         return False, f"could not be launched ({e})"
     lines = [ln for ln in split_lines((r.stdout or "").strip()) if ln.strip()]
@@ -1336,9 +1428,8 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         extra_configs=None, prefer: str = "auto", wsl_distro: str = "Ubuntu",
         timeout: int = _SEMGREP_TIMEOUT, excludes=None,
         enumerated_code_files: int = -1, skip_dirs=None,
-        shebang_targets=(), shebang_languages=None, eligible_paths=(),
-        additional_languages=None, honor_inline_ignores: bool = False,
-        tools=None) -> dict:
+        eligible_paths=(), scripts=None, unread=(),
+        honor_inline_ignores: bool = False, deadline=None) -> dict:
     """
     Returns {findings: [...],
              status: 'ok'|'unavailable'|'error'|'partial-parse', detail: str,
@@ -1350,12 +1441,20 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
              findings on nosemgrep lines. When the flag was given, status
              stays as the scan errors classified, and detail records that
              Semgrep dropped those findings before PRAETOR saw them.
-             `tools` is for a scan of a copy: the finder of the real target.
+             `eligible_paths` are the files that the scan of the folder must open.
+             `scripts` is {language: ((path, suffix), ...)}, files that it does not
+             open for that language: they get a scan of their own, as copies with
+             that suffix. `unread` are files whose first line could not be read.
     """
-    tools = tools or core.ToolFinder(target)
-    rt = detect_runtime(prefer, wsl_distro, tools=tools)
+    tools = core.ToolFinder(target)
+    if deadline is None:
+        deadline = _monotonic() + timeout
+    rt = detect_runtime(prefer, wsl_distro, tools=tools, deadline=deadline)
     rt["detail"] = tools.disclose(rt["detail"])
     if not rt["available"]:
+        if _seconds_left(deadline) <= 0:
+            return {"findings": [], "status": "error", "runtime": "none",
+                    "detail": f"{_BUDGET_ENDED}; {_NOTHING_SCANNED} ({rt['detail']})"}
         return {"findings": [], "status": "unavailable", "detail": rt["detail"], "runtime": "none"}
 
     configs = []
@@ -1379,7 +1478,7 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
     if mode == "wsl":
         rule_folders = [_win_to_wsl(f) for f in rule_folders]
     common = ["--json", "--quiet", "--metrics", "off", "--disable-version-check",
-              "--timeout", "60", "--max-target-bytes", "3000000",
+              "--timeout", "60", "--max-target-bytes", str(_MAX_TARGET_BYTES),
               # 🔴 Semgrep honours .gitignore by default. PRAETOR's own walker already
               # decides scope (--exclude, size limits), so letting semgrep apply a
               # SECOND, invisible filter made the engines disagree about what was
@@ -1463,101 +1562,94 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
     # ⇒ That is the very desynchronisation the comment above exists to prevent,
     # reintroduced by the fix for a different scope defect. One component decides
     # scope; this line must follow it rather than re-derive it.
+    scope = []
     for d in sorted(core.DEFAULT_SKIP_DIRS if skip_dirs is None else skip_dirs):
-        common += ["--exclude", d]
+        scope += ["--exclude", d]
 
-    # Semgrep's folder walk does not admit extensionless scripts by shebang.
-    # Its explicit-target override opens them without executing their contents.
-    # The paths come only from PRAETOR's own already-admitted walker.
-    if shebang_targets:
-        common.append("--scan-unknown-extensions")
+    cfg_args, config_vols = [], []
+    for c in configs:
+        if mode == "wsl" and _is_local_config(c):
+            c = _win_to_wsl(c)
+        elif mode == "docker" and _is_local_config(c):
+            _source, c, binding = _docker_local_config_mount(c)
+            config_vols += ["-v", binding]
+        cfg_args += ["--config", c]
 
-    if mode == "native":
-        cfg_args = []
-        for c in configs:
-            cfg_args += ["--config", c]
-        cmd = rt["prefix"] + cfg_args + common + [os.path.abspath(target)] + list(shebang_targets)
-    elif mode == "wsl":
-        wt = _win_to_wsl(target)
-        cfg_args = []
-        for c in configs:
-            cfg_args += ["--config", (_win_to_wsl(c) if _is_local_config(c) else c)]
-        cmd = rt["prefix"] + cfg_args + common + [wt] + [
-            _win_to_wsl(path) for path in shebang_targets]
-    else:  # docker
-        tgt = os.path.abspath(target)
-        cfg_args = []
-        config_vols = []
-        for c in configs:
-            if _is_local_config(c):
-                _source, config_target, binding = _docker_local_config_mount(c)
-                config_vols += ["-v", binding]
-                cfg_args += ["--config", config_target]
-            else:
-                cfg_args += ["--config", c]
-        vols = ["-v", f"{tgt}:/src:ro"]
-        cmd = rt["prefix"] + ["run", "--rm", "--network", "host"] + vols + config_vols + \
-              [_SEMGREP_DOCKER_IMAGE, "semgrep"] + cfg_args + common + ["/src"] + [
-                  "/src/" + os.path.relpath(path, tgt).replace("\\", "/")
-                  for path in shebang_targets]
+    def _command(folder, options):
+        """The scan of one folder. It names no file: the target chooses how many it has."""
+        if mode == "native":
+            return rt["prefix"] + cfg_args + options + [os.path.abspath(folder)]
+        if mode == "wsl":
+            return rt["prefix"] + cfg_args + options + [_win_to_wsl(folder)]
+        return [*rt["prefix"], "run", "--rm", "--network", "host",
+                "-v", f"{os.path.abspath(folder)}:/src:ro", *config_vols,
+                _SEMGREP_DOCKER_IMAGE, "semgrep", *cfg_args, *options, "/src"]
 
-    def _invoke(command):
-        """Run semgrep; returns (completed, error_result). Exactly one is None."""
+    def _invoke(folder, options):
+        """Run semgrep; returns (completed, reason). Exactly one is None."""
+        left = _seconds_left(deadline)
+        if left <= 0:
+            return None, _BUDGET_ENDED
         try:
-            return core.run_tool(command, timeout=timeout, tools=tools), None
+            return core.run_tool(_command(folder, options), timeout=left, tools=tools), None
         except subprocess.TimeoutExpired:
-            return None, {"findings": [], "status": "error",
-                          "detail": "semgrep timed out", "runtime": mode}
+            return None, "semgrep timed out"
         except Exception as e:  # noqa
-            return None, {"findings": [], "status": "error",
-                          "detail": f"semgrep failed to launch: {e}", "runtime": mode}
+            return None, f"semgrep failed to launch: {e}"
 
-    r, failed = _invoke(cmd)
-    if failed:
-        return failed
-
-    # 🔴 AN EXPERIMENTAL FLAG MUST NOT BE ABLE TO BREAK THE ENGINE ON EVERY SCAN.
-    # `_SEMGREPIGNORE_OFF` is `--x-` prefixed and therefore not a stable contract.
-    # Measured: a semgrep that does not know it exits 2 with `unknown option`, no
-    # stdout -- which this function then reports as `error`, so **every SAST scan
-    # returns exit 3 under --fail-on**. That is a hard availability break for
-    # anyone on an older semgrep, caused entirely by our own hardening flag, and
-    # it is exactly the shape that earns a tool a `|| true` in someone's CI.
-    #
-    # So: detect that specific rejection and retry once WITHOUT the flag. We then
-    # run with semgrep honouring `.semgrepignore` again -- degraded, not blind,
-    # because the scope guard below compares two independent counts and does not
-    # depend on this flag. The degradation is recorded in `detail` so it is
-    # visible in the report rather than silent.
-    semgrepignore_off = True
     rejected_flag = None
-    err_text = (r.stderr or "")
-    if r.returncode not in (0, 1) and "unknown option" in err_text:
-        rejected_flag = next((flag for flag in _RETRYABLE_FLAGS if flag in err_text), None)
-    if rejected_flag:
-        retry_cmd = list(cmd)
-        retry_cmd.remove(rejected_flag)
-        r, failed = _invoke(retry_cmd)
-        if failed:
-            return failed
-        semgrepignore_off = rejected_flag != _SEMGREPIGNORE_OFF
 
-    # semgrep exit codes: 0 = ran (findings or not), 1 = findings, 2+ = error.
-    # `r.stdout or ""` is not defensive noise: a decode fault on subprocess's
-    # reader thread returns a CompletedProcess with stdout=None while raising
-    # nothing here, and the bare `.strip()` that used to be on this line failed
-    # with an AttributeError naming nothing an operator could act on. core.run_tool
-    # now fixes the encoding, and this keeps the failure legible if it ever
-    # returns None for a reason we have not met yet.
-    out = (r.stdout or "").strip()
-    if not out:
-        err = (r.stderr or "").strip()
-        detail = (split_lines(err)[-1] if err else f"exit {r.returncode}, no output")
-        return {"findings": [], "status": "error", "detail": detail, "runtime": mode}
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
-        return {"findings": [], "status": "error", "detail": "unparseable semgrep JSON", "runtime": mode}
+    def _scan(folder, options):
+        """(the JSON of one scan or None, why it cannot be trusted or "")."""
+        nonlocal rejected_flag
+        r, failed = _invoke(folder, [o for o in options if o != rejected_flag])
+        if failed:
+            return None, failed
+
+        # 🔴 AN EXPERIMENTAL FLAG MUST NOT BE ABLE TO BREAK THE ENGINE ON EVERY SCAN.
+        # `_SEMGREPIGNORE_OFF` is `--x-` prefixed and therefore not a stable contract.
+        # Measured: a semgrep that does not know it exits 2 with `unknown option`, no
+        # stdout -- which this function then reports as `error`, so **every SAST scan
+        # returns exit 3 under --fail-on**. That is a hard availability break for
+        # anyone on an older semgrep, caused entirely by our own hardening flag, and
+        # it is exactly the shape that earns a tool a `|| true` in someone's CI.
+        #
+        # So: detect that specific rejection and retry once WITHOUT the flag. We then
+        # run with semgrep honouring `.semgrepignore` again -- degraded, not blind,
+        # because the scope guard below compares two independent counts and does not
+        # depend on this flag. The degradation is recorded in `detail` so it is
+        # visible in the report rather than silent.
+        err_text = (r.stderr or "")
+        if not rejected_flag and r.returncode not in (0, 1) and "unknown option" in err_text:
+            rejected_flag = next((flag for flag in _RETRYABLE_FLAGS if flag in err_text), None)
+            if rejected_flag:
+                r, failed = _invoke(folder, [o for o in options if o != rejected_flag])
+                if failed:
+                    return None, failed
+
+        # semgrep exit codes: 0 = ran (findings or not), 1 = findings, 2+ = error, also
+        # beside complete JSON. Its findings stay.
+        # `r.stdout or ""` is not defensive noise: a decode fault on subprocess's
+        # reader thread returns a CompletedProcess with stdout=None while raising
+        # nothing here, and the bare `.strip()` that used to be on this line failed
+        # with an AttributeError naming nothing an operator could act on. core.run_tool
+        # now fixes the encoding, and this keeps the failure legible if it ever
+        # returns None for a reason we have not met yet.
+        out = (r.stdout or "").strip()
+        if not out:
+            err = (r.stderr or "").strip()
+            return None, (split_lines(err)[-1] if err else f"exit {r.returncode}, no output")
+        try:
+            return json.loads(out), ("" if r.returncode in (0, 1)
+                                     else f"semgrep ended with exit {r.returncode}")
+        except json.JSONDecodeError:
+            return None, "unparseable semgrep JSON"
+
+    # The scan of the target is first, so no script in it can use up the time for this.
+    data, untrusted = _scan(target, common + scope)
+    if data is None:
+        return {"findings": [], "status": "error",
+                "detail": f"{untrusted}; {_NOTHING_SCANNED}", "runtime": mode}
 
     # 🔴 THE GUARANTEE FOR SCOPE: TWO INDEPENDENT COUNTS THAT MUST NOT DISAGREE.
     # `enumerated_code_files` is what PRAETOR's OWN walker found here.
@@ -1616,7 +1708,9 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         for path in data.get("paths", {}).get("scanned", [])
         if isinstance(path, str)
     }
-    missing_paths = sorted(set(eligible_paths) - scanned_relpaths)
+    root = os.path.abspath(target)
+    missing_paths = sorted({_relative_to_report_root(os.path.join(root, path), root)
+                            for path in eligible_paths} - scanned_relpaths)
     for rel in missing_paths:
         findings.append(Finding(
             engine="sast", rule_id="sast-file-not-scanned",
@@ -1626,41 +1720,16 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             description="PRAETOR selected this file for SAST, but Semgrep did not report opening it.",
             snippet="", fix="Inspect Semgrep target admission and rerun before trusting this scan.",
         ))
-    shebang_by_relpath = {
-        _relative_to_report_root(path, os.path.abspath(target)): language
-        for path, language in (shebang_languages or {}).items()
-    }
-    bundled_language_ids = (_bundled_rule_languages(bundled_rules)
-                            if shebang_by_relpath else {})
     line_cache: dict = {}
-    for res in data.get("results", []):
+
+    def _add(res, rel, source):
+        """Add one result of semgrep as a finding in `rel`; `source` has its text."""
+        if any(rx.search(rel) for rx in exclude_rxs):
+            return
         extra = res.get("extra", {}) or {}
         md = extra.get("metadata", {}) or {}
-        raw_path = res.get("path", "")
-        rel = _relative_to_report_root(raw_path, report_root)
-        if any(rx.search(rel) for rx in exclude_rxs):
-            continue
         rid = res.get("check_id", "semgrep-rule")
         short = rid.split(".")[-1]
-        declared = bundled_language_ids.get(short)
-        other_parser = ""
-        if rel in shebang_by_relpath and declared is not None:
-            expected = SAST_LANGUAGE_ALIASES.get(shebang_by_relpath[rel], frozenset())
-            # A case-divergent suffix is unknown to Semgrep's filename walk,
-            # so it is passed explicitly and parsed under every config. Its
-            # suffix still identifies real source to our walker: retain a
-            # Semgrep finding for either that language or the shebang language.
-            expected = expected | SAST_LANGUAGE_ALIASES.get(
-                core.source_language(rel), frozenset())
-            if not declared.intersection(expected | _ANY_LANGUAGE_IDS):
-                # Explicit unknown-extension targets are parsed under every
-                # config language. Filter only a provably different bundled
-                # parser; unknown/operator rules remain visible, fail safe.
-                # The file wrote its own shebang, so this is FILTERED with a
-                # reason and never dropped.
-                other_parser = (
-                    f"a {'/'.join(sorted(declared))} rule matched a file whose name and "
-                    f"shebang say {shebang_by_relpath[rel]}")
         refs = md.get("references", []) or []
         cwe = _first(md.get("cwe", ""))
         owasp = _first(md.get("owasp", ""))
@@ -1682,8 +1751,7 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             # neither opens on the host, and `_source_line` swallows the failure
             # and returns "". The snippet then silently vanished for exactly the
             # registry rules this fallback exists to serve.
-            snippet = _source_line(os.path.join(os.path.abspath(target), rel),
-                                   line_no, line_cache)
+            snippet = _source_line(source, line_no, line_cache)
 
         findings.append(Finding(
             engine="sast", rule_id=short, title=(md.get("shortDescription") or short.replace("-", " ")),
@@ -1698,18 +1766,77 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             cwe=(cwe if str(cwe).upper().startswith("CWE") else ""),
             owasp=str(owasp),
             references=refs[:5] + [f"semgrep:{_without_config_folder(rid, rule_folders)}"],
-            filtered=bool(other_parser), filter_reason=other_parser,
         ))
-    scan_errors = data.get("errors", []) or []
+
+    for res in data.get("results", []):
+        rel = _relative_to_report_root(res.get("path", ""), report_root)
+        _add(res, rel, os.path.join(root, rel))
+    scan_errors = list(data.get("errors", []) or [])
+
+    def _scan_scripts(language, members):
+        """Scan copies of these files as `language`. Returns those not scanned, with a reason.
+
+        Semgrep chooses the parser by the suffix, so a copy has one of that language.
+        A copy is data like the original: the directory is private, and nothing in it
+        is run.
+        """
+        nonlocal copies_opened
+        rels = {f"{number}{suffix}": _relative_to_report_root(path, root)
+                for number, (path, suffix) in enumerate(members)}
+        left, copies, room = [], {}, _COPY_BOUND
+        with tools.workdir() as spare:
+            for (name, rel), (path, _suffix) in zip(rels.items(), members):
+                try:
+                    with core.open_regular(path) as source:
+                        text = source.read(_MAX_TARGET_BYTES + 1)
+                    room -= len(text)
+                    if len(text) > _MAX_TARGET_BYTES or room < 0:
+                        raise OSError("too large")
+                    with open(os.path.join(spare, name), "xb") as copy:
+                        copy.write(text)
+                except OSError as exc:
+                    left.append(f"{rel} ({exc.strerror or exc})")
+                else:
+                    copies[name] = rel
+            found, why = _scan(spare, common) if copies else ({}, "")
+            found = found or {}
+            for res in found.get("results", []):
+                name = os.path.basename(res.get("path", ""))
+                _add(res, rels.get(name, name), os.path.join(spare, name))
+            scan_errors.extend(found.get("errors", []) or [])
+            opened = {os.path.basename(path)
+                      for path in (found.get("paths") or {}).get("scanned") or []}
+        copies_opened |= {rel for name, rel in copies.items() if name in opened}
+        return left + [f"{rel} ({why or 'semgrep did not open it'})"
+                       for name, rel in copies.items() if why or name not in opened]
+
+    copies_opened: set = set()
+    not_scanned = {"a script": [_relative_to_report_root(path, root) for path in unread]}
+    for language, members in (scripts or {}).items():
+        try:
+            not_scanned[language] = _scan_scripts(language, members)
+        except Exception as exc:  # noqa -- such as no place for the copies
+            # Whatever it is, what the first scan found must stay.
+            not_scanned[language] = [
+                f"{_relative_to_report_root(path, root)} ({exc})" for path, _suffix in members]
+    if scanned >= 0:
+        scanned += len(copies_opened - scanned_relpaths)
     n_errors = len(scan_errors)
     error_status = _classify_scan_errors(scan_errors)
-    if missing_paths:
+    if missing_paths or untrusted or any(not_scanned.values()):
         error_status = ENGINE_ERROR
     opened = f"Semgrep opened {scanned} file(s)" if scanned >= 0 else "Semgrep opened file count unavailable"
     detail = (f"{rt['detail']}; ran configs={configs}; scan errors={n_errors}; "
               f"{opened}")
     if missing_paths:
         detail += f"; {len(missing_paths)} eligible file(s) not scanned"
+    if untrusted:
+        detail += f"; {untrusted}"
+    for language, names in not_scanned.items():
+        if names:
+            more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+            detail += (f"; {len(names)} file(s) not scanned as {language}: "
+                       + ", ".join(sorted(names)[:5]) + more)
     if n_errors:
         # 🔴 A COUNT, NOT A STATUS ON ITS OWN. `scan errors=N` used to sit in
         # `detail` next to an unconditional `status: "ok"` -- printed,
@@ -1765,45 +1892,6 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
                 detail += ("; --honor-inline-ignores was given, and Semgrep dropped "
                            "findings on nosemgrep lines before PRAETOR saw them, so "
                            "they appear in neither active nor FILTERED")
-    # Semgrep's parser follows a known suffix even for an explicit target.
-    # Scan a disposable unknown-suffix copy under the additional shebang
-    # language, then map its findings back to the original file. The target
-    # remains read-only; a failed copy or scan is an active HIGH coverage gap.
-    for source_path, language in (additional_languages or {}).items():
-        rel = _relative_to_report_root(source_path, os.path.abspath(target))
-        try:
-            # `tools` stays the finder of the REAL target. One made for the copy
-            # would accept a semgrep that lies in the target.
-            with tools.workdir() as spare:
-                alias = os.path.join(spare, "source.__praetor_unknown__")
-                shutil.copyfile(source_path, alias)
-                extra = run(
-                    spare, bundled_rules, use_registry=use_registry,
-                    extra_configs=extra_configs, prefer=prefer,
-                    wsl_distro=wsl_distro, timeout=timeout,
-                    skip_dirs=skip_dirs, enumerated_code_files=1,
-                    shebang_targets=(alias,), shebang_languages={alias: language},
-                    eligible_paths=(os.path.basename(alias),),
-                    honor_inline_ignores=honor_inline_ignores, tools=tools,
-                )
-        except OSError as exc:
-            extra = {"status": ENGINE_ERROR, "detail": str(exc), "findings": [],
-                     "scanned_file_count": 0}
-        if extra["status"] != ENGINE_OK or extra.get("scanned_file_count") != 1:
-            findings.append(Finding(
-                engine="sast", rule_id="sast-file-not-scanned",
-                title="SAST language was not scanned", severity=Severity.HIGH,
-                confidence=Confidence.HIGH, file=rel, line=1,
-                category="COVERAGE", description=(
-                    f"The {language} shebang parser was not verified: {extra['detail']}"),
-                snippet="", fix="Inspect Semgrep target admission and rerun.",
-            ))
-            error_status = ENGINE_ERROR
-            detail += f"; {language} parser not verified for {rel}"
-        else:
-            for finding in extra["findings"]:
-                finding.file = rel
-                findings.append(finding)
     return {"findings": findings, "status": error_status, "detail": detail,
             "runtime": mode, "version": rt.get("version"),
             "scanned_file_count": scanned}

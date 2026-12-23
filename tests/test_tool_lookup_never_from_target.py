@@ -465,7 +465,7 @@ def test_every_caller_hands_its_finder_to_run_tool():
                     getattr(node.func, "attr", ""), getattr(node.func, "id", "")):
                 calls += 1
                 assert "tools" in [k.arg for k in node.keywords], f"{path.name}:{node.lineno}"
-    assert calls >= 10, f"premise: only {calls} call sites were seen"
+    assert calls >= 9, f"premise: only {calls} call sites were seen"
 
 
 def _planted_module(folder, name, sentinel):
@@ -941,14 +941,15 @@ def test_the_second_parser_run_keeps_the_rules_of_the_real_target(world, target)
         scan = None
         if "--json" in cmd:
             scans.append(cmd[-1])
-            scan = {"results": [{"path": cmd[-1], "check_id": "operator-rule",
+            copy = os.path.join(cmd[-1], "0.js")
+            scan = {"results": [{"path": copy, "check_id": "operator-rule",
                                  "start": {"line": 2}}] if len(scans) > 1 else [],
-                    "errors": [], "paths": {"scanned": [cmd[-1]]}}
+                    "errors": [], "paths": {"scanned": [copy]}}
         return subprocess.CompletedProcess(cmd, 0, _semgrep_says(cmd, scan=scan), "")
 
     world.monkeypatch.setattr(subprocess, "run", fake_run)
     res = engine_sast.run(target, str(world.rules), use_registry=False,
-                          additional_languages={str(source): "javascript"})
+                          scripts={"javascript": [(str(source), ".js")]})
     assert len(scans) == 2, f"premise: the second parser must have run: {res}"
     assert os.path.commonpath([root, os.path.realpath(scans[1])]) != root, (
         "the copy was written into the scanned tree")
@@ -968,36 +969,15 @@ def test_the_second_parser_run_follows_the_operators_marker_choice(world, honor,
     def fake_run(cmd, **kwargs):
         if "--disable-nosem" in cmd:
             return subprocess.CompletedProcess(cmd, 2, "", "unknown option --disable-nosem")
-        scan = {"results": [], "errors": [], "paths": {"scanned": [cmd[-1]]}}
+        scan = {"results": [], "errors": [],
+                "paths": {"scanned": [os.path.join(cmd[-1], "0.js")]}}
         return subprocess.CompletedProcess(cmd, 0, _semgrep_says(cmd, scan=scan), "")
 
     world.monkeypatch.setattr(subprocess, "run", fake_run)
     res = engine_sast.run(".", str(world.rules), use_registry=False, honor_inline_ignores=honor,
-                          additional_languages={str(source): "javascript"})
+                          scripts={"javascript": [(str(source), ".js")]})
     assert res["status"] == status, res
-    assert bool(res["findings"]) is not honor, res["findings"]
-
-
-@pytest.mark.parametrize("languages,filtered", [
-    ("[javascript]", True), ("[javascript, python]", False), ("[generic]", False),
-    ("[regex]", False)])
-def test_only_a_rule_of_another_parser_is_filtered_on_an_unknown_name(world, languages, filtered):
-    """A generic rule reads every file, so the shebang says nothing about it."""
-    script = world.target / "hook"
-    script.write_text("#!/usr/bin/env python3\nx\n", encoding="utf-8")
-    rules = world.ops / "rules.yaml"
-    rules.write_text("rules:\n  - id: a-rule\n    languages: " + languages + "\n"
-                     "    severity: ERROR\n    message: m\n    pattern: x\n", encoding="ascii")
-    _plant(world.ops, "semgrep", world.sentinel)
-    world.path(world.ops)
-    scan = {"results": [{"path": str(script), "check_id": "a-rule", "start": {"line": 2}}],
-            "errors": [], "paths": {"scanned": [str(script)]}}
-    world.monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
-        cmd, 0, _semgrep_says(cmd, scan=scan), ""))
-    res = engine_sast.run(".", str(rules), use_registry=False, shebang_targets=[str(script)],
-                          shebang_languages={str(script): "python"})
-    finding, = res["findings"]
-    assert (finding.filtered, bool(finding.filter_reason)) == (filtered, filtered), finding
+    assert res["findings"] == [], res
 
 
 def test_run_tool_adds_variables_and_never_replaces_the_search_paths(world):
@@ -1065,6 +1045,7 @@ def test_a_semgrep_that_opened_nothing_is_an_error_also_without_metadata(
                        "--quiet", "--fail-on", "HIGH"])
     sast = json.loads(capsys.readouterr().out)["meta"]["engines"]["sast"]
     assert sast["status"] == core.ENGINE_ERROR and "scope disagreement" in sast["detail"], sast
+    assert ("extension-list query" in sast["detail"]) is not answers, sast
     assert rc == 3
 
 

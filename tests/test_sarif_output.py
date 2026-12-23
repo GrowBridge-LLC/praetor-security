@@ -42,11 +42,24 @@ def _coverage_semgrep_env(tmp_path):
     bindir = tmp_path.with_name(tmp_path.name + "-tools")
     bindir.mkdir()
     semgrep = bindir / "semgrep"
+    core = bindir / "semgrep-core"
+    core.write_text(
+        "#!/usr/bin/python3\n"
+        "print('Language to supported file extension mappings:')\n"
+        "print('python->.py')\n"
+        "print('js->.js')\n"
+        "print('ts->.ts')\n"
+        "print('bash->.sh')\n",
+        encoding="utf-8",
+    )
+    core.chmod(0o755)
     semgrep.write_text(
         "#!/usr/bin/python3\n"
-        "import sys\n"
+        "import json, os, sys\n"
         "if '--version' in sys.argv:\n"
         "    print('1.177.0')\n"
+        "elif '--dump-engine-path' in sys.argv:\n"
+        "    print(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'semgrep-core'))\n"
         "elif sys.argv[1:3] == ['show', 'dump-config']:\n"
         "    print('config = Valid { rules =\\n  [{ Rule.id = (\\\"python\\\", _);')\n"
         "    print('severity = `Warning; target_selector = (Some [Python]);')\n"
@@ -55,7 +68,9 @@ def _coverage_semgrep_env(tmp_path):
         "    print('target_selector = (Some [Javascript]); target_analyzer = x; paths = None; };')\n"
         "    print('  { Rule.id = (\\\"typescript\\\", _); severity = `Warning;')\n"
         "    print('target_selector = (Some [Typescript]); target_analyzer = x; paths = None;')\n"
-        "    print('}];\\n  invalid_rules = [];\\n}')\n",
+        "    print('}];\\n  invalid_rules = [];\\n}')\n"
+        "elif '--json' in sys.argv:\n"
+        "    print(json.dumps({'results': [], 'errors': [], 'paths': {'scanned': []}}))\n",
         encoding="utf-8",
     )
     semgrep.chmod(0o755)

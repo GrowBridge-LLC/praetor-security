@@ -168,8 +168,8 @@ def test_python_shebang_hook_reaches_sast_without_filename_coverage(
     assert sast["status"] == core.ENGINE_OK
     assert "SAST: python covered by pinned rules" in sast["detail"]
     assert "SAST: NO COVERAGE" not in sast["detail"]
-    assert calls[-1]["enumerated_code_files"] == 1
-    assert calls[-1]["shebang_targets"] == (str(tmp_path / "pre-commit"),)
+    assert calls[-1]["enumerated_code_files"] == 0, "the scan of the folder does not open it"
+    assert calls[-1]["scripts"] == {"python": ((str(tmp_path / "pre-commit"), ".py"),)}
 
 
 @pytest.mark.parametrize("name,language", [
@@ -666,7 +666,9 @@ def test_uncovered_file_cannot_skip_sast_finding_in_unclassified_shebang_target(
     assert rc == 1
     assert len(calls) == 1
     assert payload["summary"]["active"] >= 1
-    assert payload["meta"]["engines"]["sast"]["status"] == core.ENGINE_NO_COVERAGE
+    # No list of source files has this name. Its `#!` line alone makes it Python.
+    assert calls[0]["scripts"] == {"python": ((str(tmp_path / "hidden-target"), ".py"),)}
+    assert payload["meta"]["engines"]["sast"]["status"] == core.ENGINE_OK
     assert "SAST: NO COVERAGE (shell)" in payload["meta"]["engines"]["sast"]["detail"]
 
 
@@ -964,15 +966,19 @@ def test_resolution_suppression_reaches_each_runtime_mode(mode, monkeypatch):
 
 def test_rule_resolution_sources_share_one_total_timeout_budget(monkeypatch):
     observed = []
-    ticks = iter((100.0, 101.0, 103.0, 106.0))
-    monkeypatch.setattr(engine_sast, "_monotonic", lambda: next(ticks), raising=False)
-    monkeypatch.setattr(engine_sast, "detect_runtime", lambda *a, **kw: {
-        "mode": "native", "prefix": ["semgrep"], "available": True,
-        "detail": "test", "version": "test",
-    })
+    clock = [100.0]
+    monkeypatch.setattr(engine_sast, "_monotonic", lambda: clock[0])
+
+    def detect(*args, **kwargs):
+        clock[0] += 1.0  # The version probe takes from the same budget.
+        return {"mode": "native", "prefix": ["semgrep"], "available": True,
+                "detail": "test", "version": "test"}
+
+    monkeypatch.setattr(engine_sast, "detect_runtime", detect)
 
     def resolve(config, runtime, timeout, tools=None):
         observed.append(timeout)
+        clock[0] += len(observed) + 1.0
         if config == praetor.BUNDLED_SEMGREP:
             return [
                 {"languages": frozenset({"python"}), "has_include": False},
@@ -1162,7 +1168,7 @@ def test_semgrep_partial_file_walk_reports_high_and_error(
     target = tmp_path / "partial-target"
     target.mkdir()
     (target / "ok.py").write_text("value = 1\n", encoding="utf-8")
-    (target / "missed.PY").write_text("exec(user_input)\n", encoding="utf-8")
+    (target / "missed.py").write_text("exec(user_input)\n", encoding="utf-8")
     real_run_tool = core.run_tool
 
     def omit_one_scanned_path(command, **kwargs):
@@ -1170,7 +1176,7 @@ def test_semgrep_partial_file_walk_reports_high_and_error(
         if "--json" in command:
             data = json.loads(result.stdout)
             data["paths"]["scanned"] = [path for path in data["paths"]["scanned"]
-                                         if not path.endswith("missed.PY")]
+                                         if not path.endswith("missed.py")]
             result.stdout = json.dumps(data)
         return result
 
@@ -1181,41 +1187,34 @@ def test_semgrep_partial_file_walk_reports_high_and_error(
     assert payload["meta"]["engines"]["sast"]["status"] == core.ENGINE_ERROR
     assert payload["meta"]["engines"]["sast"]["scanned_file_count"] == 1
     assert any(f["rule_id"] == "sast-file-not-scanned" and
-               f["file"] == "missed.PY" and f["severity"] == "HIGH"
+               f["file"] == "missed.py" and f["severity"] == "HIGH"
                for f in payload["findings"])
 
 
-def test_live_shebang_filter_is_reached_for_unrelated_parser(
+def test_live_every_script_is_scanned_beside_a_rule_that_opens_all_files(
         tmp_path, monkeypatch, capsys):
-    """The unknown-name filter must still reject a different parser's hit."""
+    """The real engine, a versioned interpreter that it does not know, and no execute bit."""
     _live_runtime(tmp_path, monkeypatch)
     monkeypatch.setattr(engine_sast, "detect_runtime", _REAL_DETECT_RUNTIME)
     monkeypatch.setattr(engine_sast, "_resolve_rule_source", _REAL_RESOLVE_RULE_SOURCE)
-    target = tmp_path / "unknown-name-target"
+    target = tmp_path / "scripts-target"
     target.mkdir()
-    (target / "pre-commit").write_text(
-        "#!/usr/bin/env python3\nnew Function(userInput)\n", encoding="utf-8")
-    raw_ids = []
-    real_run_tool = core.run_tool
+    names = ["deploy.js", "deploy.sh", "pre-commit", "run.tool", "tool.html"]
+    for name in names:
+        (target / name).write_text(
+            "#!/opt/venv/bin/python3.11\nexec(user_input)\n", encoding="utf-8")
+    (target / "app.py").write_text("exec(user_input)\n", encoding="utf-8")
+    config = tmp_path / "regex.yaml"
+    _write_rule(config, "regex")
 
-    def capture_semgrep_result(command, **kwargs):
-        result = real_run_tool(command, **kwargs)
-        if "--json" in command:
-            raw_ids.extend(item["check_id"].split(".")[-1]
-                           for item in json.loads(result.stdout).get("results", []))
-        return result
+    rc, payload = _run_json(target, capsys, "--engines", "sast", "--fail-on", "HIGH",
+                            "--semgrep-config", str(config))
 
-    monkeypatch.setattr(core, "run_tool", capture_semgrep_result)
-    rc, payload = _run_json(target, capsys, "--engines", "sast", "--fail-on", "HIGH")
-
-    assert "praetor-js-eval" in raw_ids, "the real Semgrep parser must find it"
-    assert rc == 0
-    assert "praetor-js-eval" not in {
-        finding["rule_id"] for finding in payload["findings"]
-    }
-    # Never dropped: the file wrote the shebang that decides this.
-    hidden, = [f for f in payload["filtered"] if f["rule_id"] == "praetor-js-eval"]
-    assert "shebang" in hidden["filter_reason"] and "python" in hidden["filter_reason"]
+    found = {(f["file"], f["line"]) for f in payload["findings"]
+             if f["rule_id"] == "praetor-py-eval-exec"}
+    assert found == {(name, 2) for name in names} | {("app.py", 1)}
+    assert rc == 1 and payload["filtered"] == []
+    assert payload["meta"]["engines"]["sast"]["status"] == core.ENGINE_OK
 
 
 def test_live_in_target_operator_rule_runs_without_granting_coverage(
@@ -1904,6 +1903,9 @@ def test_unproven_filename_metadata_preserves_named_gap(output, monkeypatch):
     assert coverage["eligible_files"] == 0
     assert coverage["uncovered"] == {"python"}
     assert "SAST: NO COVERAGE (python)" in engine_sast.coverage_detail(coverage)
+    assert "engine-path query" in coverage["metadata_error"]
+    with pytest.raises(engine_sast.RulesetEligibilityError, match="engine-path query"):
+        engine_sast.count_code_files(["app.py"], praetor.BUNDLED_SEMGREP)
 
 
 def test_live_filename_metadata_matches_pinned_engine(tmp_path, monkeypatch):
@@ -1935,3 +1937,4 @@ def test_filename_metadata_probe_failure_grants_no_eligibility(failure, monkeypa
     assert coverage["eligible_files"] == 0
     assert coverage["covered"] == set()
     assert "SAST: NO COVERAGE (python)" in engine_sast.coverage_detail(coverage)
+    assert "extension-list query" in coverage["metadata_error"]

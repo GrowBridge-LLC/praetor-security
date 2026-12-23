@@ -1,0 +1,499 @@
+"""What the scanned tree must not get from the SAST engine: a script that is not scanned
+and not named, findings of other files lost by its scripts, a trusted status after a
+failed query, coverage from a rule file that it can choose, or a scan time that it chooses."""
+
+import errno
+import json
+import os
+import stat
+import subprocess
+import types
+
+import pytest
+
+import core
+import engine_sast
+import praetor
+
+RULE = "praetor-py-eval-exec"
+DUMP = ('config = Valid { rules =\n  [{ Rule.id = ("r", _);\n'
+        "  target_selector = (Some [%s]);\n"
+        "  target_analyzer = x; paths = None; }];\n  invalid_rules = [];\n}\n")
+EXTENSIONS = ("Language to supported file extension mappings:\n"
+              "python->.py\njs->.js\nts->.ts\nbash->.sh\nruby->.rb\nhtml->.html\n")
+QUERIES = {"engine-path query": "--dump-engine-path", "extension-list query": "-dump_extensions"}
+UNPROVEN = "#!/opt/venv/bin/python3.11"
+
+
+@pytest.fixture
+def semgrep(tmp_path, monkeypatch):
+    """A fake semgrep behind `core.run_tool`, and a fake clock. The rest is real.
+
+    Like the real one it walks one folder and takes the parser from the suffix: `x()` is
+    a finding of RULE in a `.py` file and of "shell-rule" in a `.sh` file. `answer(cmd)`
+    may replace an answer; each process takes `seconds(cmd)` of the clock, up to its
+    timeout. `copies` holds what the scans of the copies saw.
+    """
+    state = types.SimpleNamespace(
+        target=tmp_path / "target", clock=100.0, started=[], copies=[], opens_all=False,
+        seconds=lambda cmd: 0.0, answer=lambda cmd: None)
+    state.target.mkdir()
+    monkeypatch.setattr(engine_sast, "_monotonic", lambda: state.clock)
+    monkeypatch.setattr(core.ToolFinder, "find", lambda self, name: (
+        "/trusted/semgrep" if name == "semgrep" else None))
+
+    def scan(cmd):
+        named = [part for before, part in zip(cmd, cmd[1:])
+                 if os.path.isabs(part) and before != "--config"]
+        assert named == [cmd[-1]], "only the folder is named to semgrep"
+        folder, files = cmd[-1], [cmd[-1]]
+        if os.path.isdir(folder):
+            files = sorted(os.path.join(at, name) for at, _, names in os.walk(folder)
+                           for name in names)
+            files = [path for path in files if stat.S_ISREG(os.lstat(path).st_mode)]
+        target = folder.startswith(str(state.target))
+        if not target:
+            state.copies.append({name: os.stat(name).st_mode for name in files})
+        opened, found = [], []
+        for path in files:
+            suffix = os.path.splitext(path)[1]
+            known = "->" + suffix in EXTENSIONS and suffix
+            if known or (target and state.opens_all):
+                opened.append(path)
+            rule = {".py": RULE, ".sh": "shell-rule"}.get(suffix)
+            for number, line in enumerate(open(path, encoding="utf-8"), 1):
+                if rule and line == "x()\n":
+                    found.append({"path": path, "check_id": rule, "start": {"line": number},
+                                  "extra": {"severity": "ERROR", "message": "fixture"}})
+        return json.dumps({"results": found, "errors": [], "paths": {"scanned": opened}})
+
+    def run_tool(cmd, *, timeout, tools=None, env=None):
+        assert timeout > 0 and tools is not None, cmd
+        state.started.append((cmd, timeout))
+        took = state.seconds(cmd)
+        state.clock += min(took, timeout)
+        if took > timeout:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        answer = state.answer(cmd)
+        if answer is None:
+            answer = ("/trusted/semgrep-core\n" if "--dump-engine-path" in cmd
+                      else EXTENSIONS if "-dump_extensions" in cmd
+                      else DUMP % "Python; Javascript; Typescript" if "dump-config" in cmd
+                      else scan(cmd) if "--json" in cmd else "1.177.0\n")
+        code, output = answer if isinstance(answer, tuple) else (0, answer)
+        return subprocess.CompletedProcess(cmd, code, output, "")
+
+    def of_copies(cmd):
+        return "--json" in cmd and not cmd[-1].startswith(str(state.target))
+
+    monkeypatch.setattr(core, "run_tool", run_tool)
+    state.real_scan, state.of_copies = scan, of_copies
+    state.scans = lambda: [cmd for cmd, _ in state.started if "--json" in cmd]
+    return state
+
+
+def _write(semgrep, **files):
+    """`name__suffix=line` writes name.suffix with that `#!` line, and `x()` on line 2."""
+    for name, line in files.items():
+        path = semgrep.target / name.replace("__", ".").replace("_", "-")
+        path.write_text(f"{line}\nx()\n", encoding="utf-8")
+
+
+def _praetor(semgrep, capsys, *extra, target=None):
+    rc = praetor.main([str(target or semgrep.target), "--format", "json", "--quiet",
+                       "--no-registry", "--engines", "sast", "--fail-on", "HIGH", *extra])
+    report = json.loads(capsys.readouterr().out)
+    active = [(f["file"], f["rule_id"]) for f in report["findings"]]
+    return rc, active, report["meta"]["engines"]["sast"], report
+
+
+# -- every script is scanned for the language of its `#!` line -----------------
+
+@pytest.mark.parametrize("name", [
+    "pre-commit",           # no suffix, and a name that the walker lists
+    "deploy.js", "deploy.sh", "deploy.rb", "run.html",  # a suffix of another language
+    "notes.md", "run.tool", "run",  # a name that no list of source files has
+])
+@pytest.mark.parametrize("line", [
+    UNPROVEN, "#!/usr/bin/env python3", "#!/usr/bin/env -S -u node python3",
+    "#!/usr/bin/env -S -C node python3", "#!/usr/bin/env -S --unset node python3",
+    "#!/usr/bin/env -S -u node -- python3", "#!/usr/bin/env -u node python3",
+    "#!/usr/bin/env A=node python3", "#!/usr/bin/python3\r",
+])
+def test_a_script_is_scanned_whatever_its_suffix_and_proof(semgrep, capsys, name, line):
+    (semgrep.target / name).write_text(line + "\nx()\n", encoding="utf-8", newline="")
+    rc, findings, sast, report = _praetor(semgrep, capsys)
+    assert (name, RULE) in findings, sast
+    assert report["filtered"] == [] and rc == 1
+
+
+def test_a_generic_rule_that_opens_a_script_does_not_prove_its_scan(semgrep, capsys):
+    """`paths.scanned` also holds what only a regex rule opened."""
+    semgrep.opens_all = True
+    _write(semgrep, tool__html="#!/usr/bin/python3.11")
+    semgrep.answer = lambda cmd: (json.dumps(
+        {"results": [], "errors": [], "paths": {"scanned": []}}) if semgrep.of_copies(cmd) else None)
+    rc, _, sast, _ = _praetor(semgrep, capsys)
+    assert sast["status"] == core.ENGINE_ERROR and rc == 3, sast
+    assert "1 file(s) not scanned as python: tool.html (semgrep did not open it)" in sast["detail"]
+    semgrep.answer = lambda cmd: None
+    rc, findings, sast, _ = _praetor(semgrep, capsys)
+    assert ("tool.html", RULE) in findings and rc == 1 and sast["status"] == core.ENGINE_OK, sast
+
+
+def test_a_mention_is_no_coverage_and_without_a_rule_it_is_a_gap(semgrep, capsys):
+    _write(semgrep, pre_commit=UNPROVEN)
+    _, _, sast, _ = _praetor(semgrep, capsys)
+    assert sast["status"] == core.ENGINE_NO_COVERAGE and "python covered" not in sast["detail"]
+    (semgrep.target / "pre-commit").unlink()  # Its name is a gap of its own.
+    _write(semgrep, deploy__js="#!/opt/x/bin/bash")
+    _, _, sast, _ = _praetor(semgrep, capsys)
+    assert "NO COVERAGE (shell)" in sast["detail"] and "javascript covered" in sast["detail"]
+    coverage = engine_sast.language_coverage(
+        ["deploy.js"], praetor.BUNDLED_SEMGREP, target=str(semgrep.target))
+    assert coverage["uncovered"] == {"shell"} and coverage["scripts"] == {}
+
+
+def test_a_file_that_is_no_script_costs_no_second_scan(semgrep, capsys):
+    _write(semgrep, lib__rs='#![doc = "python"]', notes__md="text about #!/usr/bin/python3",
+           app__py="#!/usr/bin/env python3", x__pl="#!/usr/bin/perl -w")
+    rc, findings, _, _ = _praetor(semgrep, capsys)
+    assert findings == [("app.py", RULE)] and rc == 1
+    assert len(semgrep.scans()) == 1
+
+
+def test_one_clean_file_as_the_target_is_a_clean_scan(semgrep, capsys, monkeypatch):
+    """Its name counts from the current directory in one place and from itself in another."""
+    app = semgrep.target / "app.py"
+    app.write_text("y()\n", encoding="utf-8")
+    monkeypatch.chdir(semgrep.target.parent)
+    rc, findings, sast, _ = _praetor(semgrep, capsys, target=app)
+    assert (rc, findings, sast["status"]) == (0, [], core.ENGINE_OK), sast
+    script = semgrep.target / "run.tool"
+    script.write_text(UNPROVEN + "\nx()\n", encoding="utf-8")
+    rc, findings, _, _ = _praetor(semgrep, capsys, target=script)
+    assert (rc, findings) == (1, [("run.tool", RULE)])
+
+
+@pytest.mark.parametrize("line,language", [
+    # Proven. The kernel drops spaces and tabs at the end of the line.
+    (b"#!/usr/bin/python3.11\n", "python"), (b"#!/usr/bin/env python3\n", "python"),
+    (b"#!/usr/bin/env -S python3 -u\n", "python"), (b"#!/usr/bin/env python3.12\n", "python"),
+    (b"#! /bin/sh\n", "shell"), (b"#!/bin/bash -eu\n", "shell"), (b"#!/bin/sh \t\n", "shell"),
+    (b"#!/usr/bin/python3 -I\n", "python"), (b"#!/usr/bin/node --harmony\n", "javascript"),
+    # An option of `env`, or the operand of one.
+    (b"#!/usr/bin/env -S -u node python3\n", None), (b"#!/usr/bin/env -u node python3\n", None),
+    (b"#!/usr/bin/env A=node python3\n", None),
+    # A program that starts another one, or that is not known.
+    (b"#!/usr/bin/busybox sh\n", None), (b"#!/usr/bin/sudo python3\n", None),
+    (b"#!/usr/bin/nice python3\n", None), (b"#!/usr/bin/env sudo python3\n", None),
+    (b"#!/usr/bin/env\n", None), (b"#!/usr/bin/env -S\n", None),
+    (b"#!/usr/bin/env -S -S node\n", None), (b"#!/usr/bin/env -Snode\n", None),
+    # A program from a place that the tree can fill.
+    (b"#!node\n", None), (b"#!./node\n", None), (b"#!/usr/bin/../../tmp/node\n", None),
+    (b"#!/tmp/env node\n", None), (b"#!/usr/bin/env ./node\n", None),
+    # An operand or an option that names other code.
+    (b"#!/bin/sh wrapper\n", None), (b"#!/usr/bin/env -S sh wrapper\n", None),
+    (b"#!/usr/bin/ruby -rwrapper\n", None), (b"#!/usr/bin/python3 -mwrapper\n", None),
+    (b"#!/usr/bin/node --require=./wrapper\n", None),
+    (b"#!/usr/bin/env -S node --require -x\n", None),
+    # Bytes that make the name another one, or that the kernel does not read.
+    (b"#!/usr/bin/python3\r\n", None), (b"#!/usr/bin/python3\x00\n", None),
+    (b"#!/usr/bin/env node\x0bpython3\n", None), (b"\xef\xbb\xbf#!/usr/bin/python3\n", None),
+    (b"#!/usr/bin/python3\xc2\xa0\n", None), (b"#!/usr/bin/python3", None),
+    (b"#!" + b" " * 300 + b"/usr/bin/python3\n", None),
+    (b'#!/usr/bin/env "python3"\n', None), (b"#!/usr/bin/env -S python3\\\n", None),
+    (b"#!/usr/bin/env $PY\n", None), (b"#!/usr/bin/env -S ${X}node\n", None),
+    (b"#!\n", None), (b"", None),
+])
+def test_an_unproven_shebang_is_unknown(line, language):
+    assert engine_sast._proven_interpreter(line) == language
+
+
+# -- a failed metadata query --------------------------------------------------
+
+@pytest.mark.parametrize("query,failure", [
+    *[(query, failure) for query in QUERIES
+      for failure in ("exit-2", "timeout", "unparseable", "empty-list")],
+    # The list has every language with pinned rules, each once, with a suffix.
+    ("extension-list query", "other-spelling"), ("extension-list query", "twice"),
+    ("extension-list query", "one-missing"),
+])
+def test_a_failed_metadata_query_is_an_error_that_keeps_the_findings(
+        semgrep, capsys, query, failure):
+    _write(semgrep, app__py="# text")
+    asked = QUERIES[query]
+    if failure == "timeout":
+        semgrep.seconds = lambda cmd: 60.0 if asked in cmd else 0.0
+    else:
+        # Exit 2 beside a good answer: the exit code alone must be enough.
+        good = "/trusted/semgrep-core\n" if query == "engine-path query" else EXTENSIONS
+        said = {"exit-2": (2, good), "unparseable": (0, "a new format\n"),
+                "empty-list": (0, EXTENSIONS.splitlines(True)[0]),
+                "other-spelling": (0, EXTENSIONS.replace("python->", "Python->")),
+                "twice": (0, EXTENSIONS + "python->.pyw\n"),
+                "one-missing": (0, EXTENSIONS.replace("ts->.ts\n", ""))}[failure]
+        semgrep.answer = lambda cmd: said if asked in cmd else None
+    rc, findings, sast, _ = _praetor(semgrep, capsys)
+    assert sast["status"] == core.ENGINE_ERROR and query in sast["detail"], sast
+    assert ("app.py", RULE) in findings and rc == 1
+
+
+# -- rule files that the target can choose ------------------------------------
+
+def _rules_folder(tmp_path, target, case):
+    folder, elsewhere = tmp_path / "rules", tmp_path / "elsewhere"
+    folder.mkdir()
+    elsewhere.mkdir()
+    (folder / "own.yaml").write_text("rules: []\n", encoding="ascii")
+    (elsewhere / "shared.yaml").write_text("rules: []\n", encoding="ascii")
+    (target / "owned.yaml").write_text("rules: []\n", encoding="ascii")
+    # Links of the target. They end outside it, where the target's author wants.
+    (target / "link.yaml").symlink_to("../elsewhere/shared.yaml")
+    (target / "linked").symlink_to(elsewhere, target_is_directory=True)
+    if case == "file":
+        (folder / "sub").mkdir()
+        (folder / "sub" / "x.yaml").symlink_to(target / "owned.yaml")
+    elif case == "folder":
+        (folder / "x").symlink_to(target, target_is_directory=True)
+    elif case == "file-behind-a-linked-folder":
+        (elsewhere / "x.yaml").symlink_to(target / "owned.yaml")
+        (folder / "x").symlink_to(elsewhere, target_is_directory=True)
+    elif case == "folder-above-the-target":
+        (folder / "x").symlink_to(tmp_path, target_is_directory=True)
+    elif case == "dead-link":
+        (folder / "x.yaml").symlink_to(tmp_path / "gone.yaml")
+    elif case == "through-a-link-of-the-target":
+        (folder / "x.yaml").symlink_to("../target/link.yaml")
+    elif case == "through-a-linked-parent-in-the-target":
+        (folder / "x.yaml").symlink_to(target / "linked" / "shared.yaml")
+    elif case == "second-hop":
+        (elsewhere / "hop.yaml").symlink_to(target / "link.yaml")
+        (folder / "x.yaml").symlink_to(elsewhere / "hop.yaml")
+    elif case == "outside":
+        (folder / "x.yaml").symlink_to(elsewhere / "shared.yaml")
+        (folder / "y").symlink_to("../elsewhere", target_is_directory=True)
+    return str(folder)
+
+
+@pytest.mark.parametrize("case,crosses", [
+    ("file", True), ("folder", True), ("file-behind-a-linked-folder", True),
+    ("folder-above-the-target", True), ("dead-link", True),
+    ("through-a-link-of-the-target", True), ("through-a-linked-parent-in-the-target", True),
+    ("second-hop", True), ("plain", False), ("outside", False),
+])
+def test_a_rules_folder_that_leads_into_the_target_is_not_trusted(tmp_path, case, crosses):
+    target = tmp_path / "target"
+    target.mkdir()
+    folder = _rules_folder(tmp_path, target, case)
+    crossing = engine_sast._config_crosses_target_trust_boundary
+    assert crossing(folder, str(target)) is crosses
+    # The same for one file as the config, and for a target that is reached by a link.
+    if os.path.lexists(os.path.join(folder, "x.yaml")) and case != "dead-link":
+        assert crossing(os.path.join(folder, "x.yaml"), str(target)) is crosses
+    (tmp_path / "alias").symlink_to(target, target_is_directory=True)
+    assert crossing(folder, str(tmp_path / "alias")) is crosses
+
+
+@pytest.mark.parametrize("config,crosses", [
+    ("target/link.yaml", True), ("target/linked/shared.yaml", True), ("target/linked", True),
+    ("target/owned.yaml", True), (".", True), ("elsewhere/shared.yaml", False),
+])
+def test_no_step_of_the_path_may_lie_in_the_target(tmp_path, config, crosses):
+    target = tmp_path / "target"
+    target.mkdir()
+    _rules_folder(tmp_path, target, "plain")
+    crossing = engine_sast._config_crosses_target_trust_boundary
+    assert crossing(str(tmp_path / config), str(target)) is crosses
+    assert crossing(str(tmp_path / config), os.path.abspath(os.sep)), "all lies in the root"
+
+
+def test_a_rules_folder_that_cannot_be_walked_to_the_end_is_not_trusted(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.mkdir()
+    folder = _rules_folder(tmp_path, target, "plain")
+    with monkeypatch.context() as patched:
+        patched.setattr(engine_sast, "_CONFIG_WALK_BOUND", 1)
+        assert engine_sast._config_crosses_target_trust_boundary(folder, str(target))
+
+    def refuse(path):
+        raise PermissionError(path)
+
+    monkeypatch.setattr(os, "scandir", refuse)
+    assert engine_sast._config_crosses_target_trust_boundary(folder, str(target))
+
+
+@pytest.mark.parametrize("case,status", [
+    ("file", core.ENGINE_NO_COVERAGE), ("through-a-link-of-the-target", core.ENGINE_NO_COVERAGE),
+    ("plain", core.ENGINE_OK)])
+def test_a_linked_rule_file_runs_and_gives_no_coverage(
+        semgrep, tmp_path, capsys, case, status):
+    _write(semgrep, build__sh="# text")
+    folder = _rules_folder(tmp_path, semgrep.target, case)
+    semgrep.answer = lambda cmd: DUMP % "Bash" if cmd[-2:] == ["dump-config", folder] else None
+    rc, findings, sast, _ = _praetor(semgrep, capsys, "--semgrep-config", folder)
+    assert ("build.sh", "shell-rule") in findings and rc == 1
+    assert folder in semgrep.scans()[0], "the rules must still run"
+    assert sast["status"] == status, sast
+
+
+# -- what scripts can cost, and what they cannot take away ---------------------
+
+def test_any_number_of_scripts_costs_one_scan_for_each_language(semgrep, capsys):
+    _write(semgrep, app__py="# text")
+    counts = []
+    for number in (1, 40):
+        for index in range(number):
+            for kind, line in (("a", UNPROVEN), ("b", "#!/usr/bin/env node")):
+                folder = semgrep.target / f"{kind}{index}"
+                folder.mkdir(exist_ok=True)
+                (folder / "pre-commit").write_text(line + "\nx()\n", encoding="utf-8")
+        semgrep.started.clear()
+        semgrep.copies.clear()
+        rc, findings, sast, _ = _praetor(semgrep, capsys)
+        assert rc == 1 and sast["status"] == core.ENGINE_OK, sast
+        assert ("app.py", RULE) in findings and ("a0/pre-commit", RULE) in findings
+        assert len(findings) == number + 1, "each finding belongs to the file with that text"
+        assert sorted(map(len, semgrep.copies)) == [number, number]
+        counts.append(([len(cmd) for cmd, _ in semgrep.started]))
+    assert counts[0] == counts[1], "the target chose the number of processes or arguments"
+    assert semgrep.scans()[0][-1] == str(semgrep.target) and len(semgrep.scans()) == 3
+
+
+def test_a_copy_is_private_data_that_is_removed(semgrep, capsys):
+    script = semgrep.target / "run.tool"
+    script.write_text(UNPROVEN + "\nx()\n", encoding="utf-8")
+    script.chmod(0o755)
+    _praetor(semgrep, capsys)
+    (copy, mode), = semgrep.copies[0].items()
+    assert copy.endswith(".py") and not mode & 0o111, "nothing in a copy may be run"
+    assert not copy.startswith(str(semgrep.target)) and not os.path.exists(os.path.dirname(copy))
+
+
+@pytest.mark.parametrize("vulnerable", [True, False])
+@pytest.mark.parametrize("failure", ["timeout", "no-time", "exit-2", "unparseable",
+                                     "other-shape", "crash", "no-place"])
+def test_scripts_that_fail_take_no_finding_of_another_file(
+        semgrep, capsys, monkeypatch, failure, vulnerable):
+    if vulnerable:
+        _write(semgrep, app__py="# text")
+    for index in range(7):
+        (semgrep.target / f"run{index}.tool").write_text(UNPROVEN + "\ny()\n", encoding="utf-8")
+    if failure == "timeout":
+        semgrep.seconds = lambda cmd: 9999.0 if semgrep.of_copies(cmd) else 1.0
+    elif failure == "no-time":  # The scan of the target takes all that is left.
+        semgrep.seconds = lambda cmd: 900.0 - (semgrep.clock - 100.0) if "--json" in cmd else 1.0
+    elif failure == "no-place":
+        def refuse(self):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        monkeypatch.setattr(core.ToolFinder, "workdir", refuse)
+    else:
+        def answer(cmd):
+            if not semgrep.of_copies(cmd):
+                return None
+            if failure == "crash":
+                raise OSError("Argument list too long")
+            return {"exit-2": (2, semgrep.real_scan(cmd)), "unparseable": "not JSON",
+                    "other-shape": "[1]"}[failure]
+        semgrep.answer = answer
+    rc, findings, sast, _ = _praetor(semgrep, capsys)
+    assert findings == [("app.py", RULE)] * vulnerable
+    assert sast["status"] == core.ENGINE_ERROR and rc == (1 if vulnerable else 3), sast
+    assert "7 file(s) not scanned as python: run0.tool (" in sast["detail"], sast
+    assert "and 2 more" in sast["detail"] and "run5.tool" not in sast["detail"], sast
+
+
+def test_a_file_that_is_not_copied_is_named_and_the_others_are_scanned(
+        semgrep, tmp_path, monkeypatch):
+    names = ["large", "link", "pipe", "gone", "secret", "good"]
+    large, link, pipe, gone, secret, good = (semgrep.target / name for name in names)
+    for path in (large, secret, good):
+        path.write_text(UNPROVEN + "\nx()\n", encoding="utf-8")
+    with open(large, "a", encoding="utf-8") as fh:
+        fh.write("#" * engine_sast._MAX_TARGET_BYTES)
+    link.symlink_to(good)
+    os.mkfifo(pipe)
+    real_open = os.open
+
+    def deny(path, *args, **kwargs):
+        if path == str(secret):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny)
+    result = engine_sast.run(
+        str(semgrep.target), praetor.BUNDLED_SEMGREP, use_registry=False,
+        scripts={"python": [(str(semgrep.target / name), ".py") for name in names]})
+    assert [(f.file, f.line) for f in result["findings"]] == [("good", 2)]
+    assert result["status"] == core.ENGINE_ERROR
+    assert ("5 file(s) not scanned as python: gone (No such file or directory), large (too large), "
+            "link (not a regular file), pipe (not a regular file), "
+            "secret (Permission denied)") in result["detail"], result
+
+
+@pytest.mark.parametrize("name", ["pre-commit", "run.tool"])
+@pytest.mark.parametrize("why", ["too large", "unreadable"])
+def test_a_script_that_cannot_be_scanned_blocks_the_gate(
+        semgrep, capsys, monkeypatch, name, why):
+    """From the walk on: the text walker drops both kinds with a note that blocks nothing."""
+    path = semgrep.target / name
+    path.write_text(UNPROVEN + "\n" + "#" * 3_000_001, encoding="utf-8")
+    if why == "unreadable":
+        real_open = os.open
+
+        def deny(at, *args, **kwargs):
+            if at == str(path):
+                raise PermissionError(errno.EACCES, "Permission denied", at)
+            return real_open(at, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", deny)
+    rc, _, sast, _ = _praetor(semgrep, capsys)
+    assert sast["status"] == core.ENGINE_ERROR and rc == 3, sast
+    assert "1 file(s) not scanned as " in sast["detail"] and name in sast["detail"], sast
+
+
+def test_the_copies_have_a_total_limit(semgrep, capsys, monkeypatch):
+    """A sparse file takes no room in the tree, and its copy does."""
+    monkeypatch.setattr(engine_sast, "_COPY_BOUND", 50)
+    _write(semgrep, a__tool=UNPROVEN, b__tool=UNPROVEN)
+    rc, findings, sast, _ = _praetor(semgrep, capsys)
+    assert findings == [("a.tool", RULE)] and rc == 1
+    assert "1 file(s) not scanned as python: b.tool" in sast["detail"], sast
+
+
+@pytest.mark.parametrize("vulnerable,rc", [(True, 1), (False, 3)])
+def test_exit_2_is_an_error_beside_complete_json(semgrep, capsys, vulnerable, rc):
+    (semgrep.target / "app.py").write_text("x()\n" if vulnerable else "y()\n", encoding="utf-8")
+    semgrep.answer = lambda cmd: (2, semgrep.real_scan(cmd)) if "--json" in cmd else None
+    got, findings, sast, _ = _praetor(semgrep, capsys)
+    assert sast["status"] == core.ENGINE_ERROR and "exit 2" in sast["detail"], sast
+    assert findings == [("app.py", RULE)] * vulnerable and got == rc
+
+
+def test_all_sast_processes_share_one_time_budget(semgrep, capsys):
+    _write(semgrep, app__py="# text", a__tool=UNPROVEN)
+    semgrep.seconds = lambda cmd: 3.0
+    rc, findings, sast, _ = _praetor(semgrep, capsys, "--semgrep-timeout", "20")
+    # 5 processes for coverage and probe, then the scan. The scan of the copies has 2 s.
+    assert [timeout for _, timeout in semgrep.started][-2:] == [5.0, 2.0], semgrep.started
+    assert semgrep.clock == 120.0 and all(timeout <= 20 for _, timeout in semgrep.started)
+    assert findings == [("app.py", RULE)] and rc == 1
+    assert "not scanned as python: a.tool (semgrep timed out)" in sast["detail"], sast
+
+
+@pytest.mark.parametrize("budget", range(1, 18, 2))
+def test_a_budget_that_ends_early_is_an_error_that_says_so(semgrep, capsys, budget):
+    """Wherever it ends: probe, metadata, rule resolution, second probe, scan."""
+    _write(semgrep, app__py="# text")
+    semgrep.seconds = lambda cmd: 3.0
+    rc, _, sast, _ = _praetor(semgrep, capsys, "--semgrep-timeout", str(budget))
+    assert semgrep.clock <= 100.0 + budget, semgrep.started
+    assert sast["status"] == core.ENGINE_ERROR and rc == 3, sast
+    assert "not scanned" in sast["detail"], sast
+
+
+def test_a_budget_that_is_enough_is_no_error(semgrep, capsys):
+    (semgrep.target / "app.py").write_text("y()\n", encoding="utf-8")
+    semgrep.seconds = lambda cmd: 3.0
+    rc, _, sast, _ = _praetor(semgrep, capsys, "--semgrep-timeout", "18")
+    assert (semgrep.clock, sast["status"], rc) == (118.0, core.ENGINE_OK, 0), sast

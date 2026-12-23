@@ -56,12 +56,25 @@ def _fake_semgrep_env(tmp_path):
     bindir = tmp_path.with_name(tmp_path.name + "-tools")
     bindir.mkdir()
     semgrep = bindir / "semgrep"
+    core = bindir / "semgrep-core"
+    core.write_text(
+        "#!/usr/bin/python3\n"
+        "print('Language to supported file extension mappings:')\n"
+        "print('python->.py')\n"
+        "print('js->.js')\n"
+        "print('ts->.ts')\n"
+        "print('bash->.sh')\n",
+        encoding="utf-8",
+    )
+    core.chmod(0o755)
     semgrep.write_text(
         "#!/usr/bin/python3\n"
         "import json, os, sys\n"
         "args = sys.argv[1:]\n"
         "if '--version' in args:\n"
         "    print('1.177.0')\n"
+        "elif '--dump-engine-path' in args:\n"
+        "    print(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'semgrep-core'))\n"
         "elif args[:2] == ['show', 'dump-config']:\n"
         "    print('config = Valid { rules =\\n  [{ Rule.id = (\\\"python\\\", _);')\n"
         "    print('severity = `Error; target_selector = (Some [Python]);')\n"

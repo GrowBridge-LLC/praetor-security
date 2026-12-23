@@ -1783,15 +1783,23 @@ def main(argv=None):
             if args.semgrep_timeout > 0
             else engine_sast._SEMGREP_TIMEOUT
         )
+        # By content and not by name, and of every size: one that is too large for the
+        # scan must be named, not dropped here.
+        scripts = core.walk_files(
+            target, skip_dirs=scan_skip_dirs, max_bytes=sys.maxsize,
+            extra_excludes=args.exclude, mode="script")
+        sast_deadline = engine_sast._monotonic() + sast_timeout
         try:
             coverage = engine_sast.language_coverage(
                 scan_files, BUNDLED_SEMGREP,
+                scripts=scripts,
                 target=target,
                 extra_configs=args.semgrep_config,
                 use_registry=not args.no_registry,
                 prefer=args.semgrep_runtime,
                 wsl_distro=args.wsl_distro,
                 timeout=sast_timeout,
+                deadline=sast_deadline,
             )
         except engine_sast.RulesetRuntimeUnavailable as e:
             coverage = None
@@ -1824,10 +1832,9 @@ def main(argv=None):
                     excludes=args.exclude,
                     enumerated_code_files=coverage.get(
                         "expected_files", coverage["eligible_files"]),
-                    shebang_targets=coverage.get("shebang_targets", ()),
-                    shebang_languages=coverage.get("shebang_languages", {}),
-                    additional_languages=coverage.get("additional_languages", {}),
                     eligible_paths=coverage.get("eligible_paths", ()),
+                    scripts=coverage.get("scripts"),
+                    unread=coverage.get("unread", ()),
                     # The SAME skip set the walker used. Passing it rather than
                     # letting the engine re-read the constant is what keeps the two
                     # components agreeing about scope under --no-default-skips.
@@ -1836,13 +1843,18 @@ def main(argv=None):
                     # Coverage resolution and the scan share this one effective
                     # operator budget (CLI override, environment, or default).
                     timeout=sast_timeout,
+                    deadline=sast_deadline,
                 )
                 all_findings.extend(res["findings"])
                 semgrep_version = res.get("version") or semgrep_version
                 detail = f"{res['detail']} ({len(res['findings'])} finding(s)) via {res['runtime']}"
                 if coverage_evidence:
                     detail = f"{detail}; {coverage_evidence}"
-                if only_uncovered and res["status"] == core.ENGINE_OK:
+                if coverage.get("metadata_error"):
+                    # Which files semgrep takes is not known, so a gap named from
+                    # that is no measurement. The findings above stay.
+                    engine_meta["sast"] = {"status": core.ENGINE_ERROR, "detail": detail}
+                elif only_uncovered and res["status"] == core.ENGINE_OK:
                     # Generic or path-filtered optional rules may add findings,
                     # but cannot establish language coverage. Keep the named gap.
                     engine_meta["sast"] = {

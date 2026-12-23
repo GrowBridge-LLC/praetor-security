@@ -36,6 +36,8 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   For a single-file target, the directory of that file counts as the target.
 - **A rule file inside the target does not count as coverage.** A `--semgrep-config`
   path in the target runs, and its findings count, but the coverage line ignores it.
+  The same applies if any link or folder on the way to a rule file lies in the target,
+  also when it leads out again. A hard link or a mount of a target file is not recognised.
 - **The operator's own settings are trusted.** The tools run in an empty temporary
   directory, with PATH and PYTHONPATH entries that lead into the target removed.
   These are NOT checked: other variables that name code by an absolute path in the
@@ -67,6 +69,12 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   Offline mode (`--no-registry`) runs only the bundled baseline - fewer rules.
 - Some registry rules are Semgrep-Pro-gated; unauthenticated runs may have reduced
   depth for those specific rules.
+- **A script is scanned for the languages that its first line names, and for its suffix.**
+  A shell script that starts Python on its own text (`exec python3 "$0"`) is shell only,
+  and an interpreter that PRAETOR does not know (`deno`, `uv`) names no language. A
+  symbolic link in the target is not followed, so a script outside it is not scanned.
+- **A second scan reads a copy with another name.** A rule with a path filter does not
+  see the real path of a script that its suffix hides.
 
 ### sca
 - Sees only **declared dependencies in supported lockfiles/manifests**, checked

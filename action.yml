@@ -75,7 +75,8 @@ inputs:
       The flag needs a PRAETOR release that has it (the first release after
       1.2.0), or praetor-version: "" with a praetor-ref at or after this
       commit. With the default 1.2.0 pin, markers are ALWAYS honoured whatever
-      this input says, and setting it to "true" makes the run fail with an
+      this input says, except dangerous-permission-flag in Markdown, which
+      stays active, and setting it to "true" makes the run fail with an
       unrecognized argument.
     required: false
     default: "false"

@@ -213,7 +213,8 @@ repository should add `--honor-inline-ignores` to `args:`. A 5.1 consumer that
 ignores unknown `meta` keys keeps working.
 
 The published 1.2.0 reports 5.1. It has no `meta.inline_ignores` and no
-`--honor-inline-ignores`, and it always honours these markers.
+`--honor-inline-ignores`, and it always honours these markers, except
+`dangerous-permission-flag` in Markdown, which stays active.
 
 ### schema_version 5.1 — which Semgrep established the SAST result
 

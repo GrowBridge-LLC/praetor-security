@@ -28,23 +28,44 @@ Where the two lines met, the stricter behaviour of each one is kept:
   with a filtered environment. The published 1.2.0 starts them from a plain PATH
   search. If semgrep names an engine that lies inside the target, SAST is
   `unavailable` and the scan does not start.
-- A second parser run, for a file whose suffix and `#!` line name different languages,
-  looks for its tools with the rules of the real target and works on a copy in a
-  private directory outside it.
+- A file whose `#!` line names a language that its suffix does not show is scanned for
+  that language as well, whatever the suffix is: none, one of another language, or an
+  unknown one. This needs no proof of the interpreter: `#!/opt/venv/bin/python3.11` is
+  enough. Semgrep scans the folder first, as before the merge. Then all such files of
+  one language get one more scan, as copies in a private directory outside the target.
+  No file is named on a command line, so many scripts cannot stop a scan or take its time.
+- When such a file is not scanned (too large, unreadable, no time left, semgrep failed),
+  SAST is `error`, the detail gives the number and the first names, and the findings of
+  the other files stay.
 - For a single-file target, a rule file beside that file counts as part of the target.
   Its rules still run and their findings still count, but they do not establish
   coverage.
 - `--semgrep-config` with a URL, `auto`, `r2c` or a product name is never read as a
   file of the current directory when coverage is resolved. `~` is expanded to the
   operator's home directory.
-- When the file extensions that semgrep accepts cannot be read, a semgrep that opened
-  no file is still an `error`. 1.2.0 reported only the coverage gap.
-- A bundled rule for another language that matches a script without a known suffix is
-  in FILTERED with a reason. 1.2.0 left it out of the report.
 - `dangerous-permission-flag` in a Markdown file stays active also with
   `--honor-inline-ignores`; only the reviewed allowlist can filter it.
 - `schema_version` is `5.2`. The published 5.1 has `meta.semgrep_version` and not
   `meta.inline_ignores`, so the second key needs its own number.
+- A `#!` line never filters a finding. 1.2.0 reads `env -S -u node python3`, which runs
+  Python, as node, and leaves the bundled Python findings of that file out of the
+  report. The line counts as coverage only if it proves the interpreter: a program in a
+  system folder, or `env` with at most one `-S` and a name, and then at most one option.
+- When semgrep does not answer the query for its engine path or for its list of file
+  extensions, SAST is `error` and names the query. 1.2.0 reports `no-coverage`, which
+  `--fail-on` trusts, also when semgrep opened no file. The findings of the scan stay.
+  The same applies to a list without a language that has bundled rules, or with one twice.
+- When semgrep ends with exit code 2 or more, SAST is `error` also beside complete JSON.
+  The findings in it stay.
+- A scan of one clean file from another directory is `ok`. 1.2.0 reports the file as not
+  scanned.
+- A `--semgrep-config` establishes no coverage if any step on the way to a rule file lies
+  in the target: the path, a link, a linked parent folder or the file, also when a link
+  of the target leads out of it again. The same applies to each entry of a rules folder,
+  and when that cannot be decided (a dead link, an unreadable folder, more than 20,000
+  entries). The rules still run.
+- `--semgrep-timeout` is one budget for all SAST processes of a scan. When it ends, SAST
+  is `error`, the detail names what was not scanned, and the findings so far stay.
 
 ### Fixed — SECURITY: the scanned tree could supply code that the scan runs
 
@@ -183,7 +204,8 @@ author controls those comments, so keep the input off for untrusted pull
 requests. The flag needs a PRAETOR release that has it (the first release
 after 1.2.0), or `praetor-version: ""` with a `praetor-ref` at or after this
 commit. With the default 1.2.0 pin, markers are ALWAYS honoured whatever this
-input says, and setting it to `"true"` makes the run fail with an
+input says, except `dangerous-permission-flag` in Markdown, which stays
+active, and setting it to `"true"` makes the run fail with an
 unrecognized argument.
 
 ## 1.2.0 — SAST eligibility and coverage evidence ([release notes](references/RELEASE-NOTES-1.2.0.md))

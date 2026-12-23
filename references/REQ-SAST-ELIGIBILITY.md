@@ -23,7 +23,12 @@ a single file, the directory of that file is the target here. A config that
 cannot be resolved is an eligibility error that names the source and fails the
 scan closed. This applies equally to operator configs and enabled registry packs. A
 local config directory that contains or is an ancestor of the scanned target is
-also target-controlled and never counts. This is an authority boundary, not a
+also target-controlled and never counts. No step of the resolution may lie in the
+target: the given path, each link, each linked parent folder and the final file.
+This holds also when a link of the target leads out of it again, and for each entry
+of a config directory. A dead link, a loop, a folder that cannot be read and a
+directory of more than 20,000 entries are not proven and never count either. This
+is an authority boundary, not a
 scan exclusion: every explicitly supplied operator config still executes and
 its findings remain enforceable even when it cannot establish trusted coverage.
 In Docker mode, resolution and scanning bind each local config from the same
@@ -41,6 +46,10 @@ The resolved pinned source must account for every canonical language declared
 by the shipped pinned YAML. Any unrecognized resolved language token, or any
 declared language absent after resolution, is dump-format or language-ID drift
 and is an eligibility error. It must never collapse into `NO COVERAGE`.
+Neither may a failed query for the engine path or for the list of file
+extensions: the scan runs and its findings stay, and the status is an error that
+names the query. The list must hold every language that has pinned rules,
+each once and with at least one suffix; otherwise the query failed.
 Field-shaped rule-controlled text cannot supply eligibility facts: if the
 resolved dump contains ambiguous selector or paths fields, source resolution
 fails closed, including when a real field wraps and quoted text supplies the
@@ -80,10 +89,32 @@ nonblocking when another selected engine actually measured, and a mixed target
 remains measured when SAST ran for a covered language while naming another
 language's gap.
 
+The scan has two stages. Stage 1 is one Semgrep scan of the target, and it names no
+file of it. Stage 2 is for each file that needs a language `L` for which its suffix
+is not admitted by the list of file extensions. A file needs `L` when its `#!` line
+proves or only mentions `L`, or when its suffix is one of `L` in other letter case.
+All such files of one language are copied, never through a link, into a private
+directory outside the target, under generated names with a suffix that is admitted
+for `L`, and that directory gets one scan. Nothing in it is run, and each finding is
+reported for the original file and line. No finding of either stage is filtered
+because of a `#!` line. A mention alone is not coverage; without a rule for `L` it is
+a named gap.
+
+A file counts as scanned for `L` only when its suffix is admitted for `L` and stage 1
+opened it, or when stage 2 for `L` opened its copy. A path that a generic or regex
+rule opened proves nothing. When a file that needs `L` is not scanned (stage 2 failed
+or ended early, or the file is too large or cannot be read), the status is an error
+that gives the number of files and the first names. Findings of stage 1 stay active
+whatever stage 2 does. A Semgrep exit code of 2 or more is an error also beside
+valid output, and the findings in that output stay.
+
 Eligibility resolution and the Semgrep scan receive the same effective timeout:
 the explicit CLI override when present, otherwise `PRAETOR_SEMGREP_TIMEOUT`,
-otherwise the shipped default. All rule-source resolution subprocesses share
-that one total budget; each successive source receives only the remaining time.
+otherwise the shipped default. All SAST subprocesses of one scan share that one
+total budget: runtime probes, the filename-metadata queries, rule-source
+resolution, stage 1, and one stage 2 scan per language. Each one receives only the
+remaining time, and stage 1 is before stage 2. When the budget ends, the status is
+an error that names what was not scanned, and findings already returned stay.
 There is no second timeout policy. Resolution disables metrics and version
 checks just as the scan does, propagating that policy inside native, WSL, and
 Docker runtimes rather than relying only on the parent process environment.

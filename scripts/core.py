@@ -13,6 +13,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1033,6 +1034,34 @@ def model_candidate(name: str) -> bool:
     return ext in MODEL_EXTS
 
 
+def open_regular(path: str):
+    """Open a regular file to read its bytes. Raises OSError for everything else.
+
+    Never through a link, which can lead out of the tree, and never a pipe, which
+    waits for a writer. The flags hold if the file changes after the first check; a
+    system that does not have them has only that check.
+    """
+    if stat.S_ISREG(os.lstat(path).st_mode):
+        flags = (getattr(os, name, 0) for name in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"))
+        source = os.fdopen(os.open(path, os.O_RDONLY | sum(flags)), "rb")
+        if stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            return source
+        source.close()
+    raise OSError("not a regular file")
+
+
+def script_candidate(path: str) -> bool:
+    """Whether a file starts with `#!`, whatever its name is.
+
+    One that cannot be read counts: the caller must say that it was not scanned.
+    """
+    try:
+        with open_regular(path) as source:
+            return source.read(5).removeprefix(b"\xef\xbb\xbf").startswith(b"#!")
+    except OSError:
+        return os.path.isfile(path)
+
+
 def _binary_and_nul_in_sniff(path: str, sniff: int = 4096) -> tuple[bool, bool]:
     """
     Decide binary-vs-text on DECODED code points, not raw byte values. Valid
@@ -1185,7 +1214,8 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
     it changes the one function both call.
 
       1. WHICH CANDIDACY PREDICATE decides admission -- `scannable()` for
-         mode="text" (unchanged), `model_candidate()` for mode="model".
+         mode="text" (unchanged), `model_candidate()` for mode="model",
+         `script_candidate()` for mode="script" (it reads the first bytes).
       2. WHETHER THE BINARY/NUL SNIFF FIRES. A positive binary sniff is
          EXPECTED, not disqualifying, for a model file -- so mode="model"
          never calls `_binary_and_nul_in_sniff` at all: `contains_nul` is
@@ -1201,6 +1231,9 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
     fn = os.path.basename(rel)
     if mode == "model":
         if not model_candidate(fn):
+            return None
+    elif mode == "script":
+        if not script_candidate(ap):
             return None
     else:
         if not scannable(fn):
@@ -1247,7 +1280,7 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
             if len(stats["oversize_examples"]) < 20:
                 stats["oversize_examples"].append((rel, size))
         return None
-    if mode == "model":
+    if mode != "text":
         return ScanFile(ap, rel, size, False)
     binary, has_nul = _binary_and_nul_in_sniff(ap)
     if binary:
@@ -1387,6 +1420,8 @@ def walk_files(
                 if len(stats["unstattable_examples"]) < 20:
                     stats["unstattable_examples"].append((name, type(exc).__name__))
             return out
+        if mode == "script":
+            return [ScanFile(target, name, size)] if script_candidate(target) else out
         if mode == "model":
             # Mirrors the directory-walk branch of _consider_file: candidacy is
             # model_candidate(), not scannable(), and the binary sniff never
