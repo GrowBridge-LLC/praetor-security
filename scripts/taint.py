@@ -445,7 +445,7 @@ def is_provably_inert(source: str, lineno: int) -> bool:
     """
     try:
         tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False  # cannot analyse -> keep
 
     nodes = _string_nodes_on_line(tree, lineno)

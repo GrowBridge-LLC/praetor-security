@@ -239,7 +239,7 @@ def _docstring_start_lines(text: str) -> set:
         return set()
     try:
         tree = ast.parse(text)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return set()
     # Raw text first: a cheap file-wide case-sensitive test. Any hit drops
     # every docstring label. The visit then uses this same tree. An

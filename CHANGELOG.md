@@ -12,6 +12,14 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+### Fixed — one hostile Python file could stop the whole report
+
+Python's parser raises `MemoryError`, not `SyntaxError`, for a source that is
+nested too deeply. Three passes read a Python file without expecting that, so
+one such file in the scanned tree ended the command with exit 2 and no report.
+The file now counts as one that cannot be parsed: its findings stay, and the
+other files are scanned as usual.
+
 ### Fixed — a variable name could filter its own secret finding
 
 The filter for low-entropy assignments looked for `2.`, `1.` or `0.` anywhere in
