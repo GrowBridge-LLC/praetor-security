@@ -12,6 +12,218 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+## 2.0.0 — one main line ([release notes](references/RELEASE-NOTES-2.0.0.md))
+
+1.2.0 was cut from a branch that did not hold the changes below. 2.0.0 holds both: the
+1.2.0 content and everything in this section. The Python package, the GitHub Action and
+the Rust crates now carry one version number. The Rust port is still not wired into the
+CLI.
+
+**What breaks**
+
+- `nosec`, `nosemgrep`, `praetor:ignore` and `praetor-ignore` comments no longer filter
+  a finding. Pass `--honor-inline-ignores` to get that back, on a tree that you own.
+- Python 3.10 or later is needed. This is new for users of 1.1.1 and older.
+- More scans end with exit 3, because SAST is now `error` where the result was not
+  complete: semgrep ended with exit 2 or more, it did not answer a query about its file
+  types, a script was not scanned or could not be parsed, the time budget ended, or it
+  rejected `--disable-nosem`. A tool that lies inside the target is refused.
+- The snippet of a finding can change, and with it the fingerprint. A stored baseline can
+  then show an old finding as new. Make the baseline again after the upgrade.
+- `schema_version` is 5.2. It only adds a key.
+- An installed PRAETOR has its rules in `praetor_rules` beside its modules, and no longer
+  in `share/praetor/rules`.
+
+**What 1.2.0 cannot do**
+
+- With the default registry packs, SAST in 1.2.0 ends as `error` and runs no rule, not even
+  a bundled one. A gated scan then ends with exit 3, or with exit 1 for a finding of another
+  engine. Only `--no-registry` works there. 2.0.0 runs the packs and the bundled rules.
+
+**Fixed for security**
+
+- The scanned tree could supply code that the scan runs.
+- Part of a credential could print in a report, and the JSON report held a hash of it.
+- The scanned tree could hide a finding: with a comment, with a long line, with a quoted
+  word, with a variable name, or with a `#!` line.
+- One hostile Python file, or one file name, could stop the whole report.
+
+**Not covered**
+
+- PYTHONPATH is read before PRAETOR can check it.
+- What can still print is listed under "part of a credential could print" below.
+- A rule with a path filter does not see the real path of a script that its suffix hides.
+  The report names this gap.
+- There is no SCA backend that sends nothing.
+- `references/LIMITS.md` has the full list.
+
+### Changed — the released 1.2.0 content is now in the main line
+
+Where the two lines met, the stricter behaviour of each one is kept:
+
+- Every command that 1.2.0 added to find out what SAST covers (the config
+  resolution, the engine path and the list of file extensions) is started like every
+  other tool: by an absolute path from outside the target, in a new private directory,
+  with a filtered environment. The published 1.2.0 starts them from a plain PATH
+  search. If semgrep names an engine that lies inside the target, SAST is
+  `unavailable` and the scan does not start.
+- A file whose `#!` line names a language that its suffix does not show is scanned for
+  that language as well, whatever the suffix is: none, one of another language, or an
+  unknown one. This needs no proof of the interpreter: `#!/opt/venv/bin/python3.11` is
+  enough. Semgrep scans the folder first, as before the merge. Then all such files of
+  one language get one more scan, as copies in a private directory outside the target.
+  No file is named on a command line, so many scripts cannot stop a scan or take its time.
+- When such a file is not scanned (too large, unreadable, no time left, semgrep failed),
+  SAST is `error`, the detail gives the number and the first names, and the findings of
+  the other files stay. When semgrep reports that it cannot parse a script, SAST is
+  `partial-parse` or `error`, and both end a gated scan with exit 3. A Python zipapp,
+  which is a `#!` line and then zip data, can be such a file.
+- A `node` line on a `.ts` or `.tsx` file means TypeScript, so the file is not parsed as
+  JavaScript as well.
+- A file in `.git/hooks` is scanned as a copy too, whatever its suffix is. The scan of the
+  folder leaves out `.git`. Git never runs a `*.sample` file there, so none is scanned.
+- For a single-file target, a rule file beside that file counts as part of the target.
+  Its rules still run and their findings still count, but they do not establish
+  coverage.
+- `--semgrep-config` with a URL, `auto`, `r2c` or a product name is never read as a
+  file of the current directory when coverage is resolved. `~` is expanded to the
+  operator's home directory.
+- `dangerous-permission-flag` in a Markdown file stays active also with
+  `--honor-inline-ignores`; only the reviewed allowlist can filter it.
+- `schema_version` is `5.2`. The published 5.1 has `meta.semgrep_version` and not
+  `meta.inline_ignores`, so the second key needs its own number.
+- A `#!` line never filters a finding. 1.2.0 reads `env -S -u node python3`, which runs
+  Python, as node, and leaves the bundled Python findings of that file out of the
+  report. The line counts as coverage only if it proves the interpreter: a program in a
+  system folder, or `env` with at most one `-S` and a name, and then at most one option.
+- When semgrep does not answer the query for its engine path or for its list of file
+  extensions, SAST is `error` and names the query. 1.2.0 reports `no-coverage`, which
+  `--fail-on` trusts, also when semgrep opened no file. The findings of the scan stay.
+  The same applies to a list without a language that has bundled rules, or with one twice.
+- When semgrep ends with exit code 2 or more, SAST is `error` also beside complete JSON.
+  The findings in it stay.
+- A scan of one clean file from another directory is `ok`. 1.2.0 reports the file as not
+  scanned.
+- A `--semgrep-config` establishes no coverage if any step on the way to a rule file lies
+  in the target: the path, a link, a linked parent folder or the file, also when a link
+  of the target leads out of it again. The same applies to each entry of a rules folder,
+  and when that cannot be decided (a dead link, an unreadable folder, more than 20,000
+  entries). The rules still run.
+- `--semgrep-timeout` is one budget for all SAST processes of a scan. When it ends, SAST
+  is `error`, the detail names what was not scanned, and the findings so far stay. The
+  budget must also cover the version probes and the queries about rules and file types,
+  so raise a short value. With semgrep 1.177.0, the bundled rules and a folder with one
+  small file, about 9 seconds were needed on the test machine, where 3 were enough before
+  the merge. The number depends on the machine and its load. Registry packs need more.
+- In Docker the first command may have to pull the semgrep image. It gets all that is left
+  of the budget.
+- A rule with a path filter (`paths: include` or `exclude`) sees the name of the copy and
+  not the real path of a script. It can miss the script or report it wrongly. The detail
+  says for how many rules of which source and for how many files this is so, and ends with
+  the named gap `SAST: PATH FILTER GAP (<language>)`. The text report shows `[ran+GAP]`.
+  This holds for each source that semgrep runs, also for a rule file in the target, and
+  for rules in any language that opens the copy, regex and generic included. A source that
+  the target controls is not resolved. Its filters are named as not checked, whether it
+  has any or not. The same applies to a source that cannot be resolved. A rule with a path
+  filter does not count as coverage of these scripts. The gap alone does not make the
+  status untrusted, also when the filters leave out every copy of a language.
+- When each rule for a language has an `include` filter, or comes from a source that the
+  target controls or that cannot be resolved, its scripts get no second scan. The report
+  then says `NO COVERAGE (<language>)`. It does not name a filter as the reason.
+- Two files whose names differ only in case, such as `a.py` and `a.PY`, are two files,
+  except on Windows. Their findings on the same line were merged into one, for every
+  engine. For the same secret, `.env` and `env` were merged as well. The `dedup_key` changes
+  for a file with a capital letter in its path, and in the secrets engine for a path that
+  starts with a dot. The fingerprint does not.
+
+### Fixed — SAST ran no rule with the default registry packs
+
+1.2.0 asks semgrep for the rules of each source before the scan. It could not read the
+answer for `p/owasp-top-ten` and `p/security-audit`: it counted quotes and brackets, and
+semgrep prints compiled regexes and single characters with quotes and brackets that have
+no partner. One source that was not understood then stopped all of SAST. So a scan without
+`--no-registry` ended as `error` and had no SAST finding. The tests and the live check
+all used `--no-registry`.
+
+- The rules of the three default packs are now read. For each of their 812 rules, the
+  languages and the path filters were compared with the YAML of the pack: no difference.
+  A text inside a rule that looks like a part of the answer makes the source unresolved.
+- A registry pack or a `--semgrep-config` that cannot be resolved no longer stops the
+  scan, whatever the reason is. It still runs and its findings count. It grants no
+  coverage, the detail names it after `unresolved:`, and its path filters are named as not
+  checked. A fault in the bundled rules is still an error.
+- The questions about these sources get at most half of the time that is left when they
+  start. In a native or WSL run, each of the two questions about file types gets at most a
+  quarter of the time that is left, so a higher `--semgrep-timeout` gives them more.
+- The live check and the check of the built wheel now also run once with the packs.
+
+A default scan of one small file took about 13 seconds on the test machine, and 6 seconds
+without these questions. The largest process, semgrep itself, needed about 400 MB for the
+answer about `p/owasp-top-ten`, and 200 MB for the scan.
+
+### Fixed — the private part of a config URL was in the report
+
+The detail of the SAST engine names each `--semgrep-config`. For a URL with a signature or
+a password, that part went to every report and to the error stream, so into a CI log. The
+detail now shows such a URL without its query and fragment, and a URL with an `@` as the
+scheme only. A message of semgrep that can hold a part of it is not shown. The path of the
+URL is still shown, so do not put a secret there.
+
+### Fixed for security — `dedup_key` no longer holds a hash of a secret
+
+`dedup_key` in the JSON report was made with the value of the secret. Somebody with a report
+could test guesses of a weak password against it. The key now holds the place of the secret
+on its line and nothing of its value. A long random key could not be found in this way.
+**What to do:** if a report with a finding of a weak password left your hands, change that
+password. The `dedup_key` of a secret changes, except for a private key. The `fingerprint` is
+a hash of the snippet as it is shown, so of the masked text.
+
+### Fixed for security — a masked password shows nothing of itself
+
+A masked secret of 9 or more characters showed its first and last four characters and its
+length. Of a password with 9 characters, one was hidden. The end of a password such as
+`word!2026` printed too, because the pattern stopped at the `!`. Now each masked secret prints
+as eight stars, without its length. The snippet of a `secrets` finding ends at the first secret of
+its line. Nothing after that shows. No description names an entropy or a length that was
+measured from the value. It says "of low entropy" where that is the reason for the filter.
+
+The error text of semgrep, docker, pip-audit, osv-scanner and npm goes through the same mask.
+A line of it with more than 1000 characters is not shown.
+
+**What to do:** if a report with a finding of a password left your hands, change that password.
+**The `fingerprint` of such a finding changes once.** A baseline or a suppression that uses it
+must be made again. After that it does not depend on the value, so two assignments in one file
+that differ only in the value have the same fingerprint. They are still two findings. The
+fingerprint holds the place of the secret on its line, so a second secret on a known line is new.
+
+### Fixed for security — the password of a connection string, in any engine's finding
+
+The secrets engine masked the password of a connection string. An aisec or SAST finding on the
+same line printed it. Each engine now masks it where the text holds the whole string and has at
+most 1000 characters. The mask goes to the last `@` before a `/`, a quote or white space. The
+text of a finding, and with it its fingerprint, can change. Other reported secrets can still
+print in the finding of another engine: see "What can still print" below.
+
+### Fixed — an installed PRAETOR has one place for its rules
+
+The place of the bundled rules depended on the way of the install, and PRAETOR searched for
+it. After `pip install --user`, with the system Python of Debian or Ubuntu, and with
+`--target`, it did not find them. SAST was then `error`, and the scan ended with exit 3. With
+`--target` into a project that has a file `rules/semgrep-praetor.yaml`, it used that file as
+its own. The rules are now in the folder `praetor_rules` beside the modules, whatever the way
+of the install, and an installed PRAETOR looks nowhere else. `PRAETOR_RULES_DIR` still names
+another folder. The folder `share/praetor/rules` is gone. A copy of only `scripts` and `rules`,
+without `pyproject.toml`, needs that variable, or SAST is `error`.
+
+The check of the built wheel installs it in three ways, compares the rules, and needs a
+finding that was made with the rules of that install. It now runs on each pull request.
+
+### Fixed — a release without the bundled rules could be published
+
+The check of the built wheel accepted the engine status `error`, which is what missing
+rules give. It now compares each rule file and needs a finding of a bundled rule. A tag
+that is not the version in `pyproject.toml` stops the release as well.
+
 ### Changed — the Rust workspace states the same licence as the package
 
 `rust/Cargo.toml` still named the licence that PRAETOR used until 2026-09-04. It
@@ -20,21 +232,24 @@ the two. No Rust crate was published under the earlier field.
 
 ### Fixed — a file name could stop or forge the text report
 
-A finding in a file whose name is not valid UTF-8 ended the command with exit 2
-and no text report. A line break or an escape sequence in a name went to the
-terminal as it was, so a name could add a line to the report. The text report
-now shows control, invisible and invalid characters as escapes, such as
-`\x1b`. A line break in a value continues the entry behind a bar. The messages on
-the error stream do the same with a name or an engine detail. A console that
+A finding in a file whose name is not valid UTF-8 ended the command with an
+empty text report: with exit 1 from the installed command, and with exit 2 from
+`python scripts/praetor.py`. A line break or an escape sequence in a name went
+to the terminal as it was, so a name could add a line to the report. The text
+report now shows control, invisible and invalid characters as escapes, such as
+`\x1b`. A line break in a value continues the entry behind a bar. The messages
+on the error stream do the same with a name or an engine detail. A console that
 cannot show a character gets an escape for it. JSON and SARIF do not change.
 
 ### Fixed — one hostile Python file could stop the whole report
 
 Python's parser raises `MemoryError`, not `SyntaxError`, for a source that is
 nested too deeply. Three passes read a Python file without expecting that, so
-one such file in the scanned tree ended the command with exit 2 and no report.
-The file now counts as one that cannot be parsed: it gets no docstring or
-reachability suppression, and the other files are scanned as usual.
+one such file in the scanned tree ended the command with an empty report: with
+exit 1 from the installed command, and with exit 2 from `python
+scripts/praetor.py`. The file now counts as one that cannot be parsed: it gets
+no docstring or reachability suppression, and the other files are scanned as
+usual.
 
 ### Fixed — part of a credential could print in a report
 
@@ -54,29 +269,41 @@ line of 4000 characters.
 
 What changes for a reader of reports:
 
-- A snippet can show more or less of its line than before, because a mask can be
-  shorter or longer than its credential.
+- A snippet can show more or less of its line than before. The snippet of a `secrets`
+  finding ends at the first secret.
 - A finding whose snippet changes can get a new fingerprint.
 
 What can still print:
 
 - a file name, because it locates the finding;
 - a short encoded blob that a rule decoded, up to 80 characters of it;
-- a value that no pattern recognises, such as a key glued to other letters or to
-  a second key of the same kind;
+- **in the finding of an engine other than `secrets`: a secret that the secrets engine
+  reports**, such as a password after `password =`, a token, or a line of a private key. What
+  is masked there: provider keys, and the password of a connection string where the text is at
+  most 1000 characters and holds the whole string;
+- a password that also stands where a variable name stands, or once more on another line
+  where no pattern finds it;
+- in the finding of an engine other than `secrets`: the end of a connection-string password
+  that holds an `@` and after it a `/`, a quote or white space;
+- a private key on one line with a header such as `Proc-Type`, or a space before its body;
+- a value that PRAETOR does not report as a secret: a key glued to other letters or to
+  a second key of the same kind, a short password of low entropy, a password with a space, a
+  placeholder, or a password that is assigned on a line of more than 4000 characters;
+- the characters of a password in front of a quote that stands inside it, in rare cases;
+- an encoded or decoded form of a reported secret;
 - a key in an MCP server or hook command with a JSON escape beside it, because
-  the pattern sees the decoded text;
-- a password in a connection string, in an aisec or SAST finding.
+  the pattern sees the decoded text.
 
-The Rust port, which is not wired into the CLI, still cuts first.
+The Rust port, which is not wired into the CLI, masks only the secret of the finding itself.
 
 ### Fixed — a variable name could filter its own secret finding
 
 The filter for low-entropy assignments looked for `2.`, `1.` or `0.` anywhere in
 the description of the finding. The description also holds the variable name, so
 a name such as `cfg2.password` moved a finding of low confidence to FILTERED,
-whatever the entropy of its value was. The filter now reads the entropy number.
-Such a finding stays active, which can change the exit code.
+whatever the entropy of its value was. The filter now reads the start of the description,
+which the scanned code cannot change. Such a finding stays active, which can change the
+exit code.
 
 ### Fixed — a long line no longer hides an injection or exfil match
 
@@ -315,7 +542,7 @@ versions read from the target's manifests to their advisory services
 (osv-scanner to the OSV API, pip-audit to its vulnerability service, npm audit
 to the pinned registry). There is no air-gapped SCA backend today. For a run
 that sends nothing, use `--no-registry` and leave `sca` out of `--engines`.
-Detected secrets remain redacted. PRAETOR still never executes the code it
+A report can hold a secret: see `LIMITS.md`. PRAETOR still never executes the code it
 scans.
 
 Detection is unchanged.
@@ -348,7 +575,7 @@ Without the flag the finding stays active, unchanged. In both modes the JSON
 report carries `meta.inline_ignores` (`honored`, `marker_findings`), and the
 text report names the count when it is greater than zero. `marker_findings`
 counts raw findings before de-duplication. Use the flag only on a tree you
-own. `schema_version` is now `5.1` because that key was added.
+own. `schema_version` moved because that key was added; it is `5.2`.
 
 If Semgrep rejects `--disable-nosem`, Semgrep itself drops every finding on a
 `nosemgrep` line. A default scan is then an engine malfunction: the SAST
@@ -363,11 +590,47 @@ to `args:`.
 The GitHub Action input `honor-inline-ignores` defaults to `"false"` and
 passes `--honor-inline-ignores` only when set to `"true"`. A pull-request
 author controls those comments, so keep the input off for untrusted pull
-requests. The flag needs a PRAETOR release that has it (the first release
-after 1.1.1), or `praetor-version: ""` with a `praetor-ref` at or after this
-commit. With the default 1.1.1 pin, markers are ALWAYS honoured whatever this
-input says, and setting it to `"true"` makes the run fail with an
-unrecognized argument.
+requests. The flag needs PRAETOR 2.0.0 or later. If `praetor-version` selects
+an older release, markers are ALWAYS honoured whatever this input says, and
+setting it to `"true"` makes the run fail with an unrecognized argument.
+
+## 1.2.0 — SAST eligibility and coverage evidence ([release notes](references/RELEASE-NOTES-1.2.0.md))
+
+### Fixed — coverage evidence now matches the installed Semgrep
+
+Versions 1.1.0 and 1.1.1 shipped rule-derived SAST eligibility and the named
+`SAST: NO COVERAGE (<language>)` gap, but omitted the binding requirement from
+the repository, described the Rust contract differently, did not verify the
+language-alias table against the installed Semgrep, and did not retain the
+installed Semgrep version as structured report evidence. Mixed-language scans
+also compressed “covered and scanned” plus “uncovered” into one engine status.
+
+The binding Python/Rust predicate is now byte-identical in both requirements,
+the alias guard queries the installed Semgrep's own language list, and reports
+name every covered and uncovered language independently while recording the
+installed Semgrep version. A covered Python file cannot be hidden by adding an
+uncovered shell file; findings remain enforceable while the shell gap remains
+visible.
+
+### Clarified — shell-only repositories intentionally changed in 1.1.0
+
+The release behavior is **CASE 1**, not restoration of the old eligibility
+block. Before 1.1.0, PRAETOR treated shell as SAST-eligible despite having no
+pinned shell rules, invoked Semgrep, then exited 3 because Semgrep opened zero
+files. Versions 1.1.0 and 1.1.1 instead report `SAST: NO COVERAGE (shell)`.
+When another selected engine actually examines the shell file, that named gap
+is nonblocking and the run may exit 0. Users who relied on the former exit 3 for
+shell-only repositories must gate explicitly on coverage evidence. When no
+selected engine examines any file, `NOTHING WAS MEASURED` still fails closed.
+This is the intended 3A behavior and is not being changed back.
+
+### Changed — Python 3.10 floor and reproducible Semgrep
+
+The supported Python floor is now 3.10. Every tracked Semgrep installation
+surface pins `semgrep==1.177.0`; CI exercises Python 3.10 and the newest
+supported Python. The tracked supported-language reference and conformance
+guard prove that the installed version equals the pin and that its own language
+list still contains every alias PRAETOR uses.
 
 ## 1.1.1 — correct PyPI installation documentation
 

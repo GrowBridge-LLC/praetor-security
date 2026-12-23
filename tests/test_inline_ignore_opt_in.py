@@ -170,6 +170,14 @@ def test_text_report_names_marker_count_only_when_greater_than_zero(tmp_path):
     assert "markers are not honoured without --honor-inline-ignores." not in honored_text
 
 
+def _python_is_covered(monkeypatch):
+    """The coverage questions come before the scan and have tests of their own."""
+    monkeypatch.setattr(engine_sast, "language_coverage", lambda *a, **kw: {
+        "detected": frozenset({"python"}), "covered": frozenset({"python"}),
+        "uncovered": frozenset(), "eligible_files": 1, "eligible_paths": ("a.py",),
+        "sources": {"python": [{"source": "pinned rules", "count": 1}]}})
+
+
 def test_sast_disable_nosem_rejection_is_unmeasured_without_honor(
         monkeypatch, tmp_path):
     """A Semgrep that rejects --disable-nosem drops nosemgrep findings itself.
@@ -197,6 +205,7 @@ def test_sast_disable_nosem_rejection_is_unmeasured_without_honor(
         "mode": "native", "prefix": ["semgrep"], "available": True,
         "detail": "test", "version": "test"})
     monkeypatch.setattr(core, "run_tool", fake_run_tool)
+    _python_is_covered(monkeypatch)
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
 
     buf = io.StringIO()
@@ -241,6 +250,7 @@ def _fake_semgrep_rejects_disable_nosem(monkeypatch, tmp_path):
         "mode": "native", "prefix": ["semgrep"], "available": True,
         "detail": "test", "version": "test"})
     monkeypatch.setattr(core, "run_tool", fake_run_tool)
+    _python_is_covered(monkeypatch)
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     return calls
 
@@ -318,6 +328,7 @@ def test_sast_disable_nosem_rejection_stays_ok_with_honor(
         "mode": "native", "prefix": ["semgrep"], "available": True,
         "detail": "test", "version": "test"})
     monkeypatch.setattr(core, "run_tool", fake_run_tool)
+    _python_is_covered(monkeypatch)
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
 
     buf = io.StringIO()

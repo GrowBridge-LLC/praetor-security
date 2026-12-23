@@ -33,6 +33,7 @@ import os
 
 import pytest
 
+import core
 import engine_secrets
 import interpret
 from core import ScanFile
@@ -226,3 +227,16 @@ def test_specificity_is_derived_not_hand_listed(tmp_path):
     assert spec["anthropic-key"] > spec["openai-key"], (
         f"sk-ant- ({spec['anthropic-key']}) must outrank sk- ({spec['openai-key']})"
     )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="there two of the names are one file")
+def test_one_secret_in_files_with_similar_names_is_one_finding_for_each(tmp_path):
+    """Only equal paths are one file. `.env` is not `env`, and `a.PY` is not `a.py`."""
+    names = [".env", "env", "a.py", "a.PY", "sub/.env", "sub/env"]
+    (tmp_path / "sub").mkdir()
+    for name in names:
+        (tmp_path / name).write_text(
+            f"token = '{EXAMPLES['github-token']}'\n", encoding="utf-8")
+    files = [ScanFile(str(tmp_path / name), name, 100) for name in names]
+    found = interpret.dedup(engine_secrets.scan(files, core.read_text))
+    assert sorted(f.file for f in found) == sorted(names)

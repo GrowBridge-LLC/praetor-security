@@ -111,13 +111,14 @@ blind spot is knowingly accepted.
   skim it; suppression is a judgment call, not proof of safety.
 - Always read the **LIMITS** section. A clean result means "nothing matched these
   rules," never "this code is safe." See `references/LIMITS.md`.
-- Detected secrets are **redacted** in every report (first/last few chars only).
+- Detected secrets are **redacted** where a pattern finds them, but not in every case.
+  Treat a report as private.
 
 ## Prerequisites and graceful degradation
 
-- **Python 3.8+** is the only hard requirement; the `secrets` and `aisec` engines
+- **Python 3.10+** is the only hard requirement; the `secrets` and `aisec` engines
   are pure standard library and always run.
-- **Semgrep** powers `sast`. Install with `pip install semgrep` (verified working
+- **Semgrep** powers `sast`. Install with `pip install 'semgrep==1.177.0'` (verified working
   natively on macOS and Linux; on Windows the pip-installed launcher exits 1
   with no output because semgrep-core is not built for native Windows -- use
   WSL or Docker there, see `README.md`). If it is not present natively, PRAETOR
@@ -149,7 +150,7 @@ PRAETOR is designed to be safe to run against hostile input:
   service, npm audit to the pinned registry). There is no air-gapped SCA
   backend today. For a run that sends nothing, use `--no-registry` and leave
   `sca` out of `--engines`.
-- **No secret leakage** - matched credentials are redacted before display.
+- **A report can hold a secret.** Treat it as private: see `references/LIMITS.md`.
 - The code is dependency-light and auditable; see `references/ARCHITECTURE.md`.
 
 ## Further reading (progressive disclosure)

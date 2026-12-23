@@ -298,11 +298,14 @@ def render_sarif(result: dict, meta: dict) -> str:
     } for f in all_findings if f.get("category") == "COVERAGE"]
 
     for name, info in sorted((meta.get("engines") or {}).items()):
-        for gap in core.sast_no_coverage_details((info or {}).get("detail", "")):
+        if name != "sast":
+            continue
+        for gap in core.sast_gap_details((info or {}).get("detail", "")):
             notifications.append({
                 "level": "warning",
                 "message": {"text": gap},
-                "descriptor": {"id": "praetor-sast-no-coverage"},
+                "descriptor": {"id": "praetor-sast-path-filter-gap" if "PATH FILTER" in gap
+                               else "praetor-sast-no-coverage"},
                 "properties": {"praetorCategory": "COVERAGE", "engine": name},
             })
 

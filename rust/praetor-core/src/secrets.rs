@@ -396,28 +396,11 @@ fn path_is_test_or_example(relpath: &str) -> bool {
     .any(|segment| low.contains(segment))
 }
 
-fn redact(secret: &str, keep: usize) -> String {
-    let chars: Vec<char> = secret.chars().collect();
-    if chars.len() <= keep * 2 {
-        let first = chars.first().copied().unwrap_or_default();
-        return format!(
-            "{}{}",
-            first,
-            "*".repeat(chars.len().saturating_sub(1).max(1))
-        );
-    }
-    let start: String = chars[..keep].iter().collect();
-    let end: String = chars[chars.len() - keep..].iter().collect();
-    format!("{start}********{end} (len={})", chars.len())
-}
-
+/// The line up to the secret, then eight stars. Nothing after that shows.
 fn redact_line(line: &str, secret: &str) -> String {
-    let redacted = if secret.is_empty() {
-        line.trim().to_string()
-    } else {
-        line.replace(secret, &redact(secret, 4)).trim().to_string()
-    };
-    redacted.chars().take(200).collect()
+    let head = line.split(secret).next().unwrap_or_default();
+    let head: String = head.trim_start().chars().take(200).collect();
+    format!("{head}********")
 }
 
 fn finding(
@@ -609,7 +592,10 @@ fn scan_one(relpath: &str, text: &str, findings: &mut Vec<Finding>) {
                 confidence,
                 relpath,
                 line_no,
-                format!("A secret-like value (entropy {entropy:.1} bits/char) is assigned to `{name}`."),
+                format!(
+                    "A secret-like value{} is assigned to `{name}`.",
+                    if entropy < 2.95 { " of low entropy" } else { "" }
+                ),
                 redact_line(line, value),
                 "If this is a real credential, rotate it and load it from configuration/secret storage.",
             ));
@@ -653,10 +639,7 @@ fn scan_one(relpath: &str, text: &str, findings: &mut Vec<Finding>) {
                         Confidence::Low,
                         relpath,
                         line_no,
-                        format!(
-                            "A {}-char string with entropy {entropy:.1} bits/char may be a secret.",
-                            token.chars().count()
-                        ),
+                        "A long string of high entropy may be a secret.",
                         redact_line(line, token),
                         "Confirm whether this is a credential; if so, rotate and externalize it.",
                     ));

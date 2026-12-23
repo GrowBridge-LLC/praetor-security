@@ -14,7 +14,12 @@ a developer's edits win over an installed copy.
 """
 
 import os
+import re
+import shutil
+import subprocess
 import sys
+
+import pytest
 
 import praetor
 
@@ -34,28 +39,6 @@ def test_env_override_takes_precedence(tmp_path, monkeypatch):
     assert os.path.normpath(d) == os.path.normpath(str(tmp_path))
 
 
-def test_installed_layout_is_searched_under_sys_prefix(tmp_path, monkeypatch):
-    """
-    THE REGRESSION. A wheel installs the rules under sys.prefix/share/praetor/rules;
-    if that path is not searched, `--no-registry` silently has no ruleset.
-    """
-    fake_prefix = tmp_path / "venv"
-    installed = fake_prefix / "share" / "praetor" / "rules"
-    installed.mkdir(parents=True)
-    (installed / "semgrep-praetor.yaml").write_text("rules: []\n", encoding="utf-8")
-
-    monkeypatch.delenv("PRAETOR_RULES_DIR", raising=False)
-    monkeypatch.setattr(sys, "prefix", str(fake_prefix))
-    # Make the clone-relative candidate miss, so sys.prefix is the only one left.
-    monkeypatch.setattr(praetor, "HERE", str(tmp_path / "nowhere" / "scripts"))
-
-    d, f = praetor._find_bundled_rules()
-    assert os.path.isfile(f), (
-        "PACKAGING REGRESSION: rules installed under sys.prefix/share/praetor/rules "
-        f"were not found. --no-registry would run with no ruleset. searched -> {d}"
-    )
-
-
 def test_missing_everywhere_returns_a_path_rather_than_raising(tmp_path, monkeypatch):
     """Absent rules are reported by the SAST engine, not raised here."""
     monkeypatch.delenv("PRAETOR_RULES_DIR", raising=False)
@@ -65,3 +48,72 @@ def test_missing_everywhere_returns_a_path_rather_than_raising(tmp_path, monkeyp
     d, f = praetor._find_bundled_rules()
     assert isinstance(d, str) and f.endswith("semgrep-praetor.yaml")
     assert not os.path.isfile(f)
+
+
+def _installed(folder):
+    """The files of a wheel, as an installer puts them into its folder for modules."""
+    (folder / "praetor_security-2.0.0.dist-info").mkdir(parents=True)
+    for name in os.listdir(praetor.HERE):
+        if name.endswith(".py"):
+            shutil.copy(os.path.join(praetor.HERE, name), folder)
+    shutil.copytree(os.path.join(praetor.HERE, "..", "rules"), folder / "praetor_rules")
+
+
+def _rules_of(folder):
+    env = {**os.environ, "PYTHONPATH": str(folder)}
+    env.pop("PRAETOR_RULES_DIR", None)
+    code = ("import praetor, engine_sast; "
+            "print(praetor.HERE, praetor.RULES_DIR, praetor.BUNDLED_SEMGREP, "
+            "engine_sast._default_bundled_rules_path(), sep=chr(10))")
+    here, rules, *files = subprocess.run(
+        [sys.executable, "-c", code], env=env, cwd=str(folder.parent), capture_output=True,
+        text=True, check=True).stdout.splitlines()
+    assert here == str(folder) and files == [os.path.join(rules, "semgrep-praetor.yaml")] * 2
+    return rules
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_an_installed_program_uses_only_the_rules_beside_its_modules(tmp_path, complete):
+    """`pip install --target .tools` in a project that has a `rules` folder of its own, and
+    with the places that were searched before. Incomplete: an error, never other rules."""
+    folder = tmp_path / "project" / "x" / ".tools"
+    _installed(folder)
+    for other in ("project/x/rules", "project/x/.tools/share/praetor/rules",
+                  "project/share/praetor/rules"):
+        shutil.copytree(folder / "praetor_rules", tmp_path / other)
+    if not complete:
+        shutil.rmtree(folder / "praetor_rules")
+    assert _rules_of(folder) == str(folder / "praetor_rules")
+
+
+@pytest.mark.parametrize("name, project, ours", [
+    ("scripts", "praetor-security", True),
+    ("Scripts", "praetor-security", True),      # Windows opens a folder in any spelling
+    ("scripts", "other", False),        # modules without their rules, copied into a project
+    ("scripts", None, False),
+    ("tools", "praetor-security", False),
+])
+def test_only_a_source_tree_uses_the_rules_folder_beside_it(tmp_path, name, project, ours):
+    root = tmp_path / "vendor"
+    folder = root / name
+    _installed(folder)
+    (folder / "praetor_security-2.0.0.dist-info").rmdir()
+    (folder / "praetor_rules").rename(root / "rules")
+    if project == "other":
+        project = 'other"\ndependencies = ["praetor-security'
+        project += '"]\nx = "'
+    if project:
+        (root / "pyproject.toml").write_text(f'[project]\nname = "{project}"\n', encoding="utf-8")
+    assert _rules_of(folder) == str(root / "rules" if ours else folder / "praetor_rules")
+
+
+def test_the_wheel_holds_each_rule_file_that_the_program_reads():
+    """The check of the real wheel is tests/wheel_install_check.sh."""
+    root = os.path.join(praetor.HERE, "..")
+    with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as fh:
+        text = fh.read()
+    listed, = re.findall(r"^praetor_rules = \[(.*)\]$", text, re.M)
+    shipped = {name for name in os.listdir(os.path.join(root, "rules"))
+               if name.endswith((".yaml", ".json"))}
+    assert set(re.findall('"([^"]+)"', listed)) == shipped
+    assert 'packages = ["praetor_rules"]' in text and '"praetor_rules" = "rules"' in text

@@ -412,7 +412,10 @@ def _declared_crates(table, where=""):
 
 
 def _toml(text):
-    import tomllib  # Python 3.11+
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10: the same parser, which pytest brings along
+        import tomli as tomllib
     return tomllib.loads(text)
 
 

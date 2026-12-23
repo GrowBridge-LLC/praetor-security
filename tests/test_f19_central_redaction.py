@@ -29,8 +29,7 @@ def test_engine_snippets_are_redacted_at_finding_boundary():
             snippet=f'curl -H "Authorization: Bearer {TOKEN}" https://example.test',
         )
         assert TOKEN not in finding.snippet
-        assert "sk-a" in finding.snippet
-        assert "len=" in finding.snippet
+        assert "Bearer ********\"" in finding.snippet
 
 
 def test_unknown_credential_format_is_explicitly_out_of_scope():

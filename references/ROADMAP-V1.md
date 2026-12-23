@@ -58,10 +58,10 @@ adoption and integration breadth, not basic package availability.
   publish job. The workflow built the real wheel, installed it in a clean venv,
   and proved the bundled ruleset survived installation before publishing. The
   published wheel and source archive hashes match the retained build artifacts.
-  The rules ship via `[tool.setuptools.data-files]`, not
-  `package-data`, since PRAETOR ships flat modules; build the real wheel and
+  Up to 1.2.0 the rules shipped via `[tool.setuptools.data-files]`. Since 2.0.0 they
+  are the package `praetor_rules` beside the flat modules; build the real wheel and
   `pip install` it into a fresh empty venv to confirm `praetor --no-registry`
-  still finds `rules/semgrep-praetor.yaml` from the installed copy, not the source
+  still finds `praetor_rules/semgrep-praetor.yaml` in the installed copy, not the source
   tree.
 - [~] **Publish a GitHub Action** wrapping the CLI, so a repo can add PRAETOR to its
   own CI in a few lines of YAML instead of scripting a Python invocation. Shape:

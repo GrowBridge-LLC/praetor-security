@@ -61,8 +61,8 @@ cannot go through `core.read_text`'s UTF-8 decode contract.
   ERROR/WARNING/INFO, npm moderate, etc.).
 - `Finding` - the single normalized record every engine emits, with a
   category-aware `compute_dedup_key()` (see interpretation, below).
-- `redact()` / `redact_line()` - mask secrets so a report can never leak a live
-  credential.
+- `redact()` / `redact_line()` - mask known secrets in a report. `LIMITS.md` says
+  what can still print.
 - `walk_files()` - enumerates scannable **text** files once (shared by the two
   built-in engines), skipping VCS/build/vendor noise dirs but deliberately **not**
   skipping `.claude/` or `hooks/` (prime AI-security targets). Binary detection
@@ -84,8 +84,8 @@ Two strategies:
 
 It also **unwraps base64 blobs** and re-checks the decoded content, catching
 base64-wrapped keys and service-account JSON. Canonical documentation example
-tokens are reported but marked filtered. Every matched secret is redacted before
-it leaves the engine.
+tokens are reported but marked filtered. The engine masks what its patterns find before
+a finding leaves it. `LIMITS.md` says what can still print.
 
 ## engine_aisec.py - the differentiator
 
@@ -107,7 +107,10 @@ Five detector families, mapped to the OWASP Top 10 for LLM Applications and CWE:
 ## engine_sast.py - Semgrep wrapper
 
 Runtime detection in order: **native** `semgrep` on PATH, then **WSL**
-(`wsl -d <distro>`), then **Docker** (`semgrep/semgrep` with a read-only mount).
+(`wsl -d <distro>`), then **Docker** (the pinned `semgrep/semgrep` image with read-only
+mounts). Before the scan, `language_coverage` asks the same runtime for its engine path,
+its file extensions and the rules of each config. Each of these commands goes through
+`core.ToolFinder` and `core.run_tool`, like the scan.
 Rulesets: a bundled offline baseline (`rules/semgrep-praetor.yaml`, which always
 runs and adds a few agent/AI-specific code rules the public packs lack) plus, by
 default, Semgrep's curated registry packs (`p/owasp-top-ten`, `p/security-audit`,

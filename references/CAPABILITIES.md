@@ -53,8 +53,8 @@ capability reads `present` or `none`; an engine that could not run reports
   form on the same commit. One decode level.
 - **Placeholder rejection** before a finding is created, and a **confidence
   downgrade** for test/example paths — never a suppression.
-- **Central redaction at the `Finding` boundary**, so a report cannot leak a live
-  credential and neither can a fingerprint.
+- **Central redaction at the `Finding` boundary**, before the snippet and the
+  fingerprint are used. `LIMITS.md` says what a report can still show.
 
 Long lines: the anchored rules read the **whole** line; the unanchored passes stop
 at 4000 characters and the coverage note says which of the two ran.

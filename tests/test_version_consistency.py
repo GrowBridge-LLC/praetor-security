@@ -2,9 +2,9 @@
 The version sources this file NAMES must agree, and the CHANGELOG must describe
 the current version.
 
-🔴 WHY. The tool version lives in TWO files that no code connects:
-`pyproject.toml` (what pip installs) and `scripts/praetor.py` (what
-`praetor --version` prints, and what every report's `meta.version` carries).
+🔴 WHY. The tool version lives in files that no code connects: `pyproject.toml`
+(what pip installs), `scripts/praetor.py` (what `praetor --version` prints, and what
+every report's `meta.version` carries), the Rust workspace, `action.yml` and documents.
 
 Nothing asserted they matched. A release cut from a tree where they had drifted
 would install as one version and report itself as another — and the report is the
@@ -25,9 +25,16 @@ adding it here.
 `references/VERSIONING.md` is the policy this file enforces.
 """
 
+import json
+import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+
+import pytest
+import yaml
 
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -91,6 +98,178 @@ def test_the_action_defaults_to_its_matching_pypi_release():
         f"action.yml installs {match.group(1)!r} by default, but this Action is "
         f"version {praetor.VERSION!r}"
     )
+
+
+def test_the_rust_crates_carry_the_same_version():
+    """One main line, one version. A lock file that differs fails `cargo --locked`."""
+    workspace = (_ROOT / "rust/Cargo.toml").read_text(encoding="utf-8")
+    section = workspace.split("[workspace.package]", 1)[1].split("\n[", 1)[0]
+    assert re.findall(r'^version = "([^"]+)"$', section, re.M) == [praetor.VERSION]
+    members = re.findall(r'"([^"]+)"', re.search(r"^members = \[(.*)\]$", workspace, re.M)[1])
+    for member in members:
+        crate = (_ROOT / "rust" / member / "Cargo.toml").read_text(encoding="utf-8")
+        assert "\nversion.workspace = true\n" in crate, f"{member} has a version of its own"
+    # A package without a source is one of this workspace.
+    lock = (_ROOT / "rust/Cargo.lock").read_text(encoding="utf-8").split("[[package]]")[1:]
+    own = dict(re.search(r'name = "([^"]+)"\nversion = "([^"]+)"', block).groups()
+               for block in lock if "\nsource = " not in block)
+    assert own == dict.fromkeys(members, praetor.VERSION)
+
+
+def test_no_install_text_names_another_version():
+    """README and SKILL state no version today. One that is added must be this one."""
+    pin = re.compile(r"praetor-security(?:\[[^]]*\])?(?:[=~>]=|@v)(\d+\.\d+\.\d+)"
+                     r"|(?i:\bcurrent (?:version|release)\W+(\d+\.\d+\.\d+))")
+    for name in ("README.md", "SKILL.md", "AGENTS.md", "action.yml", ".pre-commit-hooks.yaml",
+                 "references/ARCHITECTURE.md", "references/CAPABILITIES.md",
+                 "references/LIMITS.md", "references/VERSIONING.md"):
+        for match in pin.finditer((_ROOT / name).read_text(encoding="utf-8")):
+            assert (match[1] or match[2]) == praetor.VERSION, f"{name}: {match[0]}"
+    action = (_ROOT / "action.yml").read_text(encoding="utf-8")
+    examples = re.findall(r'"[=~>]=(\d+\.\d+\.\d+)"', action)
+    assert examples and set(examples) == {praetor.VERSION}, "action.yml"
+
+
+def test_the_release_notes_and_the_first_changelog_section_are_of_this_version():
+    notes = _ROOT / f"references/RELEASE-NOTES-{praetor.VERSION}.md"
+    assert notes.read_text(encoding="utf-8").startswith(f"# PRAETOR {praetor.VERSION} ")
+    changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    first = re.search(r"^## (\d+\.\d+\.\d+) .*$", changelog, re.M)
+    assert first[1] == praetor.VERSION and f"references/{notes.name}" in first[0]
+
+
+def test_python_floor_and_ci_matrix_cover_both_supported_edges():
+    project = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    workflow = (_ROOT / ".github/workflows/invariants.yml").read_text(encoding="utf-8")
+    assert 'requires-python = ">=3.10"' in project
+    assert workflow.count("python-version: ['3.10', '3.14']") == 2
+
+
+@pytest.mark.parametrize("required", ["invariants", "semgrep-live"])
+def test_the_required_checks_report_under_their_exact_names(required):
+    """The repository requires these two names. A matrix job reports as
+    "invariants (3.10)", so a required matrix job would never report at all."""
+    workflow = yaml.safe_load(
+        (_ROOT / ".github/workflows/invariants.yml").read_text(encoding="utf-8"))
+    job, matrix = workflow["jobs"][required], workflow["jobs"][required + "-matrix"]
+    assert "strategy" not in job and "name" not in job, "the job would report under another name"
+    assert matrix["strategy"]["matrix"]["python-version"] == ["3.10", "3.14"]
+    assert not matrix.get("continue-on-error") and not job.get("continue-on-error")
+    assert job["needs"] == required + "-matrix"
+    # Without it a failed matrix SKIPS this job, and a skipped check counts as passed.
+    assert job["if"] == "always()"
+    step, = job["steps"]
+    assert step["env"]["RESULT"] == "${{ needs.%s-matrix.result }}" % required
+    # The last command decides the job. Anything but success is a failure.
+    assert step["run"].splitlines()[-1] == '[ "$RESULT" = success ]'
+
+
+def _publish_step(name, cwd, **env):
+    """Run the real script of one step of the publish workflow, as the runner does."""
+    from test_precommit_runtime import _bash
+    workflow = yaml.safe_load((_ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
+    script, = [step["run"] for step in workflow["jobs"]["build"]["steps"]
+               if step.get("name", "").startswith(name)]
+    return subprocess.run([_bash(), "-e", "-c", script], cwd=cwd, env={**os.environ, **env},
+                          capture_output=True, text=True, encoding="utf-8")
+
+
+@pytest.mark.parametrize("tag,good", [
+    ("v{}", True), ("v{}.1", False), ("v0.0.1", False), ("{}", False), ("", False)])
+def test_a_tag_that_is_not_the_version_is_not_published(tag, good):
+    done = _publish_step("Verify that the tag", _ROOT, GITHUB_REF_NAME=tag.format(praetor.VERSION))
+    assert (done.returncode == 0) is good, done
+
+
+#: Stands in for `python -m venv`, both pips and the installed program, by its own name and
+#: arguments. An install puts the rules of the case beside the modules. The program writes
+#: the report of the case and names the rules of its own install, or those of the case.
+_FAKE_INSTALL = r"""#!/bin/sh
+modules() { mkdir -p "$1"; cp -r "$WHEEL_RULES" "$1/praetor_rules"; }
+case "${0##*/} $*" in
+  "python -m venv "*)
+    mkdir -p "$3/bin"
+    for name in pip praetor python; do cp "$0" "$3/bin/$name"; done; exit ;;
+  "pip install --target "*) modules "$3"; exit ;;
+  "pip install "*) modules "${0%/bin/pip}/lib/python3.12/site-packages"; exit ;;
+  "system-python -m pip install --root "*)
+    modules "$5/usr/local/lib/python3.12/dist-packages"; exit ;;
+  "python -c "*) exec "$REAL_PYTHON" "$@" ;;
+  *"--version") exit ;;
+esac
+way="${0##*/}"; [ "$way" = python ] && way=folder
+used="${OTHER_RULES:-${PYTHONPATH:-$PWD/lib/python3.12/site-packages}}/praetor_rules"
+packs=packs
+for out; do [ "$out" != --no-registry ] || packs=offline; done
+report="$REPORT"
+case "$way-$packs" in *"$BROKEN"*) report="$BROKEN_REPORT" ;; esac
+mkdir "$out"
+echo "$report" | sed "s|RULES|$used|" > "$out/praetor-report.json"
+exit "$RC"
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the step runs on a Linux runner only")
+@pytest.mark.parametrize("case,good", [
+    ("complete", True), ("no rules", False), ("one rule file missing", False),
+    ("another rule file", False), ("one file too many", False), ("error", False), ("error with exit 0", False),
+    ("unavailable", False), ("no finding", False), ("rules of another install", False),
+    ("broken: packs", False), ("broken: system", False), ("broken: folder", False)])
+def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good):
+    """`error` passed here once: the check refused only the word `unavailable`."""
+    rules, fake = tmp_path / "wheel-rules", tmp_path / "path"
+    shutil.copytree(_ROOT / "rules", rules, ignore=shutil.ignore_patterns("pending"))
+    if case == "no rules":
+        for path in rules.glob("*.*"):
+            path.unlink()
+    elif case == "one rule file missing":
+        (rules / "aisec-flag-allowlist.json").unlink()
+    elif case == "another rule file":
+        (rules / "semgrep-praetor.yaml").write_text("rules: []\n", encoding="ascii")
+    elif case == "one file too many":
+        (rules / ".note").write_text("x", encoding="ascii")
+    fake.mkdir()
+    for name in ("python", "system-python"):
+        (fake / name).write_text(_FAKE_INSTALL, encoding="utf-8")
+        (fake / name).chmod(0o755)
+    status = case.split()[0] if case.startswith(("error", "unavailable")) else "ok"
+    found = [{"rule_id": "praetor-py-eval-exec"}] if case != "no finding" and status == "ok" else []
+    report = json.dumps({"meta": {"engines": {"sast": {
+        "status": status, "detail": "configs=['RULES/semgrep-praetor.yaml']"}}}, "findings": found})
+    done = _publish_step(
+        "Verify the bundled ruleset", _ROOT, RUNNER_TEMP=str(tmp_path), WHEEL_RULES=str(rules),
+        PATH=f"{fake}{os.pathsep}{os.environ['PATH']}", REAL_PYTHON=sys.executable,
+        SYSTEM_PYTHON=str(fake / "system-python"), RC="3" if case == "error" else "0",
+        REPORT=report, BROKEN_REPORT=report.replace('"ok"', '"error"'),
+        BROKEN=case.partition("broken: ")[2] or "none",
+        OTHER_RULES="/usr/share" if case == "rules of another install" else "")
+    assert (done.returncode == 0) is good, done
+
+
+def test_the_wheel_check_runs_on_pull_requests_and_without_semgrep():
+    """Its first real run was the release itself. With semgrep there, docker is not tested."""
+    steps = yaml.safe_load((_ROOT / ".github/workflows/invariants.yml").read_text(
+        encoding="utf-8"))["jobs"]["semgrep-live-matrix"]["steps"]
+    commands = [step.get("run", "") for step in steps]
+    wheel, = [i for i, run in enumerate(commands) if "bash tests/wheel_install_check.sh" in run]
+    assert "|" not in commands[wheel] and "continue-on-error" not in steps[wheel]
+    assert not any("semgrep==" in run for run in commands[:wheel])
+
+
+def test_every_tracked_semgrep_install_surface_uses_the_same_exact_pin():
+    project = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    pin_match = re.search(r'sast\s*=\s*\["semgrep==([0-9.]+)"\]', project)
+    assert pin_match, "the sast extra must use one exact Semgrep pin"
+    pin = pin_match.group(1)
+    surfaces = {
+        "workflow": _ROOT / ".github/workflows/invariants.yml",
+        "README": _ROOT / "README.md",
+        "skill": _ROOT / "SKILL.md",
+        "pre-commit hook": _ROOT / ".pre-commit-hooks.yaml",
+    }
+    for label, path in surfaces.items():
+        text = path.read_text(encoding="utf-8")
+        assert f"semgrep=={pin}" in text, f"{label} does not install semgrep=={pin}"
 
 
 def test_the_version_is_semver():

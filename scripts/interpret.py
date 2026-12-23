@@ -19,10 +19,9 @@ Responsibilities:
 
 from __future__ import annotations
 
-import re
-
 import capability
 import chains
+from engine_secrets import LOW_ENTROPY_TEXT
 from core import Finding, Severity, Confidence
 
 # engine priority when severity+confidence tie (higher = surfaced first)
@@ -152,6 +151,9 @@ def _is_documentation_path(file_low: str) -> bool:
 
 def _fp_assessment(f: Finding) -> tuple:
     file_low = (f.file or "").lower()
+    if (f.rule_id == "dangerous-permission-flag" and
+            file_low.endswith((".md", ".mdc", ".markdown", ".mdx"))):
+        return False, ""  # Reviewed exact-line allowlist is the only silence path.
 
     # 1. DELETED 2026-08-12 -- suppression on PATH ALONE, which this project's own
     #    rules forbid, and which could not have been doing any useful work.
@@ -204,10 +206,9 @@ def _fp_assessment(f: Finding) -> tuple:
     # 4. Generic secret assignment that is very short and low-confidence.
     if f.rule_id == "hardcoded-secret-assignment" and f.confidence == Confidence.LOW and f.severity <= Severity.MEDIUM:
         # keep MEDIUM+ real ones; only demote clearly weak matches
-        # Read the number. The description also holds the variable name, which the
-        # scanned code chooses: `cfg2.password` must not look like a low entropy.
-        entropy = re.search(r"\(entropy (\d+\.\d) bits", f.description)
-        if entropy and float(entropy.group(1)) < 3.0:
+        # Read the START. The description also holds the variable name, which the
+        # scanned code chooses: a name must not look like a low entropy.
+        if f.description.startswith(LOW_ENTROPY_TEXT):
             return True, "low-entropy value assigned to a secret-named variable (likely a config key, not a secret)"
 
     return False, ""

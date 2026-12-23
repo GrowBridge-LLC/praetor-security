@@ -34,6 +34,33 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   outside the scan target, so a tool in the scanned project's own virtual
   environment is refused, and that engine is `unavailable` unless another copy exists.
   For a single-file target, the directory of that file counts as the target.
+- **A rule file inside the target does not count as coverage.** A `--semgrep-config`
+  path in the target runs, and its findings count, but the coverage line ignores it.
+  The same applies if any link or folder on the way to a rule file lies in the target,
+  also when it leads out again. A hard link or a mount of a target file is not recognised.
+- **A report can hold a secret. Treat it as private.** The snippet of a finding is a line of
+  the target. PRAETOR masks a secret where a pattern finds it in that line. This is not
+  complete. A finding of another engine than `secrets` can print a secret that the secrets
+  engine reports, for example a password after `password =`. The same secret can print once
+  more on another line. A secret that PRAETOR does not report prints, and so does a file name.
+  CHANGELOG lists the known cases under "What can still print".
+- **What a mask shows.** A masked secret prints as eight stars, without its length. The snippet
+  of a `secrets` finding ends at the first secret of the line. A private key block shows only
+  the start of its header and `(redacted)`. The confidence of a finding,
+  and the words "low entropy" or "high entropy", tell a little about the value.
+- **A fingerprint does not tell that a secret has another value.** Another value in the same
+  place has the same fingerprint. So has a new line in the same file with the same text before
+  its secret: group by fingerprint and count.
+- **A fingerprint is a hash of the snippet as it is shown.** Where a snippet holds a password
+  in clear, somebody can test guesses against the fingerprint too.
+- **The path of a config URL prints.** The report shows a `--semgrep-config` URL without its
+  password, query and fragment, but with its path. Other users of the machine can see the
+  whole URL in the process list while semgrep runs.
+- **Install PRAETOR in an environment of its own** (pipx, or a venv). Its modules have short
+  top-level names such as `core` and `report`. Another package with the same module name in
+  the same environment can overwrite one of them, or be overwritten.
+- **Do not install PRAETOR into the folder that you scan.** The folder of its modules is
+  trusted, rules included. With `pip install --target`, files that are already there stay.
 - **The operator's own settings are trusted.** The tools run in an empty temporary
   directory, with PATH and PYTHONPATH entries that lead into the target removed.
   These are NOT checked: other variables that name code by an absolute path in the
@@ -61,10 +88,43 @@ finding as a lead to verify, and every clean result as an incomplete negative.
 - **Coverage equals the active ruleset.** The bundled rules plus the default
   registry packs are good but finite. A vulnerability class with no matching rule
   is invisible.
-- Registry packs require **network access** on first run (results are cached).
-  Offline mode (`--no-registry`) runs only the bundled baseline - fewer rules.
+- Registry packs require **network access** in every run. Without it semgrep ends the scan
+  after its retries, no rule runs, and SAST is `error`. Offline mode (`--no-registry`)
+  runs only the bundled baseline - fewer rules.
+- **A registry pack or `--semgrep-config` that cannot be resolved grants no coverage.**
+  PRAETOR reads the languages and path filters of each source from a dump that semgrep
+  makes. It does not use a dump that leaves a doubt, for example when the text of a rule
+  looks like a field of the dump. The source still runs, and its findings count. The
+  detail names it after `unresolved:`. All these sources together get at most half of the
+  time that is left, so that a slow registry does not take the time of the scan.
+- **The coverage of a remote source is that of the moment before the scan.** Semgrep loads
+  a registry pack or a config URL once for that question and again for the scan. When the
+  source changes in between, the scan uses other rules than the detail counts. Use a local
+  copy of the rules when this matters.
 - Some registry rules are Semgrep-Pro-gated; unauthenticated runs may have reduced
   depth for those specific rules.
+- **A script is scanned for the languages that its first line names, and for its suffix.**
+  A shell script that starts Python on its own text (`exec python3 "$0"`) is shell only,
+  and an interpreter that PRAETOR does not know (`deno`, `uv`) names no language. A
+  symbolic link in the target is not followed, so a script outside it is not scanned.
+  A file in `.git/hooks` is scanned, but no `*.sample` file there is: git never runs one.
+- **A script that semgrep reports as not parsed blocks a gate.** The status is
+  `partial-parse` or `error`, and `--fail-on` gives exit 3. A Python zipapp (a `#!` line
+  and then zip data) can be such a file.
+- **A second scan reads a copy with another name.** A rule with a path filter (`paths:
+  include` or `exclude`) does not see the real path of a script that its suffix hides. It
+  can miss that script, or report it although the filter leaves it out. PRAETOR does not
+  apply the filter itself. The detail names the source, the number of such rules and the
+  number of files, and ends with `SAST: PATH FILTER GAP (<language>)`. It also names a
+  source that the target controls, or that cannot be resolved, as not checked, whether it
+  has a filter or not. The text
+  report shows `[ran+GAP]`. A rule with a path filter is no coverage of these scripts, but
+  the gap alone does not block `--fail-on`, also when the filters leave out every copy of
+  a language. When each rule for a language has an `include` filter, or comes from a
+  source that the target controls or that cannot be resolved, its scripts get no second
+  scan, and the report says `NO COVERAGE (<language>)` without a word about the filter.
+  With semgrep 1.177.0 in December 2026, 58 of the 812 rules in the three default packs
+  had a path filter.
 
 ### sca
 - Sees only **declared dependencies in supported lockfiles/manifests**, checked
@@ -207,7 +267,7 @@ credential.
 | Cap | What it drops | How it discloses |
 |---|---|---|
 | `--max-file-size` (3 MB) | the whole file, every engine | `file-too-large-skipped` finding + `meta.scope.oversize_files` |
-| 4000-char line | the UNANCHORED secrets passes only; provider and connection-string rules still run in overlapping windows | `secrets-long-line-skip` finding, naming which passes ran |
+| 4000-char line | the UNANCHORED secrets passes only; provider and connection-string rules read the whole line | `secrets-long-line-skip` finding, naming which passes ran |
 | 6000-char line | homoglyph scanning and the decoded-payload pass; INJECTION and EXFIL still run in overlapping windows on the line and on a whitespace-collapsed copy. `markdown-image-exfil` is also checked on the whole long line. A match whose span exceeds the overlap even after collapse is a named gap (see aisec above). Line-oriented suppression keeps a finding on such a line without examining it | `aisec-long-line-skip` finding, naming which passes skipped and which ran in windows |
 | decode depth 1 | anything wrapped more than once | stated here; no per-file finding |
 | `--exclude`, skip dirs | matching paths | `meta.scope.skipped_dirs`, `excluded_by_pattern` |

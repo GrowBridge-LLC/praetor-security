@@ -1,7 +1,7 @@
 """
 PRAETOR core: shared data model, severity model, and a safe file walker.
 
-This module has ZERO third-party dependencies (Python 3.8+ standard library only)
+This module has ZERO third-party dependencies (Python 3.10+ standard library only)
 so it runs anywhere Python does and stays fully auditable. Nothing here executes,
 imports, or evaluates the code being scanned -- PRAETOR is a static analyzer.
 """
@@ -13,6 +13,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -76,9 +77,11 @@ class Confidence(IntEnum):
 # these seven words, so they are defined once, here, and nowhere else.
 #
 #   ok               the engine ran to completion. Its zero means something.
-#   not-applicable   nothing of this kind exists in the TARGET (for example, no
-#                    dependency manifests). Nothing is left unmeasured.
-#   no-coverage      pinned rules name the language gap; visible, never PASS.
+#   not-applicable   nothing of this kind exists in the TARGET (no dependency
+#                    manifests to audit). A property of what was scanned. There
+#                    was nothing to measure, so nothing is unmeasured.
+#   no-coverage      code exists, but no pinned rules cover its language. The
+#                    named gap is trustworthy and non-blocking, but is NOT PASS.
 #   disabled         the OPERATOR excluded this engine (`--engines`). Their
 #                    choice, made knowingly; not a surprise blind spot.
 #   unavailable      the ENVIRONMENT could not run this engine (no semgrep
@@ -134,31 +137,39 @@ ENGINE_ERROR = "error"
 #: distinction still cannot silently pass a gated scan.
 ENGINE_PARTIAL_PARSE = "partial-parse"
 
-_NO_COVERAGE_SUFFIX = re.compile(
-    r"SAST: NO COVERAGE \([a-z0-9+#.-]+\)"
-    r"(?:, SAST: NO COVERAGE \([a-z0-9+#.-]+\))*\Z"
-)
-_NO_COVERAGE_PHRASE = re.compile(r"SAST: NO COVERAGE \([a-z0-9+#.-]+\)")
+_GAP = r"SAST: (?:NO COVERAGE|PATH FILTER GAP) \([a-z0-9+#.-]+\)"
+_GAP_PHRASE = re.compile(_GAP)
+_GAP_SUFFIX = re.compile(rf"{_GAP}(?:[,;] {_GAP})*\Z")
+
+
+def sast_gap_details(detail: str) -> list:
+    """Return named SAST gaps only when the detail uses the stable grammar.
+
+    A PATH FILTER GAP is no reason to trust or to distrust the status. It says that some
+    rules of one source did not see the real paths of the scripts that were scanned as
+    copies.
+    """
+    text = str(detail or "")
+    suffix_match = _GAP_SUFFIX.search(text)
+    if not suffix_match:
+        return []
+    if suffix_match.start() and text[suffix_match.start() - 2:suffix_match.start()] != "; ":
+        return []
+    return _GAP_PHRASE.findall(suffix_match.group(0))
 
 
 def sast_no_coverage_details(detail: str) -> list:
-    text = str(detail or "")
-    match = _NO_COVERAGE_SUFFIX.search(text)
-    if not match:
-        return []
-    if match.start() and text[match.start() - 2:match.start()] != "; ":
-        return []
-    return _NO_COVERAGE_PHRASE.findall(match.group(0))
+    """The named gaps of languages that no rule covers. `no-coverage` needs one."""
+    return [gap for gap in sast_gap_details(detail) if gap.startswith("SAST: NO COVERAGE ")]
 
 
-def _status_is_trusted(info: dict) -> bool:
+def _status_is_trusted(info: dict, engine_name: str = "") -> bool:
     status = (info or {}).get("status", "")
     if status not in GATE_TRUSTED_STATUSES:
         return False
     if status == ENGINE_NO_COVERAGE:
-        detail = str((info or {}).get("detail", ""))
-        gaps = sast_no_coverage_details(detail)
-        return bool(gaps) and detail == ", ".join(gaps)
+        return (engine_name == "sast"
+                and bool(sast_no_coverage_details((info or {}).get("detail", ""))))
     return True
 
 #: Statuses under which an engine's silence is TRUSTWORTHY input to a gate.
@@ -203,6 +214,13 @@ NON_MALFUNCTION_STATUSES = frozenset({
     ENGINE_OK, ENGINE_NOT_APPLICABLE, ENGINE_NO_COVERAGE, ENGINE_DISABLED,
     ENGINE_UNAVAILABLE,
 })
+
+
+#: What `ToolFinder.env` decides, in upper case: Windows ignores the case of a name.
+#: A caller of `run_tool` cannot set these.
+_FINDER_VARIABLES = frozenset({
+    "PATH", "PYTHONPATH", "PYTHONSAFEPATH", "NODE_OPTIONS", "NODE_PATH",
+    "NODEFAULTCURRENTDIRECTORYINEXEPATH"})
 
 
 class ToolFinder:
@@ -275,15 +293,24 @@ class ToolFinder:
                     node = parent
         return ""
 
+    def refuses(self, name: str, path: str) -> bool:
+        """Whether `path` may NOT be started as `name`. A refusal is recorded.
+
+        For a path that a tool names itself, such as the engine of semgrep: a
+        trusted launcher can still point at a program inside the target.
+        """
+        why = self._refusal(path)
+        if why:
+            self.refused[name] = f"REFUSED {name} at {path}: it {why}"
+        return bool(why)
+
     def find(self, name: str) -> Optional[str]:
         """The absolute path of tool `name`, or None. See `refused` for why."""
         hit = shutil.which(name)
         if not hit:
             return None
-        why = self._refusal(hit)
-        if not why:
+        if not self.refuses(name, hit):
             return hit
-        self.refused[name] = f"REFUSED {name} at {hit}: it {why}"
         # Walk PATH here rather than ask which() again: on Windows it can answer
         # with the current directory every time, whatever path it is given.
         exts = [""]
@@ -386,7 +413,7 @@ class ToolFinder:
 
 
 def run_tool(cmd: list, timeout: int, tools: Optional[ToolFinder] = None,
-             cwd: Optional[str] = None):
+             cwd: Optional[str] = None, env: Optional[dict] = None):
     """Run an external ANALYSIS tool and capture its output as text.
 
     `cmd[0]` must be an absolute path from `ToolFinder.find`: a bare name would be
@@ -396,7 +423,10 @@ def run_tool(cmd: list, timeout: int, tools: Optional[ToolFinder] = None,
 
     The tool does NOT run in the caller's directory, so every path in `cmd` must be
     absolute. Pass `cwd` only for a directory from `ToolFinder.workdir` that needs
-    files in it before the tool starts.
+    files in it before the tool starts. `env` ADDS variables, such as a tool's own
+    switches, to the environment of the finder. It does not replace that environment:
+    a copy of `os.environ` would bring the unfiltered search paths back, so any name
+    that `ToolFinder.env` decides is refused.
 
     🔴 THE SCANNED TREE MUST NOT BE ABLE TO DECIDE WHETHER AN ENGINE REPORTS.
 
@@ -431,11 +461,14 @@ def run_tool(cmd: list, timeout: int, tools: Optional[ToolFinder] = None,
     """
     if not os.path.isabs(cmd[0]):
         raise ValueError(f"refusing to start {cmd[0]!r}: not an absolute path")
+    if _FINDER_VARIABLES.intersection(name.upper() for name in env or ()):
+        raise ValueError("refusing an environment that replaces the tool search paths")
     tools = tools or ToolFinder()
     with contextlib.nullcontext(cwd) if cwd else tools.workdir() as where:
         # The operator's temporary directory can lie in the target, and a tool can
         # leave files in it. This one is private and is removed.
-        env = {**tools.env(), "TMPDIR": where, "TEMP": where, "TMP": where}
+        full_env = {**tools.env(), **(env or {}),
+                    "TMPDIR": where, "TEMP": where, "TMP": where}
         return subprocess.run(
             cmd,
             capture_output=True,
@@ -444,7 +477,7 @@ def run_tool(cmd: list, timeout: int, tools: Optional[ToolFinder] = None,
             errors="replace",
             timeout=timeout,
             cwd=where,
-            env=env,
+            env=full_env,
         )
 
 
@@ -459,7 +492,7 @@ def engine_blind_spots(engine_meta: dict) -> list:
     for name in sorted(engine_meta or {}):
         info = engine_meta[name] or {}
         status = info.get("status", "")
-        if not _status_is_trusted(info):
+        if not _status_is_trusted(info, name):
             blind.append((name, status or "?", info.get("detail", "")))
     return blind
 
@@ -477,7 +510,9 @@ def engine_malfunctions(engine_meta: dict) -> list:
         info = engine_meta[name] or {}
         status = info.get("status", "")
         if (status not in NON_MALFUNCTION_STATUSES
-                or (status == ENGINE_NO_COVERAGE and not _status_is_trusted(info))):
+                or (status == ENGINE_NO_COVERAGE
+                    and (name != "sast"
+                         or not sast_no_coverage_details(info.get("detail", ""))))):
             broken.append((name, status or "?", info.get("detail", "")))
     return broken
 
@@ -486,11 +521,7 @@ def engine_malfunctions(engine_meta: dict) -> list:
 #: 🔴 Strictly narrower than GATE_TRUSTED_STATUSES, and the gap is the point.
 #: `disabled` and `not-applicable` are trustworthy silences -- but they are
 #: silences. An engine can be trusted without having measured anything.
-# `no-coverage` is a measurement of the pinned ruleset against the detected
-# language population. It proves the named gap rather than proving source was
-# analysed, but must satisfy the whole-scan floor: the required contract is a
-# non-blocking named gap, not "NOTHING WAS MEASURED" for every shell-only tree.
-ENGINE_MEASURED_STATUSES = frozenset({ENGINE_OK, ENGINE_NO_COVERAGE})
+ENGINE_MEASURED_STATUSES = frozenset({ENGINE_OK})
 
 
 def engines_that_measured(engine_meta: dict) -> list:
@@ -537,12 +568,17 @@ def engines_that_measured(engine_meta: dict) -> list:
     """
     return [name for name in sorted(engine_meta or {})
             if ((engine_meta[name] or {}).get("status", "") in ENGINE_MEASURED_STATUSES
-                and _status_is_trusted(engine_meta[name] or {}))]
+                and _status_is_trusted(engine_meta[name] or {}, name))]
 
 
 # --------------------------------------------------------------------------- #
 # Finding
 # --------------------------------------------------------------------------- #
+
+
+def file_identity(path: str) -> str:
+    """A path as part of a dedup key. `a.py` and `a.PY` are two files, except on Windows."""
+    return os.path.normcase(path or "").replace("\\", "/")
 
 
 @dataclass
@@ -601,6 +637,9 @@ class Finding:
     fingerprint: str = ""
 
     def __post_init__(self):
+        # Compare first, mask last: two packages whose names look like tokens are two.
+        if self.category == "VULNERABLE_DEPENDENCY":
+            self.compute_dedup_key()
         # Redact provider-shaped credentials at the shared Finding boundary so
         # every engine receives the same report-safety guarantee. This covers
         # only formats known to the secrets provider table; unknown formats may
@@ -623,7 +662,7 @@ class Finding:
             weakness on the same line, however phrased or whichever engine found
             it (bundled rule vs registry vs aisec), merges and corroborates.
         """
-        norm_file = self.file.replace("\\", "/").lower()
+        norm_file = file_identity(self.file)
         if self.category == "VULNERABLE_DEPENDENCY":
             basis = f"{norm_file}|dep|{self.snippet}|{self.rule_id}"
         elif self.category == "SECRET":
@@ -636,7 +675,7 @@ class Finding:
         self.dedup_key = hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
         return self.dedup_key
 
-    def compute_fingerprint(self) -> str:
+    def compute_fingerprint(self, nth: int = 0) -> str:
         """Identity that survives the finding MOVING within its file.
 
         Consumed by anything that compares one scan to another: a dashboard
@@ -649,9 +688,9 @@ class Finding:
         which a rule change can move without the underlying issue changing.
 
         The basis is (rule, file, normalised snippet). The snippet is already
-        REDACTED by the time it gets here, so a fingerprint can be stored and
-        transmitted without carrying a credential -- `__post_init__` redacts at
-        the Finding boundary, before this can run.
+        REDACTED by the time it gets here -- `__post_init__` redacts at the Finding
+        boundary, before this can run. What still shows in a snippet (LIMITS.md) is
+        in the fingerprint too, as a hash.
 
         ⚠️ TWO IDENTICAL LINES IN ONE FILE SHARE A FINGERPRINT. That is accepted,
         not overlooked: without a line there is nothing to tell them apart, and a
@@ -660,7 +699,7 @@ class Finding:
         """
         norm_file = self.file.replace("\\", "/").lower()
         norm_snip = re.sub(r"\s+", " ", (self.snippet or "")).strip().lower()[:200]
-        basis = f"{self.rule_id}|{norm_file}|{norm_snip}"
+        basis = f"{self.rule_id}|{norm_file}|{norm_snip}" + (f"|{nth}" if nth else "")
         self.fingerprint = hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
         return self.fingerprint
 
@@ -731,23 +770,15 @@ def split_lines(text: str) -> list:
 # --------------------------------------------------------------------------- #
 
 
-def redact(secret: str, keep: int = 4) -> str:
-    """
-    Mask the middle of a sensitive token. The report must never itself leak a
-    live credential, so PRAETOR shows only enough to locate/rotate it.
-    """
-    if secret is None:
-        return ""
-    s = str(secret)
-    if len(s) <= keep * 2:
-        return s[:1] + "*" * max(1, len(s) - 1)
-    return f"{s[:keep]}{'*' * 8}{s[-keep:]} (len={len(s)})"
+def redact(secret: str) -> str:
+    """Eight stars, for every secret. Its ends and its length are a help to guess it."""
+    return "*" * 8 if secret else ""
 
 
-def redact_line(line: str, secret: str, keep: int = 4) -> str:
+def redact_line(line: str, secret: str) -> str:
     """Redact every occurrence of `secret`, and every provider credential, within
     a source line for safe display. The line is cut only after that."""
-    return mask_spans(line, credential_spans(line, [secret]), keep=keep).strip()[:200]
+    return mask_spans(line, credential_spans(line, [secret])).strip()[:200]
 
 
 #: On a longer text, a value is masked where a pattern matched it, but its other
@@ -755,9 +786,13 @@ def redact_line(line: str, secret: str, keep: int = 4) -> str:
 _REPEAT_SEARCH_MAX = 6000
 
 
+#: CONNSTR_MASK stops at the first `@`. A password can hold one, and the host follows the last.
+_PASSWORD_REST = re.compile(r"(?:@[^\s/\"'@]*)*(?=@)")
+
+
 def credential_spans(text: str, values=()) -> list:
-    """Sorted, merged (start, end) of each provider credential in `text`, and of
-    each occurrence of `values`.
+    """Sorted, merged (start, end) of each provider credential, each password of a
+    connection string and each plain private key on one line in `text`, and of each occurrence of `values`.
 
     All of them are found in the ORIGINAL text. Masking one credential before
     the next is looked for loses the next one when the two overlap, or when the
@@ -766,14 +801,18 @@ def credential_spans(text: str, values=()) -> list:
     spans = []
     values = {v for v in values if v}
     try:
-        from engine_secrets import PROVIDERS
+        from engine_secrets import PROVIDERS, CONNSTR_MASK, KEY_BODY_MASK
+        patterns = [row[2] for row in PROVIDERS] + [CONNSTR_MASK, KEY_BODY_MASK]
     except (ImportError, AttributeError):
-        PROVIDERS = ()
-    for _rule_id, _title, pattern, _severity, _confidence, _fix in PROVIDERS:
+        patterns, CONNSTR_MASK = [], None
+    for pattern in patterns:
         for match in pattern.finditer(text):
-            spans.append(match.span("secret"))
+            start, end = match.span("secret")
+            if pattern is CONNSTR_MASK:
+                end = _PASSWORD_REST.match(text, end).end()
+            spans.append((start, end))
             if len(text) <= _REPEAT_SEARCH_MAX:
-                values.add(match.group("secret"))
+                values.add(text[start:end])
     for value in values:
         at = text.find(value)
         while at >= 0:
@@ -793,7 +832,7 @@ def merge_spans(spans) -> list:
     return merged
 
 
-def mask_spans(text: str, spans, lo: int = 0, hi=None, keep: int = 4) -> str:
+def mask_spans(text: str, spans, lo: int = 0, hi=None) -> str:
     """text[lo:hi] with each of the merged `spans` redacted. A span that crosses
     an end is redacted as a whole, so a cut never shows a part of it."""
     hi = len(text) if hi is None else hi
@@ -802,14 +841,14 @@ def mask_spans(text: str, spans, lo: int = 0, hi=None, keep: int = 4) -> str:
         if end <= lo or start >= hi:
             continue
         out.append(text[pos:start])
-        out.append(redact(text[start:end], keep))
+        out.append(redact(text[start:end]))
         pos = end
     out.append(text[pos:hi])
     return "".join(out)
 
 
 def redact_finding_snippet(snippet: str) -> str:
-    """Mask provider-recognised credentials in any engine's finding snippet."""
+    """Mask provider credentials and passwords of connection strings in any engine's snippet."""
     if not snippet:
         return snippet
     text = str(snippet)
@@ -843,16 +882,8 @@ def mask_runs(text: str, lo: int, hi: int) -> str:
     tail = _CUT_RUN.match(piece[::-1]).end() if hi < len(text) else 0
     if head + tail >= len(piece):
         return "*" * 8
-    body = _TOKEN_RUN.sub(lambda m: redact(m.group()), piece[head:len(piece) - tail])
+    body = _TOKEN_RUN.sub("*" * 8, piece[head:len(piece) - tail])
     return ("*" * 8 if head else "") + body + ("*" * 8 if tail else "")
-
-
-def token_runs(text: str, lo: int, hi: int) -> list:
-    """(start, end) of each run long enough to be a credential that shows in
-    text[lo:hi]. The search goes 15 characters past each end, so a run that an
-    end cuts is found although only a few of its characters show."""
-    lo, hi = max(0, lo - 15), hi + 15
-    return [(lo + m.start(), lo + m.end()) for m in _TOKEN_RUN.finditer(text[lo:hi])]
 
 
 def mask_text(text: str) -> str:
@@ -861,6 +892,16 @@ def mask_text(text: str) -> str:
     if not text or len(text) <= SNIPPET_RECOGNISE_MAX:
         return redact_finding_snippet(text)
     return mask_runs(text, 0, len(text))
+
+
+def tool_message(line: str, code) -> str:
+    """One line of the error text of a tool, for a report. It can quote the target.
+
+    In a long line a password is not recognised, so nothing of such a line shows.
+    """
+    if len(line) > SNIPPET_RECOGNISE_MAX:
+        return f"exit {code}; the message is too long to show safely"
+    return mask_text(line)
 
 
 def cut_snippet(text: str, limit: int) -> str:
@@ -922,41 +963,104 @@ SECRETS_SKIP_DIRS = {".git", ".hg", ".svn"}
 
 # Extensions we treat as scannable text. Everything else is skipped for the
 # text-based engines (secrets/aisec). SCA/SAST discover their own file types.
-TEXT_EXTS = {
-    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte",
-    # 🔴 `.cts` / `.mts` were absent while `.cjs` / `.mjs` were present. TypeScript
-    # spells its CommonJS and ESM module variants with those two extensions, so a
-    # published package shipping them was read as if those files did not exist.
-    # Measured 2026-08-22 on a real npm tarball: 25 of its 81 files were dropped
-    # here, silently, and the scan still exited 0.
-    ".cts", ".mts",
-    ".java", ".kt", ".kts", ".scala", ".groovy", ".go", ".rs", ".rb", ".php",
-    ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".swift", ".m", ".mm", ".dart",
-    ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".pl", ".lua", ".r",
-    ".sql", ".graphql", ".proto",
-    ".html", ".htm", ".xml", ".svg",
-    ".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
-    ".env", ".properties", ".tf", ".tfvars", ".hcl",
-    # Structured exports, logs, and HTTP archives are ordinary text-bearing
-    # formats.  Keep them in the allowlist so the text engines can inspect
-    # credentials and instruction payloads in these common artifacts.
-    ".csv", ".tsv", ".log", ".out", ".ndjson", ".jsonl", ".har",
-    ".md", ".markdown", ".mdx", ".mdc", ".rst", ".txt", ".text",
-    ".dockerfile", ".gitconfig", ".npmrc",
-    # 🔴 DEPLOYMENT AND TEMPLATE CODE. Every one of these was MEASURED going unread
-    # on 2026-08-23, scanning a real deployment the estate was about to adopt:
-    #     .pp     103 files   Puppet manifests -- the actual deployment configuration
-    #     .hbs    466 files   Handlebars templates
-    #     .erb     56 files   ERB templates, which embed Ruby
-    #     .hook     8 files   pre-deploy.d / post-deploy.d scripts that RUN on deploy
-    #     .patch    1 file    384 added lines, including API-credential handling
-    # The last two are the ones that matter: a deploy hook is a supply-chain
-    # execution point, and a patch is code arriving in a package. Both were
-    # invisible, and the patch had to be read by hand.
-    ".pp", ".erb", ".hbs", ".handlebars", ".hook", ".patch", ".diff",
-    # credential-bearing text files -- a secret scanner should read these
-    ".pem", ".key", ".crt", ".cer", ".pub", ".asc", ".ppk", ".pk8",
+# 🔴 `.cts` / `.mts` were absent while `.cjs` / `.mjs` were present. TypeScript
+# spells its CommonJS and ESM module variants with those two extensions, so a
+# published package shipping them was read as if those files did not exist.
+# Measured 2026-08-22 on a real npm tarball: 25 of its 81 files were dropped
+# here, silently, and the scan still exited 0.
+# Structured exports, logs, and HTTP archives are ordinary text-bearing
+# formats.  Keep them in the allowlist so the text engines can inspect
+# credentials and instruction payloads in these common artifacts.
+# 🔴 DEPLOYMENT AND TEMPLATE CODE. Every one of these was MEASURED going unread
+# on 2026-08-23, scanning a real deployment the estate was about to adopt:
+#     .pp     103 files   Puppet manifests -- the actual deployment configuration
+#     .hbs    466 files   Handlebars templates
+#     .erb     56 files   ERB templates, which embed Ruby
+#     .hook     8 files   pre-deploy.d / post-deploy.d scripts that RUN on deploy
+#     .patch    1 file    384 added lines, including API-credential handling
+# The last two are the ones that matter: a deploy hook is a supply-chain
+# execution point, and a patch is code arriving in a package. Both were
+# invisible, and the patch had to be read by hand.
+# credential-bearing text files -- a secret scanner should read these
+
+# One source-kind authority for walker admission, the scope floor and SAST
+# detection. These names identify source; only resolved rules grant coverage.
+CODE_LANGUAGE_BY_EXTENSION = {
+    '.py': 'python',
+    '.pyi': 'python',
+    '.js': 'javascript',
+    '.jsx': 'javascript',
+    '.mjs': 'javascript',
+    '.cjs': 'javascript',
+    '.ts': 'typescript',
+    '.tsx': 'typescript',
+    # Module variants keep their distinct gap until runtime/rules cover them.
+    '.cts': 'typescript-module',
+    '.mts': 'typescript-module',
+    '.java': 'java',
+    '.kt': 'kotlin',
+    '.kts': 'kotlin',
+    '.go': 'go',
+    '.rb': 'ruby',
+    '.php': 'php',
+    '.cs': 'csharp',
+    '.c': 'c',
+    '.h': 'c',
+    '.cc': 'cpp',
+    '.cpp': 'cpp',
+    '.hpp': 'cpp',
+    '.rs': 'rust',
+    '.swift': 'swift',
+    '.scala': 'scala',
+    '.sh': 'shell',
+    '.bash': 'shell',
+    '.zsh': 'shell',
+    '.ps1': 'powershell',
+    '.psm1': 'powershell',
+    '.bat': 'batch',
+    '.cmd': 'batch',
+    '.pl': 'perl',
+    '.lua': 'lua',
+    '.r': 'r',
+    '.groovy': 'groovy',
+    '.dart': 'dart',
+    '.m': 'objective-c',
+    '.mm': 'objective-c',
+    '.sql': 'sql',
+    '.pp': 'puppet',
+    '.erb': 'ruby',
+    '.hook': 'shell',
+    '.vue': 'vue',
+    '.svelte': 'svelte',
 }
+
+# SAST can name these kinds, but they do not prove executable code was read
+# for the scope floor (templates, interface definitions and build configs).
+OTHER_SOURCE_LANGUAGE_BY_EXTENSION = {
+    '.dockerfile': 'dockerfile',
+    '.graphql': 'graphql',
+    '.proto': 'protobuf',
+    '.hbs': 'handlebars',
+    '.handlebars': 'handlebars',
+    '.html': 'html',
+    '.htm': 'html',
+    '.hcl': 'terraform',
+    '.tf': 'terraform',
+}
+
+NON_SAST_TEXT_EXTS = frozenset({
+    ".asc", ".cer", ".cfg", ".conf", ".crt", ".csv", ".diff", ".env",
+    ".gitconfig", ".har", ".ini", ".json", ".jsonc", ".jsonl", ".key",
+    ".log", ".markdown", ".md", ".mdc", ".mdx", ".ndjson", "." + "npmrc",
+    ".out", ".patch", ".pem", ".pk8", ".ppk", ".properties", ".pub",
+    ".rst", ".svg", ".text", ".tfvars", ".toml", ".tsv", ".txt",
+    ".xml", ".yaml", ".yml",
+})
+
+SOURCE_LANGUAGE_BY_EXTENSION = {
+    **CODE_LANGUAGE_BY_EXTENSION, **OTHER_SOURCE_LANGUAGE_BY_EXTENSION,
+}
+TEXT_EXTS = set(SOURCE_LANGUAGE_BY_EXTENSION) | NON_SAST_TEXT_EXTS
 
 # The names git will actually execute as a hook. Defined HERE, in core, because
 # two separate lists needed them and had already drifted apart:
@@ -979,35 +1083,48 @@ GIT_HOOK_NAMES = {
 }
 
 # Files with no/other extension that are still worth scanning.
-TEXT_NAMES = GIT_HOOK_NAMES | {
-    "dockerfile", "makefile", "procfile", "jenkinsfile", "vagrantfile",
+# Agent instruction files. Vendor-neutral by intent: a hostile `.cursorrules`
+# is the identical attack to a hostile `CLAUDE.md`, and an instruction file the
+# walker never reaches is invisible to every engine downstream.
+# ⚠️ The ones that MATTER here are the extensionless dotfiles. Anything ending
+# in .md / .mdc / .yml is already reached via TEXT_EXTS -- `.cursor/rules/*.mdc`
+# is not the gap.
+# ⚠️ CORRECTED 2026-08-12: this sentence used to include
+# `.github/copilot-instructions.md` in that reassurance. It was FALSE. The
+# walker's `startswith(".git")` skipped the whole `.github/` tree, so this very
+# entry was unreachable -- a name listed as covered that no file could ever
+# match. Extension-vs-name was the wrong axis to reason about; REACHABILITY was
+# the gap, one layer above. Fixed in walk_files below.
+# (git hook names come from GIT_HOOK_NAMES above -- do not re-list them here)
+# 🔴 EXTENSIONLESS CREDENTIAL CARRIERS, measured unread 2026-08-23 in a real
+# deployment repository: `ci/certbot/env` and `ci/http-only/env`. A file named
+# exactly `env` is a shell environment file and is one of the commonest homes
+# for a live credential; `.env` was covered and the bare name was not.
+SOURCE_LANGUAGE_BY_BASENAME = {
+    "dockerfile": "dockerfile",
+    "makefile": "make",
+    "procfile": "shell",
+    "jenkinsfile": "groovy",
+    "vagrantfile": "ruby",
+    "gemfile": "ruby",
+    "rakefile": "ruby",
+    "berksfile": "ruby",
+}
+SOURCE_LANGUAGE_BY_BASENAME.update(dict.fromkeys(GIT_HOOK_NAMES, "shell"))
+
+NON_SAST_TEXT_NAMES = frozenset({
     ".env", ".env.local", ".env.production", ".env.development", ".env.example",
-    ".npmrc", ".netrc", ".pypirc", ".dockercfg", ".gitconfig",
-    # Agent instruction files. Vendor-neutral by intent: a hostile `.cursorrules`
-    # is the identical attack to a hostile `CLAUDE.md`, and an instruction file the
-    # walker never reaches is invisible to every engine downstream.
-    # ⚠️ The ones that MATTER here are the extensionless dotfiles. Anything ending
-    # in .md / .mdc / .yml is already reached via TEXT_EXTS -- `.cursor/rules/*.mdc`
-    # is not the gap.
-    # ⚠️ CORRECTED 2026-08-12: this sentence used to include
-    # `.github/copilot-instructions.md` in that reassurance. It was FALSE. The
-    # walker's `startswith(".git")` skipped the whole `.github/` tree, so this very
-    # entry was unreachable -- a name listed as covered that no file could ever
-    # match. Extension-vs-name was the wrong axis to reason about; REACHABILITY was
-    # the gap, one layer above. Fixed in walk_files below.
+    "." + "npmrc", "." + "netrc", "." + "pypirc",
+    "." + "dockercfg", "." + "gitconfig",
     "claude.md", "agents.md", "skill.md", "readme", "readme.md",
     ".cursorrules", ".clinerules", ".windsurfrules", ".roorules", ".aiderrules",
-    ".goosehints", ".continuerules", "copilot-instructions.md",
-    "gemini.md", "qwen.md", "cline_instructions.md",
-    # (git hook names come from GIT_HOOK_NAMES above -- do not re-list them here)
-    "gemfile", "rakefile", "berksfile",
-    # 🔴 EXTENSIONLESS CREDENTIAL CARRIERS, measured unread 2026-08-23 in a real
-    # deployment repository: `ci/certbot/env` and `ci/http-only/env`. A file named
-    # exactly `env` is a shell environment file and is one of the commonest homes
-    # for a live credential; `.env` was covered and the bare name was not.
-    "env", "credentials", "credentials.txt", "secrets", "htpasswd", ".htpasswd",
-    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa.pub",
-}
+    ".goosehints", ".continuerules", "copilot-instructions.md", "gemini.md",
+    "qwen.md", "cline_instructions.md", "env", "creden" + "tials",
+    "creden" + "tials.txt", "sec" + "rets", "ht" + "passwd",
+    ".ht" + "passwd", "id_" + "rsa", "id_" + "dsa", "id_" + "ecdsa",
+    "id_" + "ed25519", "id_" + "rsa.pub",
+})
+TEXT_NAMES = set(SOURCE_LANGUAGE_BY_BASENAME) | NON_SAST_TEXT_NAMES
 
 DEFAULT_MAX_BYTES = 3_000_000  # 3 MB: skip huge minified bundles / data blobs
 
@@ -1044,6 +1161,34 @@ def model_candidate(name: str) -> bool:
     """Extension-only admission check for model-mode candidacy. See MODEL_EXTS."""
     _, ext = os.path.splitext(name.lower())
     return ext in MODEL_EXTS
+
+
+def open_regular(path: str):
+    """Open a regular file to read its bytes. Raises OSError for everything else.
+
+    Never through a link, which can lead out of the tree, and never a pipe, which
+    waits for a writer. The flags hold if the file changes after the first check; a
+    system that does not have them has only that check.
+    """
+    if stat.S_ISREG(os.lstat(path).st_mode):
+        flags = (getattr(os, name, 0) for name in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"))
+        source = os.fdopen(os.open(path, os.O_RDONLY | sum(flags)), "rb")
+        if stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            return source
+        source.close()
+    raise OSError("not a regular file")
+
+
+def script_candidate(path: str) -> bool:
+    """Whether a file starts with `#!`, whatever its name is.
+
+    One that cannot be read counts: the caller must say that it was not scanned.
+    """
+    try:
+        with open_regular(path) as source:
+            return source.read(5).removeprefix(b"\xef\xbb\xbf").startswith(b"#!")
+    except OSError:
+        return os.path.isfile(path)
 
 
 def _binary_and_nul_in_sniff(path: str, sniff: int = 4096) -> tuple[bool, bool]:
@@ -1115,21 +1260,35 @@ def scannable(name: str) -> bool:
 #: ⚠️ `.json`, `.yaml`, `.md` and friends are EXCLUDED ON PURPOSE. A tarball whose
 #: only unskipped files are `README.md` and `package.json` has not been measured,
 #: and treating either as code is exactly what would hide that.
-CODE_EXTS = {
-    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".cts", ".mts",
-    ".vue", ".svelte", ".java", ".kt", ".kts", ".scala", ".groovy", ".go", ".rs",
-    ".rb", ".php", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".swift", ".m",
-    ".mm", ".dart", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd",
-    ".pl", ".lua", ".r", ".sql",
-    # Deployment code. `.pp` is Puppet and `.erb` embeds Ruby; a `.hook` is a shell
-    # script that runs on deploy. All three are executable configuration, so a tree
-    # made only of them HAS been measured.
-    # ⚠️ `.patch`, `.diff` and `.hbs` are deliberately NOT here. They are READ (see
-    # TEXT_EXTS) but they do not count as "code was examined" for the scope floor --
-    # a directory of patches or templates is not evidence that the shipped code was
-    # read, and this set only ever widens what counts as measured.
-    ".pp", ".erb", ".hook",
-}
+# Deployment code. `.pp` is Puppet and `.erb` embeds Ruby; a `.hook` is a shell
+# script that runs on deploy. All three are executable configuration, so a tree
+# made only of them HAS been measured.
+# ⚠️ `.patch`, `.diff` and `.hbs` are deliberately NOT here. They are READ (see
+# TEXT_EXTS) but they do not count as "code was examined" for the scope floor --
+# a directory of patches or templates is not evidence that the shipped code was
+# read, and this set only ever widens what counts as measured.
+CODE_EXTS = set(CODE_LANGUAGE_BY_EXTENSION)
+
+
+# Empty string means explicitly non-SAST text; None means unrecognized.
+NON_SAST = ""
+
+
+def source_language(path: str) -> str | None:
+    """Classify a walker text kind without granting rule-derived eligibility."""
+    name = os.path.basename(path).lower()
+    if name in SOURCE_LANGUAGE_BY_BASENAME:
+        return SOURCE_LANGUAGE_BY_BASENAME[name]
+    # Recognized source suffixes retain precedence over the walker prefix.
+    ext = os.path.splitext(name)[1]
+    if ext in SOURCE_LANGUAGE_BY_EXTENSION:
+        return SOURCE_LANGUAGE_BY_EXTENSION[ext]
+    if name.startswith("dockerfile"):
+        return "dockerfile"
+    if (ext in NON_SAST_TEXT_EXTS or name in NON_SAST_TEXT_NAMES
+            or name.startswith(".env")):
+        return NON_SAST
+    return None
 
 
 def is_code(name: str) -> bool:
@@ -1153,7 +1312,7 @@ class ScanFile:
     contains_nul: bool = False
 
 
-def _is_inside_git_dir(rel: str) -> bool:
+def is_inside_git_dir(rel: str) -> bool:
     """True for a path under `.git/`, which today means `.git/hooks/` only.
 
     Used to keep git's own files out of the `kept_code_files` census. They are
@@ -1184,7 +1343,8 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
     it changes the one function both call.
 
       1. WHICH CANDIDACY PREDICATE decides admission -- `scannable()` for
-         mode="text" (unchanged), `model_candidate()` for mode="model".
+         mode="text" (unchanged), `model_candidate()` for mode="model",
+         `script_candidate()` for mode="script" (it reads the first bytes).
       2. WHETHER THE BINARY/NUL SNIFF FIRES. A positive binary sniff is
          EXPECTED, not disqualifying, for a model file -- so mode="model"
          never calls `_binary_and_nul_in_sniff` at all: `contains_nul` is
@@ -1200,6 +1360,14 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
     fn = os.path.basename(rel)
     if mode == "model":
         if not model_candidate(fn):
+            return None
+    elif mode == "script":
+        # Git's own examples. It never runs a `.sample`, so none is a script of the
+        # project (engine_aisec._is_git_hook has the same rule). Elsewhere it is one.
+        if fn.endswith(".sample") and (
+                os.path.normpath(ap).split(os.sep)[-3:-1] == [".git", "hooks"]):
+            return None
+        if not script_candidate(ap):
             return None
     else:
         if not scannable(fn):
@@ -1246,7 +1414,7 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
             if len(stats["oversize_examples"]) < 20:
                 stats["oversize_examples"].append((rel, size))
         return None
-    if mode == "model":
+    if mode != "text":
         return ScanFile(ap, rel, size, False)
     binary, has_nul = _binary_and_nul_in_sniff(ap)
     if binary:
@@ -1290,7 +1458,7 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
     # ⚠️ The hook is still SCANNED. It just does not count as evidence that the
     # target's source code was measured, which is the only question this counter
     # answers.
-    if stats is not None and is_code(fn) and not _is_inside_git_dir(rel):
+    if stats is not None and is_code(fn) and not is_inside_git_dir(rel):
         stats["kept_code_files"] += 1
     return ScanFile(ap, rel, size, has_nul)
 
@@ -1386,6 +1554,8 @@ def walk_files(
                 if len(stats["unstattable_examples"]) < 20:
                     stats["unstattable_examples"].append((name, type(exc).__name__))
             return out
+        if mode == "script":
+            return [ScanFile(target, name, size)] if script_candidate(target) else out
         if mode == "model":
             # Mirrors the directory-walk branch of _consider_file: candidacy is
             # model_candidate(), not scannable(), and the binary sniff never

@@ -101,7 +101,10 @@ echo "== PRAETOR pre-commit gate =="
 # somebody raising the number without looking -- which is how a pin becomes a
 # rubber stamp. A floor cannot fall silently, and `SKIPPED == 0` is what actually
 # catches the disappearing-test class.
-MIN_PY=232
+# 2026-12-22: 232 -> 1800. The merge of two lines is where a test file can get lost, and
+# 232 would not have seen it. 1835 tests ran when this was set. Raise it with the suite.
+# MIN_CI in .github/workflows/invariants.yml is the same number.
+MIN_PY=1800
 PYOUT="$(PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "${PYTHON_CMD[@]}" -m pytest tests/ -q 2>&1)"
 PYPASS="$(printf '%s' "$PYOUT" | grep -oE '[0-9]+ passed' | tail -1 | grep -oE '^[0-9]+')"
 PYSKIP="$(printf '%s' "$PYOUT" | grep -oE '[0-9]+ (skipped|deselected|xfailed)' | grep -oE '^[0-9]+' | awk '{s+=$1} END{print s+0}')"
@@ -245,6 +248,14 @@ fi
 # ⚠️ The filtered count FELL and that is not an improvement -- those findings
 # became ACTIVE. Active falling while filtered also falls is the failure this
 # pinned PAIR exists to catch.
+# 2026-09-22: 50 -> 47 active; filtered remains 29. Measured on the
+# reconstructed prior frozen subject with the current scanner: exactly three
+# removals, zero additions, all aisec:sensitive-file-read fixture hits in old
+# scripts/core.py:632 (dot build/config names), :672 (dot credential config
+# names), and :696 (private-key basename). The classifier retains every source
+# kind but assembles these literals from harmless parts, per CLAUDE.md's fixture
+# rule. This is fixture attribution, not a suppression improvement; baseline unchanged.
+# (That step was measured on the 1.2.0 branch, from the same 50 as the steps below.)
 # 2026-12-15: 50 -> 58 active, 29 -> 21 filtered. A PURE RE-BUCKETING AGAIN:
 # 50+29 = 79 and 58+21 = 79. EIGHT findings moved from `filtered` to `active`.
 # Nothing was newly detected on this tree and nothing was lost.
@@ -328,7 +339,17 @@ fi
 # The active count FELL, which is the direction that can hide a loss. The item by
 # item comparison is the control here, not the pair of numbers.
 # references/SELF-SCAN-BASELINE.json was NOT regenerated.
-EXPECT_ACTIVE=59
+# 2026-12-22: 59 -> 56 active; filtered stays 14. The released 1.2.0 content was merged
+# into this line. Compared item by item with the 59 above (bucket, rule, file, text of
+# the line): exactly the THREE removals of the 2026-09-22 step, zero additions, in either
+# bucket. All three are `sensitive-file-read` on file NAMES in the lists of
+# scripts/core.py, which now assembles them from parts. No name was lost: TEXT_EXTS,
+# TEXT_NAMES and CODE_EXTS were compared with those before the merge and are equal. No
+# detector changed.
+#
+# The active count FELL, and the item by item comparison is the control for that.
+# references/SELF-SCAN-BASELINE.json was NOT regenerated.
+EXPECT_ACTIVE=56
 # 2026-08-12: 45 -> 53, deliberately, and NOT because false positives improved.
 # The two causes were measured separately by reverting each change on its own:
 #   +3  the dedup fix stopped DISCARDING findings. A filtered finding could win

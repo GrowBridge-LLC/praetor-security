@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 jobs:
-  # A SECOND JOB, because the one below deliberately installs no tools -- the
-  # invariant tests must not need the tools they guard.
+  # A SECOND JOB, because the invariant tests in the one below must not need the
+  # tools they guard: they capture argv and start nothing.
   #
   # 🔴 WHY THIS EXISTS. engine_sast pins `--x-ignore-semgrepignore-files`, which is
   # what stops a `.semgrepignore` committed to a scanned repo from switching the
@@ -28,15 +28,31 @@ jobs:
   # every SAST test monkeypatches `core.run_tool` -- so the engine's central scope
   # guarantee was pinned to an unstable flag with zero automated detection, and the
   # first sign of a rename would have been users' scans quietly changing behaviour.
-  semgrep-live:
+  #
+  # A matrix adds the version to the name of its job, for example
+  # "invariants (3.10)", and a required check is found by its exact name. So the
+  # matrix jobs have names of their own, and `semgrep-live` and `invariants` at the
+  # end of this file report under the required names.
+  semgrep-live-matrix:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.14']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
         with:
-          python-version: '3.14'
+          python-version: ${{ matrix.python-version }}
+      # Before semgrep is installed, so that this runs through docker as in publish.yml.
+      # The first run of that check must not be the release itself.
+      - name: Build the wheel, install it and scan with it
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+          bash tests/wheel_install_check.sh
       - name: Install semgrep
-        run: python -m pip install --upgrade pip semgrep
+        run: python -m pip install --upgrade pip 'semgrep==1.177.0'
       - name: Live scope-guarantee check against a real semgrep
         # BOTH the exit code AND the output marker, as defence in depth.
         # ⚠️ THE ORIGINAL JUSTIFICATION HERE WAS FALSE. It claimed the author's box
@@ -59,14 +75,18 @@ jobs:
             exit 1
           fi
 
-  invariants:
+  invariants-matrix:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.14']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
         with:
-          # 🔴 MUST MATCH tests/precommit.sh, WHICH PINS py -3.14.
+          # The supported floor and newest supported interpreter are both gates.
           #
           # rust/praetor-core/src/unicode_tables.rs is GENERATED from Python's
           # unicodedata, so its content is a function of the interpreter. This
@@ -77,25 +97,25 @@ jobs:
           #
           # A local gate that pins the interpreter making it pass is a tautology,
           # not a verification. If these two pins ever drift again the generator
-          # now says WRONG INTERPRETER rather than STALE, which is the difference
+          # now says OK (NEWER TABLE) rather than STALE, which is the difference
           # between "regenerate" and "regenerating loses 4,302 code points".
           # Re-derive by rendering under Unicode 16.0.0 and 15.1.0 and differencing
           # covered code-point sets (142,179 -> 137,877); the value changes with tables.
-          python-version: '3.14'
+          python-version: ${{ matrix.python-version }}
 
-      # Deliberately no requirements install: the invariant tests must not need
-      # the tools they guard. They capture argv without executing anything, which
-      # is the same property they assert about PRAETOR itself.
+      # The invariant tests do not need the tools they guard. They capture argv
+      # without executing anything, which is the same property they assert about
+      # PRAETOR itself. Semgrep is installed for the SAST coverage tests in this
+      # suite, which compare PRAETOR with the pinned version; without it they fail.
       #
-      # PyYAML is not one of those tools and not a runtime dependency -- PRAETOR
-      # has none, on purpose. It parses the bundled ruleset so
+      # PyYAML is not a runtime dependency -- PRAETOR has none, on purpose. It parses the bundled ruleset so
       # test_bundled_ruleset_is_wellformed.py can validate it. Without it that
       # module hit `pytest.importorskip` and CI silently collected SIX FEWER
       # TESTS than either developer machine ("collected 188 items / 1 skipped"),
       # so nothing verified the offline ruleset that IS the SAST engine's
       # coverage under --no-registry.
-      - name: Install test dependencies
-        run: python -m pip install --upgrade pip pytest pyyaml
+      - name: Install test dependencies and pinned Semgrep
+        run: python -m pip install --upgrade pip pytest pyyaml 'semgrep==1.177.0'
 
       - name: Run invariant tests
         # 🔴 A SKIPPED TEST IS INDISTINGUISHABLE FROM A PASSING ONE.
@@ -120,8 +140,36 @@ jobs:
           # this was cheap.
           COLLECTED="$(grep -oE 'collected [0-9]+ items' pytest.out | grep -oE '[0-9]+' | head -1)"
           COLLECTED="${COLLECTED:-0}"
-          MIN_CI=232
+          MIN_CI=1800
           if [ "$COLLECTED" -lt "$MIN_CI" ]; then
             echo "::error::collected $COLLECTED tests, floor is $MIN_CI -- tests disappeared. Raise MIN_CI deliberately if they were removed on purpose."
             exit 1
           fi
+
+  # THE REQUIRED CHECKS. `if: always()` is load-bearing: without it a failed matrix
+  # makes this job SKIPPED, and a skipped required check counts as passed. The result
+  # is `success` only when every version passed; failure, cancelled and skipped fail.
+  # Both guarded by tests/test_version_consistency.py.
+  semgrep-live:
+    needs: semgrep-live-matrix
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every version of the matrix passed
+        env:
+          RESULT: ${{ needs.semgrep-live-matrix.result }}
+        run: |
+          echo "matrix result: $RESULT"
+          [ "$RESULT" = success ]
+
+  invariants:
+    needs: invariants-matrix
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every version of the matrix passed
+        env:
+          RESULT: ${{ needs.invariants-matrix.result }}
+        run: |
+          echo "matrix result: $RESULT"
+          [ "$RESULT" = success ]

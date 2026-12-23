@@ -20,7 +20,7 @@
 #     rev: vX.Y.Z
 #     hooks:
 #       - id: praetor
-#         additional_dependencies: ["semgrep", "pip-audit"]
+#         additional_dependencies: ["semgrep==1.177.0", "pip-audit"]
 #         args: ["--engines", "all"]
 #
 # The default hook below runs a fast, secrets-only, HIGH-and-above profile --

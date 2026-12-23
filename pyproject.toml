@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "praetor-security"
-version = "1.1.1"
+version = "2.0.0"
 description = "Multi-engine static security analysis (SAST, secrets, SCA, AI-security, serialized-model) for code, repos, and AI-agent skills/plugins/MCP servers. Reads, never runs."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 license = { file = "LICENSE" }
 keywords = [
     "security", "sast", "secrets", "sca", "static-analysis",
@@ -35,7 +35,7 @@ dependencies = []
 [project.optional-dependencies]
 # The external engines. Installing these is optional -- PRAETOR reports an engine
 # as `unavailable` rather than silently reporting zero findings.
-sast = ["semgrep"]
+sast = ["semgrep==1.177.0"]
 sca = ["pip-audit"]
 # pyyaml is TEST-ONLY: it parses the bundled ruleset for
 # test_bundled_ruleset_is_wellformed.py. It was undeclared, so CI installed
@@ -51,7 +51,8 @@ Repository = "https://github.com/GrowBridge-LLC/praetor-security"
 Issues = "https://github.com/GrowBridge-LLC/praetor-security/issues"
 
 [tool.setuptools]
-package-dir = { "" = "scripts" }
+package-dir = { "" = "scripts", "praetor_rules" = "rules" }
+packages = ["praetor_rules"]
 # 🔴 HAND-KEPT, AND IT HAS ALREADY FAILED ONCE. `chains` and `capability`
 # shipped in two commits without being added here. Nothing in the test suite
 # noticed, because every test imports from the source tree -- the break only
@@ -64,14 +65,12 @@ py-modules = [
     "engine_sast", "engine_secrets", "engine_sca", "engine_aisec", "engine_model",
 ]
 
-# The bundled offline Semgrep rules.
+# The bundled offline Semgrep rules, as a package of data files beside the modules.
 #
-# NOT package-data: that only attaches to a real package, and this project ships
-# flat py-modules. Declaring it there built a wheel with no rules in it, so an
-# installed `--no-registry` run found nothing. data-files installs relative to
-# sys.prefix, which _find_bundled_rules() in praetor.py searches.
-[tool.setuptools.data-files]
-"share/praetor/rules" = ["rules/semgrep-praetor.yaml"]
+# Not data-files: where those land depends on the way of the install, and four ways were
+# missed. engine_sast.bundled_rules_folder() names the one place.
+[tool.setuptools.package-data]
+praetor_rules = ["semgrep-praetor.yaml", "aisec-flag-allowlist.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

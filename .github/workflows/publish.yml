@@ -23,40 +23,22 @@ jobs:
         with:
           python-version: "3.14"
 
+      # A wrong tag would publish another version number, which PyPI never gives back.
+      - name: Verify that the tag is the version of the package
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)"
+          echo "tag $GITHUB_REF_NAME, package version $version"
+          [ "$GITHUB_REF_NAME" = "v$version" ]
+
       - name: Build wheel and sdist
         run: |
           python -m pip install --upgrade build
           python -m build
 
-      # PRAETOR's bundled ruleset ships via [tool.setuptools.data-files], not
-      # package-data, because this project ships flat py-modules rather than a
-      # real package -- package-data only attaches to a package and produced a
-      # wheel with no rules in it the one time it was tried. data-files installs
-      # relative to sys.prefix, which is a genuinely different code path in some
-      # install schemes (isolated build environments, user installs) than a
-      # straight `pip install` into a checkout. Prove the built wheel actually
-      # carries the rules before anything gets published, in a venv that has
-      # never seen this source tree -- catches "reports zero SAST findings once
-      # actually installed from PyPI" before it ships, not after.
+      # Catches a wheel without the rules before it ships, not after. The check runs on
+      # each pull request as well, see invariants.yml.
       - name: Verify the bundled ruleset survives a real wheel install
-        run: |
-          python -m venv /tmp/praetor-install-check
-          /tmp/praetor-install-check/bin/pip install dist/*.whl
-          cd /tmp
-          /tmp/praetor-install-check/bin/praetor --no-registry --version
-          /tmp/praetor-install-check/bin/python -c "
-          import subprocess, sys
-          out = subprocess.run(
-              [sys.executable.replace('python', 'praetor'), '--no-registry', '--format', 'json', '--out', '/tmp/praetor-install-check-report', str('.')],
-              cwd='/tmp', capture_output=True, text=True,
-          )
-          import json, pathlib
-          report = json.loads(pathlib.Path('/tmp/praetor-install-check-report/praetor-report.json').read_text())
-          engines = report.get('meta', {}).get('engines', {})
-          sast = engines.get('sast', {})
-          assert sast.get('status') != 'unavailable', f'SAST engine reports unavailable from an installed wheel -- bundled ruleset did not survive install: {sast}'
-          print('bundled ruleset found from installed wheel:', sast)
-          "
+        run: bash tests/wheel_install_check.sh
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

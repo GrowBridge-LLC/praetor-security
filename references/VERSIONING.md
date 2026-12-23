@@ -10,7 +10,7 @@ codes**, its **JSON schema**, and what its silence means.
 
 | Number | Where | What it describes |
 |---|---|---|
-| **tool version** | `pyproject.toml`, `praetor --version`, the git tag | the distribution |
+| **tool version** | `pyproject.toml`, `praetor --version`, `rust/Cargo.toml`, the default of `action.yml`, the git tag | the distribution |
 | **`schema_version`** | the JSON report | the machine-readable output contract |
 
 They are **not** kept in lockstep, deliberately. A rule addition bumps the tool
@@ -117,3 +117,8 @@ config inside `vendor/` is now reachable. Under the rule above those are PATCH-
 class corrections; the release is MINOR because it also adds an engine and two
 report sections. **The CHANGELOG says so at the top of the entry**, because a
 team whose gate turns red deserves to find the reason in the first paragraph.
+
+**`2.0.0` is MAJOR because a default changes a verdict.** An inline ignore marker
+filtered a finding by default; now it needs `--honor-inline-ignores`. From this
+version the Rust crates carry the number of the tool: one main line, one version. The
+number does not say that the port is finished. The command that ships is the Python one.
