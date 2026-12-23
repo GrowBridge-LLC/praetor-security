@@ -58,7 +58,8 @@ These fixes can make a gate fail that passed before. The finding was there befor
 - Shell has no bundled rules. With `--no-registry` the report says `NO COVERAGE (shell)`.
 - A match on a very long line can be missed when it is itself longer than 1024 characters.
 - The SCA tools send the names and versions of your packages to their advisory services.
-- The tool lookup on Windows, and the runs in WSL and Docker, were tested with stand-ins only.
+- The tool lookup on Windows, and the runs in WSL, were tested with stand-ins only. The runs
+  in Docker were tested on Linux.
 - `NO FINDING` does not mean safe.
 
 `references/LIMITS.md` has the full list.

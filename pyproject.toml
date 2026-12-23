@@ -68,8 +68,8 @@ py-modules = [
 #
 # NOT package-data: that only attaches to a real package, and this project ships
 # flat py-modules. Declaring it there built a wheel with no rules in it, so an
-# installed `--no-registry` run found nothing. data-files installs relative to
-# sys.prefix, which _find_bundled_rules() in praetor.py searches.
+# installed `--no-registry` run found nothing. Where data-files land depends on the way
+# of the install: installed_rules_folders() in engine_sast.py finds them.
 [tool.setuptools.data-files]
 "share/praetor/rules" = ["rules/semgrep-praetor.yaml", "rules/aisec-flag-allowlist.json"]
 

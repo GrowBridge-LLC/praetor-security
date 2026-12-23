@@ -288,16 +288,18 @@ def _is_local_config(config: str) -> bool:
 def installed_rules_folders(modules: str) -> list:
     """Where a wheel puts the bundled rules. `modules` is the folder of the modules.
 
-    The installer writes a list of the files beside the modules. It is asked first, because
-    the place depends on the way of the install: below the user base with `--user`, and
-    below /usr/local for the system Python of Debian and Ubuntu, whose prefix is /usr.
-    With `--target` that list is wrong, and the rules are below the folder of the modules.
+    With `--target` they are below the folder of the modules. The list of files that the
+    installer writes is wrong then, and can lead to a place that is not ours: so that folder
+    is first. In all other cases the list is right. It is needed, because the place depends
+    on the way of the install: below the user base with `--user`, and below /usr/local for
+    the system Python of Debian and Ubuntu, whose prefix is /usr.
     """
-    listed = [os.path.dirname(os.path.normpath(package.locate_file(file)))
+    listed = [os.path.dirname(os.path.normpath(str(package.locate_file(file))))
               for package in importlib.metadata.distributions(name="praetor-security", path=[modules])
               for file in package.files or [] if file.name == "semgrep-praetor.yaml"]
-    return listed + [os.path.join(prefix, "share", "praetor", "rules")
-                     for prefix in (modules, sys.prefix, os.path.dirname(sys.prefix))]
+    beside, *prefixes = [os.path.join(prefix, "share", "praetor", "rules")
+                         for prefix in (modules, sys.prefix, os.path.dirname(sys.prefix))]
+    return [beside, *listed, *prefixes]
 
 
 def _default_bundled_rules_path() -> str:

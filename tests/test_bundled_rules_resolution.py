@@ -75,7 +75,7 @@ def test_missing_everywhere_returns_a_path_rather_than_raising(tmp_path, monkeyp
     ("base/lib/python3.12/site-packages", "base"),             # venv, --user, --prefix
     ("usr/local/lib/python3.12/dist-packages", "usr/local"),   # Debian, sys.prefix is /usr
     ("base/Python312/site-packages", "base"),                  # --user on Windows
-    ("target", "target"),                                      # --target
+    ("repo/lib/target", "repo/lib/target"),                    # --target
 ])
 def test_the_rules_are_found_where_the_installer_put_them(tmp_path, modules, data):
     """Two installs were missed, each by a list of places that had one place too few.
@@ -93,8 +93,9 @@ def test_the_rules_are_found_where_the_installer_put_them(tmp_path, modules, dat
     old = tmp_path / "usr" / "share" / "praetor" / "rules"
     shutil.copytree(source, old)
     listed = os.path.relpath(rules / "semgrep-praetor.yaml", folder).replace(os.sep, "/")
-    if data == "target":    # pip moves the files after it wrote the list
+    if data == "repo/lib/target":    # pip moves the files after it wrote the list
         listed = "../../" + listed
+        shutil.copytree(source, tmp_path / "repo" / "share" / "praetor" / "rules")
     (info / "METADATA").write_text("Name: praetor-security\nVersion: 2.0.0\n", encoding="utf-8")
     (info / "RECORD").write_text(f"praetor.py,,\n{listed},,\n", encoding="utf-8")
     code = (f"import sys; sys.prefix = {str(tmp_path / 'usr')!r}; import praetor, engine_sast; "
@@ -109,4 +110,4 @@ def test_the_rules_are_found_where_the_installer_put_them(tmp_path, modules, dat
     assert ask() == [str(folder), str(rules), str(rules / "semgrep-praetor.yaml")]
     # Without the list, for example in a system package, the prefix still counts.
     (info / "RECORD").unlink()
-    assert ask()[1] == str(rules if data == "target" else old)
+    assert ask()[1] == str(rules if data == modules else old)
