@@ -894,6 +894,16 @@ def mask_text(text: str) -> str:
     return mask_runs(text, 0, len(text))
 
 
+def tool_message(line: str, code) -> str:
+    """One line of the error text of a tool, for a report. It can quote the target.
+
+    In a long line a password is not recognised, so nothing of such a line shows.
+    """
+    if len(line) > SNIPPET_RECOGNISE_MAX:
+        return f"exit {code}; the message is too long to show safely"
+    return mask_text(line)
+
+
 def cut_snippet(text: str, limit: int) -> str:
     """Mask credentials in `text`, then keep at most `limit` characters.
 

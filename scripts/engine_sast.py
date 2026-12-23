@@ -1370,7 +1370,7 @@ def _docker_daemon_ready(docker: str, timeout: int = 10, tools=None) -> tuple:
         return False, f"the daemon could not be probed ({e})"
     if r.returncode != 0 or not r.stdout.strip():
         said = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()
-        why = said[0][:160] if said else f"exit {r.returncode}"
+        why = core.tool_message(said[0], r.returncode)[:160] if said else f"exit {r.returncode}"
         return False, f"the daemon is unreachable ({why})"
     return True, ""
 
@@ -1408,7 +1408,7 @@ def _probe_semgrep(cmd: list, timeout: int = 60, tools=None) -> tuple:
     lines = [ln for ln in split_lines((r.stdout or "").strip()) if ln.strip()]
     if r.returncode != 0 or not lines:
         said = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()
-        detail = said[0][:160] if said else f"exit {r.returncode}, no output"
+        detail = core.tool_message(said[0], r.returncode)[:160] if said else f"exit {r.returncode}, no output"
         return False, f"is present but not runnable ({detail})"
     return True, f"semgrep {lines[0].strip()}"
 
@@ -1761,7 +1761,8 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
                 # semgrep breaks long lines, so a part of the URL can be on this one.
                 return None, (f"exit {r.returncode}, no output; the message of semgrep is not "
                               "shown, because it can hold the private part of a config URL")
-            return None, (core.mask_text(split_lines(err)[-1]) if err else f"exit {r.returncode}, no output")
+            return None, (core.tool_message(split_lines(err)[-1], r.returncode) if err
+                          else f"exit {r.returncode}, no output")
         try:
             return json.loads(out), ("" if r.returncode in (0, 1)
                                      else f"semgrep ended with exit {r.returncode}")

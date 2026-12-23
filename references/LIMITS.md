@@ -45,7 +45,8 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   more on another line. A secret that PRAETOR does not report prints, and so does a file name.
   CHANGELOG lists the known cases under "What can still print".
 - **What a mask shows.** A masked secret prints as eight stars, without its length. The snippet
-  of a `secrets` finding ends at the first secret of the line. The confidence of a finding,
+  of a `secrets` finding ends at the first secret of the line. A private key block shows only
+  the start of its header and `(redacted)`. The confidence of a finding,
   and the words "low entropy" or "high entropy", tell a little about the value.
 - **A fingerprint does not tell that a secret has another value.** Another value in the same
   place has the same fingerprint. So has a new line in the same file with the same text before
@@ -266,7 +267,7 @@ credential.
 | Cap | What it drops | How it discloses |
 |---|---|---|
 | `--max-file-size` (3 MB) | the whole file, every engine | `file-too-large-skipped` finding + `meta.scope.oversize_files` |
-| 4000-char line | the UNANCHORED secrets passes only; provider and connection-string rules still run in overlapping windows | `secrets-long-line-skip` finding, naming which passes ran |
+| 4000-char line | the UNANCHORED secrets passes only; provider and connection-string rules read the whole line | `secrets-long-line-skip` finding, naming which passes ran |
 | 6000-char line | homoglyph scanning and the decoded-payload pass; INJECTION and EXFIL still run in overlapping windows on the line and on a whitespace-collapsed copy. `markdown-image-exfil` is also checked on the whole long line. A match whose span exceeds the overlap even after collapse is a named gap (see aisec above). Line-oriented suppression keeps a finding on such a line without examining it | `aisec-long-line-skip` finding, naming which passes skipped and which ran in windows |
 | decode depth 1 | anything wrapped more than once | stated here; no per-file finding |
 | `--exclude`, skip dirs | matching paths | `meta.scope.skipped_dirs`, `excluded_by_pattern` |

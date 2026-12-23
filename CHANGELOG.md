@@ -187,6 +187,9 @@ as eight stars, without its length. The snippet of a `secrets` finding ends at t
 its line. Nothing after that shows. No description names an entropy or a length that was
 measured from the value. It says "of low entropy" where that is the reason for the filter.
 
+The error text of semgrep, docker, pip-audit, osv-scanner and npm goes through the same mask.
+A line of it with more than 1000 characters is not shown.
+
 **What to do:** if a report with a finding of a password left your hands, change that password.
 **The `fingerprint` of such a finding changes once.** A baseline or a suppression that uses it
 must be made again. After that it does not depend on the value, so two assignments in one file
@@ -198,8 +201,8 @@ fingerprint holds the place of the secret on its line, so a second secret on a k
 The secrets engine masked the password of a connection string. An aisec or SAST finding on the
 same line printed it. Each engine now masks it where the text holds the whole string and has at
 most 1000 characters. The mask goes to the last `@` before a `/`, a quote or white space. The
-text of a finding, and with it its fingerprint, can change. Other reported secrets can still print in the finding
-of another engine: see "What can still print" below.
+text of a finding, and with it its fingerprint, can change. Other reported secrets can still
+print in the finding of another engine: see "What can still print" below.
 
 ### Fixed — an installed PRAETOR has one place for its rules
 

@@ -635,7 +635,8 @@ def test_the_private_part_of_a_config_url_is_never_shown(
     assert "https://" in detail or case in ("scan fails", "message in two lines"), detail
 
 
-def test_the_failure_text_of_semgrep_goes_through_the_mask(semgrep, capsys, monkeypatch):
+@pytest.mark.parametrize("more", ["", " y" * 500])
+def test_the_failure_text_of_semgrep_goes_through_the_mask(semgrep, capsys, monkeypatch, more):
     _write(semgrep, app__py="# text")
     semgrep.answer = lambda cmd: (7, "") if "--config" in cmd else None
     real = core.run_tool
@@ -643,13 +644,15 @@ def test_the_failure_text_of_semgrep_goes_through_the_mask(semgrep, capsys, monk
     def with_message(cmd, **kw):
         done = real(cmd, **kw)
         if done.returncode == 7:
-            done.stderr = "bad line: DB=postgres" + "://app:Zq7vX4k9@db/x"
+            done.stderr = "bad line: DB=postgres" + "://app:Zq7vX4k9@db/x" + more
         return done
 
     monkeypatch.setattr(core, "run_tool", with_message)
     _rc, _found, sast, _ = _praetor(semgrep, capsys)
     assert sast["status"] == "error"
-    assert "bad line: DB=postgres" + "://app:********@db/x" in sast["detail"], sast
+    assert "Zq7vX4k9" not in sast["detail"]
+    assert ("exit 7; the message is too long to show safely" if more
+            else "bad line: DB=postgres" + "://app:********@db/x") in sast["detail"], sast
 
 
 def test_a_config_without_a_private_part_is_shown_as_it_is():

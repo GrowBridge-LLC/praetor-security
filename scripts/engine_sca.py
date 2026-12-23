@@ -201,7 +201,8 @@ def _run_osv(target: str, excludes=None, tools=None) -> dict:
         for said in (r.stderr or "").splitlines():
             if _OSV_NO_SUCH_FLAG.match(said):
                 return {"ok": True, "status": "error",
-                        "detail": f"osv-scanner is too old, upgrade it: {said[:160]}",
+                        "detail": "osv-scanner is too old, upgrade it: "
+                                  + core.tool_message(said, r.returncode)[:160],
                         "findings": []}
     if not out:
         # No output => osv-scanner analysed NOTHING. This must NEVER be reported as
@@ -359,7 +360,7 @@ def _run_pip_audit(manifests: list, target: str, tools=None) -> dict:
             # resolving). This is an ERROR, never a clean '0 findings' result.
             errored = True
             err = (r.stderr or "").strip().splitlines()
-            reason = err[-1] if err else f"exit {r.returncode}, no output"
+            reason = core.tool_message(err[-1], r.returncode) if err else f"exit {r.returncode}, no output"
             detail_parts.append(f"pip-audit ERROR on {base}: {reason}")
             continue
         try:
@@ -488,7 +489,7 @@ def _run_npm_audit(manifests: list, target: str, tools=None) -> dict:
         if isinstance(data, dict) and "error" in data and "vulnerabilities" not in data:
             errored = True
             summary = (data.get("error", {}) or {}).get("summary", "npm audit failed")
-            detail_parts.append(f"npm audit ERROR in {d}: {str(summary)[:200]}")
+            detail_parts.append(f"npm audit ERROR in {d}: {core.tool_message(str(summary), r.returncode)[:200]}")
             continue
         try:
             rel = os.path.relpath(lock, os.path.abspath(target)).replace("\\", "/")

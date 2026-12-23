@@ -820,8 +820,8 @@ def scan(scan_files, read_text) -> list:
                 file=rel, line=1, category="COVERAGE",
                 description=(
                     f"{skipped} line(s) exceeded the {_LINE_CAP}-character cap. The anchored "
-                    "provider and connection-string rules DID run over them, in overlapping "
-                    "windows. The unanchored passes -- generic keyword assignment, standalone "
+                    "provider and connection-string rules DID read the whole of them. "
+                    "The unanchored passes -- generic keyword assignment, standalone "
                     "entropy, and base64 unwrapping -- did not, because they produce noise on "
                     "minified assets rather than signal."
 
