@@ -51,7 +51,8 @@ Repository = "https://github.com/GrowBridge-LLC/praetor-security"
 Issues = "https://github.com/GrowBridge-LLC/praetor-security/issues"
 
 [tool.setuptools]
-package-dir = { "" = "scripts" }
+package-dir = { "" = "scripts", "praetor_rules" = "rules" }
+packages = ["praetor_rules"]
 # 🔴 HAND-KEPT, AND IT HAS ALREADY FAILED ONCE. `chains` and `capability`
 # shipped in two commits without being added here. Nothing in the test suite
 # noticed, because every test imports from the source tree -- the break only
@@ -64,14 +65,12 @@ py-modules = [
     "engine_sast", "engine_secrets", "engine_sca", "engine_aisec", "engine_model",
 ]
 
-# The bundled offline Semgrep rules.
+# The bundled offline Semgrep rules, as a package of data files beside the modules.
 #
-# NOT package-data: that only attaches to a real package, and this project ships
-# flat py-modules. Declaring it there built a wheel with no rules in it, so an
-# installed `--no-registry` run found nothing. Where data-files land depends on the way
-# of the install: installed_rules_folders() in engine_sast.py finds them.
-[tool.setuptools.data-files]
-"share/praetor/rules" = ["rules/semgrep-praetor.yaml", "rules/aisec-flag-allowlist.json"]
+# Not data-files: where those land depends on the way of the install, and four ways were
+# missed. engine_sast.bundled_rules_folder() names the one place.
+[tool.setuptools.package-data]
+praetor_rules = ["semgrep-praetor.yaml", "aisec-flag-allowlist.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

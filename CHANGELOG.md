@@ -12,14 +12,6 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
-### Fixed for security — a report no longer holds a hash of a secret
-
-`dedup_key` in the JSON report was made with the value of the secret. Somebody with a report
-could test guesses of a weak password against it. The key now holds the place of the secret
-on its line and nothing of its value. A long random key could not be found in this way.
-**What to do:** if a report with a finding of a weak password left your hands, change that
-password. Each `dedup_key` of a secret changes once. The `fingerprint` does not.
-
 ## 2.0.0 — one main line ([release notes](references/RELEASE-NOTES-2.0.0.md))
 
 1.2.0 was cut from a branch that did not hold the changes below. 2.0.0 holds both: the
@@ -39,6 +31,8 @@ CLI.
 - The snippet of a finding can change, and with it the fingerprint. A stored baseline can
   then show an old finding as new. Make the baseline again after the upgrade.
 - `schema_version` is 5.2. It only adds a key.
+- An installed PRAETOR has its rules in `praetor_rules` beside its modules, and no longer
+  in `share/praetor/rules`.
 
 **What 1.2.0 cannot do**
 
@@ -49,7 +43,7 @@ CLI.
 **Fixed for security**
 
 - The scanned tree could supply code that the scan runs.
-- Part of a credential could print in a report.
+- Part of a credential could print in a report, and the JSON report held a hash of it.
 - The scanned tree could hide a finding: with a comment, with a long line, with a quoted
   word, with a variable name, or with a `#!` line.
 - One hostile Python file, or one file name, could stop the whole report.
@@ -175,14 +169,26 @@ detail now shows such a URL without its query and fragment, and a URL with an `@
 scheme only. A message of semgrep that can hold a part of it is not shown. The path of the
 URL is still shown, so do not put a secret there.
 
-### Fixed — the bundled rules were not found after some ways of `pip install`
+### Fixed for security — a report no longer holds a hash of a secret
 
-PRAETOR looked only below the prefix of Python. `pip install --user` puts the rules below the
-user base. The system Python of Debian and Ubuntu puts them below `/usr/local`, although its
-prefix is `/usr`. With `--target` they are below that folder. SAST was then `error`, and the
-scan ended with exit 3. PRAETOR now reads the place from the file list that the installer
-wrote. The check of the built wheel installs it in a virtual environment and for the system,
-and it now runs on each pull request.
+`dedup_key` in the JSON report was made with the value of the secret. Somebody with a report
+could test guesses of a weak password against it. The key now holds the place of the secret
+on its line and nothing of its value. A long random key could not be found in this way.
+**What to do:** if a report with a finding of a weak password left your hands, change that
+password. Each `dedup_key` of a secret changes once. The `fingerprint` does not.
+
+### Fixed — an installed PRAETOR has one place for its rules
+
+The place of the bundled rules depended on the way of the install, and PRAETOR searched for
+it. After `pip install --user`, with the system Python of Debian or Ubuntu, and with
+`--target`, it did not find them. SAST was then `error`, and the scan ended with exit 3. With
+`--target` into a project that has a file `rules/semgrep-praetor.yaml`, it used that file as
+its own. The rules are now in the folder `praetor_rules` beside the modules, whatever the way
+of the install, and an installed PRAETOR looks nowhere else. `PRAETOR_RULES_DIR` still names
+another folder. The folder `share/praetor/rules` is gone.
+
+The check of the built wheel installs it in three ways, compares the rules, and needs a
+finding that was made with the rules of that install. It now runs on each pull request.
 
 ### Fixed — a release without the bundled rules could be published
 

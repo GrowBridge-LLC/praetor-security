@@ -28,14 +28,13 @@ Semgrep performs static analysis only; it never executes the scanned code.
 
 from __future__ import annotations
 
+import glob
 import hashlib
-import importlib.metadata
 import json
 import os
 import re
 import shutil  # noqa: F401 -- unused here; tests patch shutil.which through this module
 import subprocess
-import sys
 import time
 
 import core
@@ -285,39 +284,26 @@ def _is_local_config(config: str) -> bool:
     return os.path.isabs(config) and os.path.exists(config)
 
 
-def installed_rules_folders(modules: str) -> list:
-    """Where a wheel puts the bundled rules. `modules` is the folder of the modules.
+def bundled_rules_folder(modules: str) -> str:
+    """The one place of the bundled rules for the program in the folder `modules`.
 
-    With `--target` they are below the folder of the modules. The list of files that the
-    installer writes is wrong then, and can lead to a place that is not ours: so that folder
-    is first. In all other cases the list is right. It is needed, because the place depends
-    on the way of the install: below the user base with `--user`, and below /usr/local for
-    the system Python of Debian and Ubuntu, whose prefix is /usr.
+    A wheel installs them as `praetor_rules` beside the modules, whatever the way of the
+    install. Only a source tree has them in `../rules`. An installed program never looks
+    there: `pip install --target` can put it into a project that has a `rules` folder of
+    its own, and the bundled rules are trusted without a further check.
     """
-    listed = [os.path.dirname(os.path.normpath(str(package.locate_file(file))))
-              for package in importlib.metadata.distributions(name="praetor-security", path=[modules])
-              for file in package.files or [] if file.name == "semgrep-praetor.yaml"]
-    beside, *prefixes = [os.path.join(prefix, "share", "praetor", "rules")
-                         for prefix in (modules, sys.prefix, os.path.dirname(sys.prefix))]
-    return [beside, *listed, *prefixes]
+    beside = os.path.join(modules, "praetor_rules")
+    if os.path.isdir(beside) or glob.glob(os.path.join(
+            glob.escape(modules), "praetor_security-*.dist-info")):
+        return beside
+    return os.path.normpath(os.path.join(modules, os.pardir, "rules"))
 
 
 def _default_bundled_rules_path() -> str:
-    candidates = []
-    configured = os.environ.get("PRAETOR_RULES_DIR")
-    if configured:
-        candidates.append(os.path.join(configured, "semgrep-praetor.yaml"))
-    candidates.extend([
-        os.path.abspath(os.path.join(
-            os.path.dirname(__file__), os.pardir, "rules", "semgrep-praetor.yaml"
-        )),
-        *(os.path.join(folder, "semgrep-praetor.yaml")
-          for folder in installed_rules_folders(os.path.dirname(os.path.abspath(__file__)))),
-    ])
-    for candidate in candidates:
-        if os.path.isfile(candidate):
-            return candidate
-    return candidates[0]
+    folders = [os.environ.get("PRAETOR_RULES_DIR"),
+               bundled_rules_folder(os.path.dirname(os.path.abspath(__file__)))]
+    paths = [os.path.join(folder, "semgrep-praetor.yaml") for folder in folders if folder]
+    return next(filter(os.path.isfile, paths), paths[-1])
 
 
 def pinned_rule_languages(bundled_rules: str) -> frozenset:

@@ -36,7 +36,9 @@ names that source after `unresolved:`, and it does not count as coverage.
 ## What is fixed for security
 
 - The scanned tree could supply code that the scan runs, as a tool or through a tool.
-- A part of a credential could print in a report.
+- A part of a credential could print in a report. The `dedup_key` in the JSON report was made
+  with the value of the secret, so a reader could test guesses of a weak password. If such a
+  report left your hands, change that password.
 - A comment, a long line, a quoted word or a variable name in the scanned tree could hide a
   finding.
 - A `#!` line could remove a finding or hide a script from SAST.

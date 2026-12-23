@@ -41,6 +41,8 @@ finding as a lead to verify, and every clean result as an incomplete negative.
 - **The path of a config URL prints.** The report shows a `--semgrep-config` URL without its
   password, query and fragment, but with its path. Other users of the machine can see the
   whole URL in the process list while semgrep runs.
+- **Do not install PRAETOR into the folder that you scan.** The folder of its modules is
+  trusted, rules included. With `pip install --target`, files that are already there stay.
 - **The operator's own settings are trusted.** The tools run in an empty temporary
   directory, with PATH and PYTHONPATH entries that lead into the target removed.
   These are NOT checked: other variables that name code by an absolute path in the

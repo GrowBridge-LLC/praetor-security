@@ -1899,13 +1899,13 @@ def test_o_sast_only_shell_gap_does_not_satisfy_the_measurement_floor(
     }
 
 
-def test_default_rules_resolution_supports_an_installed_data_files_layout(
+def test_default_rules_resolution_supports_an_installed_layout(
         tmp_path, monkeypatch):
     """The downstream compatibility API must not fail open outside a source tree."""
     installed_module = tmp_path / "site-packages" / "engine_sast.py"
     installed_module.parent.mkdir()
     installed_module.write_text("# location fixture\n", encoding="utf-8")
-    installed_rules = tmp_path / "share" / "praetor" / "rules" / "semgrep-praetor.yaml"
+    installed_rules = tmp_path / "site-packages" / "praetor_rules" / "semgrep-praetor.yaml"
     installed_rules.parent.mkdir(parents=True)
     installed_rules.write_text(
         "rules:\n  - id: installed-python\n    languages: [python]\n"
@@ -1913,7 +1913,6 @@ def test_default_rules_resolution_supports_an_installed_data_files_layout(
         encoding="ascii",
     )
     monkeypatch.setattr(engine_sast, "__file__", str(installed_module))
-    monkeypatch.setattr(engine_sast.sys, "prefix", str(tmp_path))
 
     assert engine_sast.count_code_files(["app.py"]) == 1
     assert engine_sast.count_code_files(["build.sh"]) == 0

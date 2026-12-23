@@ -181,27 +181,31 @@ def test_a_tag_that_is_not_the_version_is_not_published(tag, good):
     assert (done.returncode == 0) is good, done
 
 
-#: Stands in for `python -m venv <folder>`. Its pip "installs" what the case names, and
-#: its praetor writes the report of the case.
-_FAKE_VENV = r"""#!/bin/sh
-mkdir -p "$3/bin" "$3/share/praetor"
-printf '#!/bin/sh\ncp -r "$WHEEL_RULES" "%s/share/praetor/rules"\n' "$3" > "$3/bin/pip"
-printf '#!/bin/sh\nif [ "$1" = --version ]; then exit 0; fi\n' > "$3/bin/praetor"
-printf 'for out; do [ "$out" != --no-registry ] || PACKS_REPORT=$REPORT; done\n' >> "$3/bin/praetor"
-printf 'mkdir "$out"\nprintf %%s "$PACKS_REPORT" > "$out/praetor-report.json"\nexit "$RC"\n' >> "$3/bin/praetor"
-printf '#!/bin/sh\nexec "$REAL_PYTHON" "$@"\n' > "$3/bin/python"
-chmod +x "$3/bin/"*
-"""
-
-#: Stands in for the system Python, first with `-m pip` and then with `-m praetor`.
-_FAKE_SYSTEM = r"""#!/bin/sh
-if [ "$2" = pip ]; then
-  mkdir -p "$5/usr/local/lib/python3.12/dist-packages"
-  exit
-fi
-[ -d "$PYTHONPATH" ] || exit 9
-shift 2
-REPORT=$SYSTEM_REPORT exec bin/praetor "$@"
+#: Stands in for `python -m venv`, both pips and the installed program, by its own name and
+#: arguments. An install puts the rules of the case beside the modules. The program writes
+#: the report of the case and names the rules of its own install, or those of the case.
+_FAKE_INSTALL = r"""#!/bin/sh
+modules() { mkdir -p "$1"; cp -r "$WHEEL_RULES" "$1/praetor_rules"; }
+case "${0##*/} $*" in
+  "python -m venv "*)
+    mkdir -p "$3/bin"
+    for name in pip praetor python; do cp "$0" "$3/bin/$name"; done; exit ;;
+  "pip install --target "*) modules "$3"; exit ;;
+  "pip install "*) modules "${0%/bin/pip}/lib/python3.12/site-packages"; exit ;;
+  "system-python -m pip install --root "*)
+    modules "$5/usr/local/lib/python3.12/dist-packages"; exit ;;
+  "python -c "*) exec "$REAL_PYTHON" "$@" ;;
+  *"--version") exit ;;
+esac
+way="${0##*/}"; [ "$way" = python ] && way=folder
+used="${OTHER_RULES:-${PYTHONPATH:-$PWD/lib/python3.12/site-packages}}/praetor_rules"
+packs=packs
+for out; do [ "$out" != --no-registry ] || packs=offline; done
+report="$REPORT"
+case "$way-$packs" in *"$BROKEN"*) report="$BROKEN_REPORT" ;; esac
+mkdir "$out"
+echo "$report" | sed "s|RULES|$used|" > "$out/praetor-report.json"
+exit "$RC"
 """
 
 
@@ -209,8 +213,8 @@ REPORT=$SYSTEM_REPORT exec bin/praetor "$@"
 @pytest.mark.parametrize("case,good", [
     ("complete", True), ("no rules", False), ("one rule file missing", False),
     ("another rule file", False), ("error", False), ("error with exit 0", False),
-    ("unavailable", False), ("no finding", False), ("with the packs an error", False),
-    ("the system install an error", False)])
+    ("unavailable", False), ("no finding", False), ("rules of another install", False),
+    ("broken: packs", False), ("broken: system", False), ("broken: folder", False)])
 def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good):
     """`error` passed here once: the check refused only the word `unavailable`."""
     rules, fake = tmp_path / "wheel-rules", tmp_path / "path"
@@ -223,19 +227,20 @@ def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good
     elif case == "another rule file":
         (rules / "semgrep-praetor.yaml").write_text("rules: []\n", encoding="ascii")
     fake.mkdir()
-    for name, text in (("python", _FAKE_VENV), ("system-python", _FAKE_SYSTEM)):
-        (fake / name).write_text(text, encoding="utf-8")
+    for name in ("python", "system-python"):
+        (fake / name).write_text(_FAKE_INSTALL, encoding="utf-8")
         (fake / name).chmod(0o755)
     status = case.split()[0] if case.startswith(("error", "unavailable")) else "ok"
     found = [{"rule_id": "praetor-py-eval-exec"}] if case != "no finding" and status == "ok" else []
-    report = json.dumps({"meta": {"engines": {"sast": {"status": status}}}, "findings": found})
-    broken = report.replace('"ok"', '"error"')
+    report = json.dumps({"meta": {"engines": {"sast": {
+        "status": status, "detail": "configs=['RULES/semgrep-praetor.yaml']"}}}, "findings": found})
     done = _publish_step(
         "Verify the bundled ruleset", _ROOT, RUNNER_TEMP=str(tmp_path), WHEEL_RULES=str(rules),
         PATH=f"{fake}{os.pathsep}{os.environ['PATH']}", REAL_PYTHON=sys.executable,
-        RC="3" if case == "error" else "0", REPORT=report,
-        PACKS_REPORT=broken if case == "with the packs an error" else report,
-        SYSTEM_PYTHON=str(fake / "system-python"), SYSTEM_REPORT=broken if case == "the system install an error" else report)
+        SYSTEM_PYTHON=str(fake / "system-python"), RC="3" if case == "error" else "0",
+        REPORT=report, BROKEN_REPORT=report.replace('"ok"', '"error"'),
+        BROKEN=case.partition("broken: ")[2] or "none",
+        OTHER_RULES="/usr/share" if case == "rules of another install" else "")
     assert (done.returncode == 0) is good, done
 
 
