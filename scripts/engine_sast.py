@@ -36,7 +36,7 @@ import subprocess
 import sys
 
 import core
-from core import (Finding, Severity, Confidence, split_lines,
+from core import (Finding, Severity, Confidence, split_lines, cut_snippet,
                    ENGINE_OK, ENGINE_PARTIAL_PARSE, ENGINE_ERROR)
 
 #: Added 2026-09-02, per references/audits/2026-09-02-aisec-competitor-survey.md:
@@ -1003,9 +1003,9 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             file=rel, line=line_no,
             end_line=int(res.get("end", {}).get("line", 0) or 0),
             category=(_first(md.get("category", "")) or "SAST").upper(),
-            description=(extra.get("message", "") or "").strip()[:600],
-            snippet=snippet[:200],
-            fix=str(fix_text)[:400],
+            description=core.mask_text((extra.get("message", "") or "").strip())[:600],
+            snippet=cut_snippet(snippet, 200),
+            fix=core.mask_text(str(fix_text))[:400],
             cwe=(cwe if str(cwe).upper().startswith("CWE") else ""),
             owasp=str(owasp),
             references=refs[:5] + [f"semgrep:{_without_config_folder(rid, rule_folders)}"],

@@ -22,11 +22,14 @@ formats without a provider rule may still require a future detector.
 from __future__ import annotations
 
 import base64
+import bisect
 import hashlib
 import math
 import re
 
-from core import Finding, Severity, Confidence, redact, redact_line, split_lines
+from core import (Finding, Severity, Confidence, split_lines,
+                  credential_spans, mask_spans, merge_spans,
+                  redact_finding_snippet, token_runs)
 
 OWASP_SECRET = "A07:2021 Identification and Authentication Failures"
 CWE_SECRET = "CWE-798"  # Use of Hard-coded Credentials
@@ -536,12 +539,32 @@ def _generic_value(m) -> str:
     return value
 
 
-def _bounded_snippet(line: str, secret: str, at: int) -> str:
-    """Redacted context around a match, never the whole line."""
+def _bounded_snippet(line: str, secret: str, at: int, spans: list) -> str:
+    """Redacted context around a match, never the whole line.
+
+    `spans` are the merged credential spans of the whole line. A value can show
+    here a second time where no pattern matches it: without its label, or glued
+    to a letter. So every run long enough to be a credential is masked as well,
+    and each shorter value near the match (a password) wherever it shows.
+
+    Only text near the match is read: one line can hold thousands of matches,
+    and a pass over the line for each of them is quadratic.
+    """
     lo = max(0, at - _SNIPPET_CONTEXT)
     hi = min(len(line), at + len(secret) + _SNIPPET_CONTEXT)
-    piece = line[lo:hi]
-    return ("..." if lo else "") + redact_line(piece, secret) + ("..." if hi < len(line) else "")
+    first = max(0, bisect.bisect_right(spans, (lo, len(line))) - 1)
+    near = spans[first:bisect.bisect_left(spans, (hi, 0))]
+    values = {secret} | {line[s:e] for s, e in near if e - s <= hi - lo}
+    near = near + token_runs(line, lo, hi)
+    for value in values:
+        # Past each end too: a copy that the end cuts shows in part.
+        end = hi + len(value) - 1
+        again = line.find(value, max(0, lo - len(value) + 1), end)
+        while again >= 0:
+            near.append((again, again + len(value)))
+            again = line.find(value, again + len(value), end)
+    piece = mask_spans(line, merge_spans(near), lo, hi)
+    return ("..." if lo else "") + piece.strip()[:200] + ("..." if hi < len(line) else "")
 
 
 def _path_is_lockfile(relpath: str) -> bool:
@@ -614,6 +637,7 @@ def scan(scan_files, read_text) -> list:
         for i, line in enumerate(lines, start=1):
             line_findings: list = []
             line_secrets: list = []
+            line_starts: list = []
 
             # 🔴 A LONG LINE USED TO SKIP EVERY CHECK, AND THAT WAS AN EVASION.
             # A breaker audit padded one line past the cap and PRAETOR exited 0
@@ -671,13 +695,14 @@ def scan(scan_files, read_text) -> list:
                             severity=sev, confidence=c, file=rel, line=i, category="SECRET",
                             specificity=PROVIDER_SPECIFICITY.get(rule_id, 0),
                             description=f"Hard-coded credential detected: {title}.",
-                            snippet=_bounded_snippet(seg, secret, m.start("secret")),
+                            snippet="",
                             fix=fix, cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                         )
                         if secret in KNOWN_EXAMPLES:
                             f.filtered = True
                             f.filter_reason = "well-known published documentation example token (not a live credential)"
                         _add_line_secret(line_findings, line_secrets, f, secret)
+                        line_starts.append(m.start("secret"))
                 # connection strings w/ embedded password
                 for m in CONNSTR.finditer(seg):
                     pw = m.group("secret")
@@ -689,19 +714,25 @@ def scan(scan_files, read_text) -> list:
                         severity=Severity.HIGH, confidence=Confidence.HIGH,
                         file=rel, line=i, category="SECRET",
                         description=f"A {m.group('scheme')} connection string embeds a password in plaintext.",
-                        snippet=_bounded_snippet(seg, pw, m.start("secret")),
+                        snippet="",
                         fix="Move the credential to an environment variable / secret manager and reference it; rotate the exposed password.",
                         cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                     ), pw)
+                    line_starts.append(m.start("secret"))
 
             if long_line:
                 # The unanchored passes below stay capped. Emit what the
                 # anchored passes found and move on.
                 if line_findings:
+                    spans = merge_spans(credential_spans(line) + [
+                        (at, at + len(v)) for at, v in zip(line_starts, line_secrets)])
+                    for finding, at, v in zip(line_findings, line_starts, line_secrets):
+                        finding.snippet = _bounded_snippet(line, v, at, spans)
                     findings.extend(line_findings)
                 continue
 
             # generic keyword assignment (+ entropy gate)
+            named = None        # the line's credential spans: once, not for each match
             for m in GENERIC.finditer(line):
                 name = m.group("name")
                 value = _generic_value(m)
@@ -714,13 +745,17 @@ def scan(scan_files, read_text) -> list:
                 if ent < 3.0 and len(value) < 16:
                     continue
                 conf = Confidence.MEDIUM if ent >= 3.5 else Confidence.LOW
+                # The "name" can be the end of another credential on this line.
+                if named is None:
+                    named = credential_spans(line)
+                name = mask_spans(line, named, *m.span("name"))
                 _add_line_secret(line_findings, line_secrets, Finding(
                     engine="secrets", rule_id="hardcoded-secret-assignment",
                     title=f"Possible hard-coded secret assigned to `{name}`",
                     severity=Severity.MEDIUM, confidence=conf,
                     file=rel, line=i, category="SECRET",
                     description=f"A secret-like value (entropy {ent:.1f} bits/char) is assigned to `{name}`.",
-                    snippet=redact_line(line, value),
+                    snippet="",
                     fix="If this is a real credential, rotate it and load it from configuration/secret storage.",
                     cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                 ), value)
@@ -736,7 +771,7 @@ def scan(scan_files, read_text) -> list:
                         severity=Severity.HIGH, confidence=Confidence.MEDIUM,
                         file=rel, line=i, category="SECRET",
                         description=f"A base64 blob decodes to a {reason}; encoding does not protect it.",
-                        snippet=redact_line(line, blob),
+                        snippet="",
                         fix="Remove and rotate the underlying credential; base64 is encoding, not encryption.",
                         cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                     ), blob)
@@ -757,7 +792,7 @@ def scan(scan_files, read_text) -> list:
                             severity=Severity.LOW, confidence=Confidence.LOW,
                             file=rel, line=i, category="SECRET",
                             description=f"A {len(tok)}-char string with entropy {ent:.1f} bits/char may be a secret.",
-                            snippet=redact_line(line, tok),
+                            snippet="",
                             fix="Confirm whether this is a credential; if so, rotate and externalize it.",
                             cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
                         ), tok)
@@ -766,9 +801,10 @@ def scan(scan_files, read_text) -> list:
                 # bounded, individually-redacted context; rebuilding a shared
                 # snippet from a three-megabyte line would put the whole minified
                 # bundle in the report.
-                shared_snippet = line
-                for secret in dict.fromkeys(line_secrets):
-                    shared_snippet = redact_line(shared_snippet, secret)
+                # Masked again after the cut: a cut can free a key that was glued
+                # to other letters, and its pattern then matches what is left.
+                shared_snippet = redact_finding_snippet(mask_spans(
+                    line, credential_spans(line, line_secrets)).strip()[:200])
                 for finding in line_findings:
                     finding.snippet = shared_snippet
                 findings.extend(line_findings)
