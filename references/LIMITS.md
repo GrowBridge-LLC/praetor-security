@@ -77,6 +77,10 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   looks like a field of the dump. The source still runs, and its findings count. The
   detail names it after `unresolved:`. All these sources together get at most half of the
   time that is left, so that a slow registry does not take the time of the scan.
+- **The coverage of a remote source is that of the moment before the scan.** Semgrep loads
+  a registry pack or a config URL once for that question and again for the scan. When the
+  source changes in between, the scan uses other rules than the detail counts. Use a local
+  copy of the rules when this matters.
 - Some registry rules are Semgrep-Pro-gated; unauthenticated runs may have reduced
   depth for those specific rules.
 - **A script is scanned for the languages that its first line names, and for its suffix.**

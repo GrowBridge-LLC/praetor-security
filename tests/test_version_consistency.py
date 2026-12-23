@@ -193,12 +193,24 @@ printf '#!/bin/sh\nexec "$REAL_PYTHON" "$@"\n' > "$3/bin/python"
 chmod +x "$3/bin/"*
 """
 
+#: Stands in for the system Python, first with `-m pip` and then with `-m praetor`.
+_FAKE_SYSTEM = r"""#!/bin/sh
+if [ "$2" = pip ]; then
+  mkdir -p "$5/usr/local/lib/python3.12/dist-packages"
+  exit
+fi
+[ -d "$PYTHONPATH" ] || exit 9
+shift 2
+REPORT=$SYSTEM_REPORT exec bin/praetor "$@"
+"""
+
 
 @pytest.mark.skipif(os.name == "nt", reason="the step runs on a Linux runner only")
 @pytest.mark.parametrize("case,good", [
     ("complete", True), ("no rules", False), ("one rule file missing", False),
     ("another rule file", False), ("error", False), ("error with exit 0", False),
-    ("unavailable", False), ("no finding", False), ("with the packs an error", False)])
+    ("unavailable", False), ("no finding", False), ("with the packs an error", False),
+    ("the system install an error", False)])
 def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good):
     """`error` passed here once: the check refused only the word `unavailable`."""
     rules, fake = tmp_path / "wheel-rules", tmp_path / "path"
@@ -211,17 +223,30 @@ def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good
     elif case == "another rule file":
         (rules / "semgrep-praetor.yaml").write_text("rules: []\n", encoding="ascii")
     fake.mkdir()
-    (fake / "python").write_text(_FAKE_VENV, encoding="utf-8")
-    (fake / "python").chmod(0o755)
+    for name, text in (("python", _FAKE_VENV), ("system-python", _FAKE_SYSTEM)):
+        (fake / name).write_text(text, encoding="utf-8")
+        (fake / name).chmod(0o755)
     status = case.split()[0] if case.startswith(("error", "unavailable")) else "ok"
     found = [{"rule_id": "praetor-py-eval-exec"}] if case != "no finding" and status == "ok" else []
     report = json.dumps({"meta": {"engines": {"sast": {"status": status}}}, "findings": found})
+    broken = report.replace('"ok"', '"error"')
     done = _publish_step(
         "Verify the bundled ruleset", _ROOT, RUNNER_TEMP=str(tmp_path), WHEEL_RULES=str(rules),
         PATH=f"{fake}{os.pathsep}{os.environ['PATH']}", REAL_PYTHON=sys.executable,
-        RC="3" if case == "error" else "0", REPORT=report, PACKS_REPORT=(
-            report if case != "with the packs an error" else report.replace('"ok"', '"error"')))
+        RC="3" if case == "error" else "0", REPORT=report,
+        PACKS_REPORT=broken if case == "with the packs an error" else report,
+        SYSTEM_PYTHON=str(fake / "system-python"), SYSTEM_REPORT=broken if case == "the system install an error" else report)
     assert (done.returncode == 0) is good, done
+
+
+def test_the_wheel_check_runs_on_pull_requests_and_without_semgrep():
+    """Its first real run was the release itself. With semgrep there, docker is not tested."""
+    steps = yaml.safe_load((_ROOT / ".github/workflows/invariants.yml").read_text(
+        encoding="utf-8"))["jobs"]["semgrep-live-matrix"]["steps"]
+    commands = [step.get("run", "") for step in steps]
+    wheel, = [i for i, run in enumerate(commands) if "bash tests/wheel_install_check.sh" in run]
+    assert "|" not in commands[wheel] and "continue-on-error" not in steps[wheel]
+    assert not any("semgrep==" in run for run in commands[:wheel])
 
 
 def test_every_tracked_semgrep_install_surface_uses_the_same_exact_pin():

@@ -167,10 +167,14 @@ detail now shows such a URL without its query and fragment, and a URL with an `@
 scheme only. A message of semgrep that can hold a part of it is not shown. The path of the
 URL is still shown, so do not put a secret there.
 
-### Fixed — the bundled rules were not found after `pip install --user`
+### Fixed — the bundled rules were not found after some ways of `pip install`
 
-PRAETOR looked below the prefix of Python and not below the user base. SAST was then
-`error`, and the scan ended with exit 3.
+PRAETOR looked only below the prefix of Python. `pip install --user` puts the rules below the
+user base. The system Python of Debian and Ubuntu puts them below `/usr/local`, although its
+prefix is `/usr`. With `--target` they are below that folder. SAST was then `error`, and the
+scan ended with exit 3. PRAETOR now reads the place from the file list that the installer
+wrote. The check of the built wheel installs it in a virtual environment and for the system,
+and it now runs on each pull request.
 
 ### Fixed — a release without the bundled rules could be published
 
