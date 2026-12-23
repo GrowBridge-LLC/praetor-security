@@ -195,8 +195,8 @@ that differ only in the value have the same fingerprint.
 
 The secrets engine masked the password of a connection string. An aisec or SAST finding on the
 same line printed it. Each engine now masks it where the text holds the whole string and has at
-most 1000 characters. A password that holds an `@` is masked as a whole. The text of a finding,
-and with it its fingerprint, can change. Other reported secrets can still print in the finding
+most 1000 characters. The mask goes to the last `@` before a `/`, a quote or white space. The
+text of a finding, and with it its fingerprint, can change. Other reported secrets can still print in the finding
 of another engine: see "What can still print" below.
 
 ### Fixed — an installed PRAETOR has one place for its rules
@@ -275,7 +275,11 @@ What can still print:
   reports**, such as a password after `password =`, a token, or a line of a private key. What
   is masked there: provider keys, and the password of a connection string where the text is at
   most 1000 characters and holds the whole string;
-- a password that also stands where a variable name stands;
+- a password that also stands where a variable name stands, or once more on another line
+  where no pattern finds it;
+- the end of a connection-string password that holds an `@` and after it a `/`, a quote or
+  white space;
+- a private key on one line with a header such as `Proc-Type`, or a space before its body;
 - a value that PRAETOR does not report as a secret: a key glued to other letters or to
   a second key of the same kind, a short password of low entropy, a placeholder, or a
   password that is assigned on a line of more than 4000 characters;
@@ -531,7 +535,7 @@ versions read from the target's manifests to their advisory services
 (osv-scanner to the OSV API, pip-audit to its vulnerability service, npm audit
 to the pinned registry). There is no air-gapped SCA backend today. For a run
 that sends nothing, use `--no-registry` and leave `sca` out of `--engines`.
-Detected secrets remain redacted. PRAETOR still never executes the code it
+A report can hold a secret: see `LIMITS.md`. PRAETOR still never executes the code it
 scans.
 
 Detection is unchanged.

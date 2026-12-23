@@ -39,12 +39,11 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   The same applies if any link or folder on the way to a rule file lies in the target,
   also when it leads out again. A hard link or a mount of a target file is not recognised.
 - **A report can hold a secret. Treat it as private.** The snippet of a finding is a line of
-  the target. The secrets engine masks what it reports in its own snippets. A finding of
-  another engine can print the same secret, for example a password after `password =`, a token
-  or a line of a private key. Provider keys are masked there. The password of a connection
-  string is masked where the text is at most 1000 characters and holds the whole string.
-  A secret that PRAETOR does not report prints in each engine, and so does a file name.
-  CHANGELOG has the full list under "What can still print".
+  the target. PRAETOR masks a secret where a pattern finds it in that line. This is not
+  complete. A finding of another engine than `secrets` can print a secret that the secrets
+  engine reports, for example a password after `password =`. The same secret can print once
+  more on another line. A secret that PRAETOR does not report prints, and so does a file name.
+  CHANGELOG lists the known cases under "What can still print".
 - **What a mask shows.** A masked secret prints as eight stars. The key of a provider with 20
   or more characters can show its first and last four characters and its length. The finding of
   a high-entropy string names its length and entropy. The confidence of a finding, and the

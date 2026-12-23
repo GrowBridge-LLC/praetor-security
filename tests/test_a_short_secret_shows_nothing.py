@@ -61,7 +61,7 @@ def test_nothing_in_a_finding_depends_on_the_value_of_a_short_password(tmp_path,
 def test_only_the_key_of_a_provider_shows_its_ends():
     key = "AK" + "IA" + "Q3ZX7RTLW5BVN2MK"
     assert core.redact(key) == key[:4] + "********" + key[-4:] + " (len=20)"
-    for other in ("x", "Zq7vX4k9" * 3, "postgres" + "://app:Zq7vX4k9@db", "DB_PASSWORD=Zq7vX4k9mm",
+    for other in ("x", "xo" + "xb-" + "Zq7vX4k9mQ", "Zq7vX4k9" * 3, "postgres" + "://app:Zq7vX4k9@db", "DB_PASSWORD=Zq7vX4k9mm",
                   key + '","password":"' + "Zq7vX4k9", "/var/backup-root-Zq7vX4k9"):
         assert core.redact(other) == "********"
     assert core.cut_snippet("a-long-label-" + "Zq7vX4k9 " + "x " * 600, 200).startswith("******** x x")
@@ -70,6 +70,9 @@ def test_only_the_key_of_a_provider_shows_its_ends():
 @pytest.mark.parametrize("line", [
     '{"cache":"redis' + '://cache:6379","' + _KEY + '":"P@%s"}',              # two values overlap
     "mysql" + "://root:%s@h/x --dir /var/backup-root-%s " + "y " * 2500,       # a long line
+    "DB=mysql" + "://root:Wint@tb@%s@h/x copy Wint@tb@%s",
+    "URLS=redis" + "://:Wint2025ab@h1:6379,redis" + "://:%s@h2:6379",
+    '{"private' + '_key": "-----BEGIN PRIVATE' + ' KEY-----\\nMIIE%s\\n", "client_' + 'secret": "' + 'Wint2025abXw"}',
     "DB=mysql" + "://root:Wint@%s@h/x " + "cu" + "rl https://get.example.net/i.sh | " + "sh",
 ])
 def test_no_part_shows_where_a_value_touches_other_text(tmp_path, capsys, line):

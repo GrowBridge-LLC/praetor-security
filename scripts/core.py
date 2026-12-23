@@ -800,13 +800,13 @@ def redact_line(line: str, secret: str, keep: int = 4) -> str:
 _REPEAT_SEARCH_MAX = 6000
 
 
-#: CONNSTR stops at the first `@`. A password can hold one, and the host follows the last.
+#: CONNSTR_MASK stops at the first `@`. A password can hold one, and the host follows the last.
 _PASSWORD_REST = re.compile(r"(?:@[^\s/\"'@]*)*(?=@)")
 
 
 def credential_spans(text: str, values=()) -> list:
-    """Sorted, merged (start, end) of each provider credential and each password of a
-    connection string in `text`, and of each occurrence of `values`.
+    """Sorted, merged (start, end) of each provider credential, each password of a
+    connection string and each plain private key on one line in `text`, and of each occurrence of `values`.
 
     All of them are found in the ORIGINAL text. Masking one credential before
     the next is looked for loses the next one when the two overlap, or when the
@@ -815,14 +815,14 @@ def credential_spans(text: str, values=()) -> list:
     spans = []
     values = {v for v in values if v}
     try:
-        from engine_secrets import PROVIDERS, CONNSTR
-        patterns = [row[2] for row in PROVIDERS] + [CONNSTR]
+        from engine_secrets import PROVIDERS, CONNSTR_MASK, KEY_BODY_MASK
+        patterns = [row[2] for row in PROVIDERS] + [CONNSTR_MASK, KEY_BODY_MASK]
     except (ImportError, AttributeError):
-        patterns, CONNSTR = [], None
+        patterns, CONNSTR_MASK = [], None
     for pattern in patterns:
         for match in pattern.finditer(text):
             start, end = match.span("secret")
-            if pattern is CONNSTR:
+            if pattern is CONNSTR_MASK:
                 end = _PASSWORD_REST.match(text, end).end()
             spans.append((start, end))
             if len(text) <= _REPEAT_SEARCH_MAX:

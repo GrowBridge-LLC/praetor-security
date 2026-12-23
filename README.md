@@ -166,9 +166,8 @@ Every finding includes: severity x confidence, engine, location, category,
 CWE/OWASP mapping, a concrete fix, and a reference. Findings are sorted
 most-dangerous-first. Likely false positives are moved to a separate **FILTERED**
 section with a stated reason (never dropped silently). Detected secrets are
-**redacted** in the findings of the secrets engine. A finding of another engine shows a line
-of your code, and that line can hold a password: see `references/LIMITS.md`. Treat a report
-as private.
+**redacted** where a pattern finds them, but not in every case. A finding shows a line of your
+code, and that line can hold a password: see `references/LIMITS.md`. Treat a report as private.
 
 The JSON report is a stable schema (`schema_version`) suitable for a CI job, an
 apply-gate, or another agent to consume.

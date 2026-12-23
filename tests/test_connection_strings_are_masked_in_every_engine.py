@@ -28,6 +28,19 @@ def test_each_text_of_a_finding_is_masked(line):
         assert _PW not in text and text[:5] == line[:5], text
 
 
+def test_the_mask_goes_to_the_last_at_sign():
+    line = "MySQL" + "://root:Wint@20@25@Ab7x@h/x a@b"
+    assert core.redact_finding_snippet(line) == "MySQL" + "://root:********@h/x a@b"
+
+
+@pytest.mark.parametrize("text", ["Never print `%s` " + _PIPE, "echo %s; " + _PIPE,
+                                  'k = "%s\\n" + "a\\nb\\nc"'])
+def test_the_text_after_the_header_of_a_private_key_stays(text):
+    """It can be what another rule found, and the fingerprint is made from it."""
+    line = text % ("-----BEGIN PRIVATE" + " KEY-----")
+    assert core.redact_finding_snippet(line) == line
+
+
 def test_no_report_holds_the_password(tmp_path):
     tree, out = tmp_path / "t", tmp_path / "o"
     tree.mkdir()

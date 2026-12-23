@@ -84,8 +84,8 @@ Two strategies:
 
 It also **unwraps base64 blobs** and re-checks the decoded content, catching
 base64-wrapped keys and service-account JSON. Canonical documentation example
-tokens are reported but marked filtered. Every matched secret is redacted before
-it leaves the engine.
+tokens are reported but marked filtered. The engine masks what its patterns find before
+a finding leaves it. `LIMITS.md` says what can still print.
 
 ## engine_aisec.py - the differentiator
 

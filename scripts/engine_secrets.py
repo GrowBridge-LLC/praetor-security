@@ -193,12 +193,18 @@ PROVIDER_SPECIFICITY = {
 
 
 # Connection strings with an embedded password. group 'secret' == the password.
-CONNSTR = re.compile(
+_CONNSTR_PASSWORD = (
     r"(?P<scheme>postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|"
     r"rediss|ftp|sftp|ldaps?|clickhouse|cockroachdb|mssql|jdbc:[a-z]+)://"
-    r"(?P<user>[^:@/\s]*):(?P<secret>[^@/\s]+)@[^\s/\"']+",
-    re.IGNORECASE,
+    r"(?P<user>[^:@/\s]*):(?P<secret>[^@/\s]+)"
 )
+CONNSTR = re.compile(_CONNSTR_PASSWORD + r"@[^\s/\"']+", re.IGNORECASE)
+#: For the mask only. The host is not consumed, because in a list without paths it holds
+#: the scheme of the next string.
+CONNSTR_MASK = re.compile(_CONNSTR_PASSWORD + r"(?=@[^\s/\"'])", re.IGNORECASE)
+#: Also for the mask only: the body of a plain private key on one line, with its line breaks
+#: written as `\n`. Only key characters: other text after the header must stay in a snippet.
+KEY_BODY_MASK = re.compile(r"PRIVATE KEY-----(?P<secret>(?:\\+[nr]|[A-Za-z0-9+/=]){12,})")
 
 # PEM private-key blocks (multi-line).
 PEM = re.compile(
