@@ -38,7 +38,7 @@ import sys
 import time
 
 import core
-from core import (Finding, Severity, Confidence, split_lines,
+from core import (Finding, Severity, Confidence, split_lines, cut_snippet,
                    ENGINE_OK, ENGINE_PARTIAL_PARSE, ENGINE_ERROR)
 
 #: Added 2026-09-02, per references/audits/2026-09-02-aisec-competitor-survey.md:
@@ -148,7 +148,8 @@ _DUMP_TARGET_FIELD = re.compile(
 )
 _DUMP_TARGET_TOKEN = re.compile(r"\btarget_selector\s*=")
 _DUMP_PATH_FIELD = re.compile(
-    r"\bpaths\s*=\s*(?:(None\s*;)|\(Some\s*\{\s*Rule\.require\s*=\s*(\[\]|\[))",
+    r"\bpaths\s*=\s*(?:(None\s*;)|\(Some\s*\{\s*Rule\.require\s*=\s*"
+    r"(\[\]|\[)(\s*;\s*exclude\s*=\s*\[\])?)",
 )
 _DUMP_PATH_TOKEN = re.compile(r"\bpaths\s*=")
 
@@ -422,7 +423,11 @@ def _rules_from_semgrep_dump_record(output: str):
             return None
         paths_match = path_matches[0]
         has_include = paths_match.group(1) is None and paths_match.group(2) != "[]"
-        rules.append({"languages": language_ids, "has_include": has_include})
+        # Any text that does not prove two empty lists is a filter.
+        has_filter = has_include or (
+            paths_match.group(1) is None and paths_match.group(3) is None)
+        rules.append({"languages": language_ids, "has_include": has_include,
+                      "has_filter": has_filter})
     return rules
 
 
@@ -576,12 +581,12 @@ def _resolve_rule_source(config: str, runtime: dict, timeout: int = 60, tools=No
     return _rules_from_semgrep_dump(completed.stdout or "")
 
 
-def _source_rule_counts(rules) -> dict:
+def _source_rule_counts(rules, counts_if=lambda rule: not rule["has_include"]) -> dict:
     counts = {}
     for detected, aliases in SAST_LANGUAGE_ALIASES.items():
         count = sum(
             1 for rule in rules
-            if not rule["has_include"] and aliases.intersection(rule["languages"])
+            if counts_if(rule) and aliases.intersection(rule["languages"])
         )
         if count:
             counts[detected] = count
@@ -878,6 +883,10 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
     )
 
     sources = {language: [] for language in detected | mentions}
+    # The same for the copies: a rule with a path filter sees the name of the copy and
+    # not the real path, so it says nothing about the script.
+    copy_sources = {language: [] for language in mentions}
+    path_filters = {language: [] for language in mentions}
     unresolved = []
     ignored_target_configs = []
     resolved_optional = []
@@ -926,14 +935,23 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
         rule_counts = _source_rule_counts(rules)
         if pinned:
             pinned_languages.update(rule_counts)
-        for language, count in rule_counts.items():
-            if language in sources:
-                sources[language].append({"source": label, "count": count})
+        for evidence, counts in (
+                (sources, rule_counts),
+                (copy_sources, _source_rule_counts(rules, lambda r: not r["has_filter"])),
+                (path_filters, _source_rule_counts(rules, lambda r: r["has_filter"]))):
+            for language, count in counts.items():
+                if language in evidence:
+                    evidence[language].append({"source": label, "count": count})
 
-    # A mention without any rule is a gap as well: the file may be what it says.
-    # The same without any suffix that semgrep takes for the language.
+    scripts = {
+        language: tuple((path, _suffix_for_copy(path, language, extensions))
+                        for path, wanted in sorted(copied) if wanted == language)
+        for language in sorted(mentions)
+        if sources[language] and _runtime_suffixes(language, extensions)}
+    # A mention without any rule that counts for the copy is a gap as well: the file may
+    # be what it says. The same without any suffix that semgrep takes for the language.
     gaps = {language for language in mentions
-            if not sources[language] or not _runtime_suffixes(language, extensions)}
+            if language not in scripts or not copy_sources[language]}
     eligible = [entry for entry in claimed if sources[entry[1]] and (
         entry in walked or entry in copied and entry[1] not in gaps)]
     covered = frozenset(language for _path, language in eligible)
@@ -944,7 +962,9 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
     expected = tuple(dict.fromkeys(
         path for path, language in (walked if extensions else claimed) if sources[language]))
     # One language may have both admitted and omitted source kinds.
-    sources = {language: evidence if language in covered else []
+    by_name = {language for _path, language in walked}
+    sources = {language: [] if language not in covered
+               else evidence if language in by_name else copy_sources[language]
                for language, evidence in sources.items()}
     return {
         "detected": frozenset(detected | gaps),
@@ -953,10 +973,9 @@ def _language_coverage(scan_files, scripts, bundled_rules, tools, target,
         "eligible_files": len({path for path, _language in eligible}),
         "expected_files": len(expected),
         "eligible_paths": expected if extensions else (),
-        "scripts": {
-            language: tuple((path, _suffix_for_copy(path, language, extensions))
-                            for path, wanted in sorted(copied) if wanted == language)
-            for language in sorted(mentions - gaps)},
+        "scripts": scripts,
+        "path_filters": {language: tuple(path_filters[language]) for language in scripts
+                         if path_filters[language]},
         "unread": tuple(unread),
         "pinned": frozenset(pinned_languages),
         "sources": sources,
@@ -992,9 +1011,18 @@ def coverage_detail(coverage: dict) -> str:
         details.append("unresolved: " + ", ".join(unresolved))
     if ignored:
         details.append("ignored scanned-target config: " + ", ".join(ignored))
+    unseen = coverage.get("path_filters", {})
+    for language, language_sources in unseen.items():
+        scripts = len(coverage["scripts"][language])
+        details.extend(
+            f"SAST: {source['count']} {language} rule(s) of {source['source']} have a path "
+            f"filter and did not see the real path of {scripts} script(s)"
+            for source in language_sources)
+    # Named gaps stay at the end in the stable grammar consumed by the
+    # fail-closed exit gate. Evidence may precede them, never follow them.
+    if unseen:
+        details.append(", ".join(f"SAST: PATH FILTER GAP ({name})" for name in unseen))
     if uncovered:
-        # Named gaps stay at the end in the stable grammar consumed by the
-        # fail-closed exit gate. Evidence may precede them, never follow them.
         details.append(", ".join(uncovered))
     return "; ".join(details)
 
@@ -1679,7 +1707,8 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
     # ⚠️ STATED GAP, still real: this catches scope shrunk to NOTHING. An ignore
     # rule that removes only PART of a tree leaves scanned > 0 and passes here.
     scanned = _scanned_count(data)
-    if scanned == 0 and enumerated_code_files > 0:
+    blind = scanned == 0 and enumerated_code_files > 0
+    if blind:
         ignore_files = _target_ignore_files(target)
         because = ""
         if ignore_files:
@@ -1687,19 +1716,19 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             because = f" the target carries an ignore file semgrep honours ({rels});"
         # Carry the fallback note into THIS path too. Found while testing the live
         # CI check: when semgrep rejects the flag we retry without it, semgrep then
-        # honours the tree's ignore file, and the scope guard fires and returns
-        # HERE -- before the success path that appends the note. So the operator
+        # honours the tree's ignore file, and the scope guard fires. The operator
         # saw "scope disagreement" and never learned their semgrep was too old,
         # which is the actionable half of the diagnosis.
         stale = ("" if rejected_flag != _SEMGREPIGNORE_OFF else
                  f" NOTE this semgrep rejected {_SEMGREPIGNORE_OFF}, so the target's own"
                  " .semgrepignore was honoured -- upgrade semgrep and re-run before"
                  " treating this as an attack.")
-        return {"findings": [], "status": "error",
-                "detail": (f"scope disagreement: PRAETOR enumerated {enumerated_code_files} "
-                           f"code file(s) here and semgrep opened 0.{because} a zero from an "
-                           f"engine that opened nothing is not a clean result.{stale}"),
-                "runtime": mode}
+        # Not a return: the scripts still get their scan, or a tree could lose their
+        # findings with one file that semgrep does not open.
+        untrusted = "; ".join(filter(None, [untrusted, (
+            f"scope disagreement: PRAETOR enumerated {enumerated_code_files} "
+            f"code file(s) here and semgrep opened 0.{because} a zero from an "
+            f"engine that opened nothing is not a clean result.{stale}")]))
 
     findings = []
     report_root = _report_root(mode, target)
@@ -1710,7 +1739,7 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
     }
     root = os.path.abspath(target)
     missing_paths = sorted({_relative_to_report_root(os.path.join(root, path), root)
-                            for path in eligible_paths} - scanned_relpaths)
+                            for path in eligible_paths} - scanned_relpaths) if not blind else []
     for rel in missing_paths:
         findings.append(Finding(
             engine="sast", rule_id="sast-file-not-scanned",
@@ -1760,9 +1789,9 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             file=rel, line=line_no,
             end_line=int(res.get("end", {}).get("line", 0) or 0),
             category=(_first(md.get("category", "")) or "SAST").upper(),
-            description=(extra.get("message", "") or "").strip()[:600],
-            snippet=snippet[:200],
-            fix=str(fix_text)[:400],
+            description=core.mask_text((extra.get("message", "") or "").strip())[:600],
+            snippet=cut_snippet(snippet, 200),
+            fix=core.mask_text(str(fix_text))[:400],
             cwe=(cwe if str(cwe).upper().startswith("CWE") else ""),
             owasp=str(owasp),
             references=refs[:5] + [f"semgrep:{_without_config_folder(rid, rule_folders)}"],
@@ -1787,6 +1816,8 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         with tools.workdir() as spare:
             for (name, rel), (path, _suffix) in zip(rels.items(), members):
                 try:
+                    if _seconds_left(deadline) <= 0:
+                        raise OSError(_BUDGET_ENDED)
                     with core.open_regular(path) as source:
                         text = source.read(_MAX_TARGET_BYTES + 1)
                     room -= len(text)
@@ -1811,7 +1842,8 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
                        for name, rel in copies.items() if why or name not in opened]
 
     copies_opened: set = set()
-    not_scanned = {"a script": [_relative_to_report_root(path, root) for path in unread]}
+    # Nothing says that these are scripts: the first line is not known.
+    not_scanned = {None: [_relative_to_report_root(path, root) for path in unread]}
     for language, members in (scripts or {}).items():
         try:
             not_scanned[language] = _scan_scripts(language, members)
@@ -1835,7 +1867,8 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
     for language, names in not_scanned.items():
         if names:
             more = f" and {len(names) - 5} more" if len(names) > 5 else ""
-            detail += (f"; {len(names)} file(s) not scanned as {language}: "
+            what = f"as {language}" if language else "and not readable, first line unknown"
+            detail += (f"; {len(names)} file(s) not scanned {what}: "
                        + ", ".join(sorted(names)[:5]) + more)
     if n_errors:
         # 🔴 A COUNT, NOT A STATUS ON ITS OWN. `scan errors=N` used to sit in

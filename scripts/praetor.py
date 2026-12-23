@@ -251,7 +251,7 @@ def _atomic_write_text(path: str, content: str) -> None:
             pass
         raise
 
-VERSION = "1.2.0"
+VERSION = "2.0.0"
 def _find_bundled_rules():
     """
     Locate the bundled offline Semgrep rules, which live in different places
@@ -456,6 +456,14 @@ def _is_markdown_permission_flag(finding):
                 (".md", ".mdc", ".markdown", ".mdx")))
 
 
+#: Line-oriented suppression on a line longer than this is unproven, so the
+#: finding is KEPT. Length is never a reason to suppress. The value is
+#: `engine_aisec._LINE_CAP`: that is the one definition of the aisec long-line
+#: cap, and this module must not invent a second one.
+def _finding_line_exceeds_aisec_cap(line: str) -> bool:
+    return len(line) > engine_aisec._LINE_CAP
+
+
 def _apply_inline_ignores(findings, target, read_text, *, honor=False):
     """
     Count findings whose flagged source line carries an inline ignore marker.
@@ -464,7 +472,8 @@ def _apply_inline_ignores(findings, target, read_text, *, honor=False):
     operator asked to hide the finding. Markers filter only when `honor` is
     true (`--honor-inline-ignores`); otherwise every finding is left unchanged.
     The comment and whole-word test is the same in both modes. Returns the
-    count of findings whose flagged line carries a marker.
+    count of findings whose flagged line carries a marker. A line over the
+    long-line cap is not examined: its finding is kept and not counted.
     """
     cache: dict = {}
     marker_findings = 0
@@ -490,10 +499,16 @@ def _apply_inline_ignores(findings, target, read_text, *, honor=False):
             cache[ap] = core.split_lines(txt) if txt else []
         lines = cache[ap]
         if 1 <= f.line <= len(lines):
+            line = lines[f.line - 1]
+            # Cost on a long line: KEEP. Finding a comment marker on a line
+            # over the cap is expensive, so this pass does not examine that
+            # line. Length is never a reason to suppress.
+            if _finding_line_exceeds_aisec_cap(line):
+                continue
             # Only the COMMENT part of the line can carry a marker, and only as a
             # whole word. lexctx owns what a comment is -- praetor.py must not
             # grow a second, divergent idea of comment syntax.
-            comment = lexctx.comment_text(lines[f.line - 1], f.file)
+            comment = lexctx.comment_text(line, f.file)
             if comment and _IGNORE_WORD_RE.search(comment):
                 marker_findings += 1
                 if honor:
@@ -635,7 +650,8 @@ def _apply_reachability(findings, target, read_text):
     Suppress behavioural findings whose matched string provably never reaches a
     dangerous sink (A1). Fails SAFE: anything unproven is KEPT.
     """
-    cache: dict = {}
+    source_cache: dict = {}
+    lines_cache: dict = {}
     for f in findings:
         if getattr(f, "category", "") == "COVERAGE":
             continue
@@ -644,9 +660,18 @@ def _apply_reachability(findings, target, read_text):
         if not f.file or f.line <= 0 or not f.file.endswith(".py"):
             continue
         ap = _finding_source_path(target, f.file)
-        if ap not in cache:
-            cache[ap] = read_text(ap) or ""
-        if taint.is_provably_inert(cache[ap], f.line):
+        if ap not in source_cache:
+            source_cache[ap] = read_text(ap) or ""
+            lines_cache[ap] = core.split_lines(source_cache[ap])
+        source = source_cache[ap]
+        lines = lines_cache[ap]
+        if f.line > len(lines):
+            continue                      # unreadable / shifted -> KEEP
+        # Cost on a long line: KEEP. This pass parses the file and walks
+        # the flagged line. Do not suppress on length.
+        if _finding_line_exceeds_aisec_cap(lines[f.line - 1]):
+            continue
+        if taint.is_provably_inert(source, f.line):
             f.filtered = True
             f.filter_reason = (
                 "matched string provably never reaches a dangerous sink "
@@ -1158,6 +1183,11 @@ def _apply_prohibition(findings, target, read_text):
         if f.line > len(lines):
             continue                      # unreadable / shifted -> KEEP
         line = lines[f.line - 1]
+        # Unproven on a long line: KEEP. This pass copies and searches the
+        # text before each match, which is quadratic on a long line. Do not
+        # suppress on length.
+        if _finding_line_exceeds_aisec_cap(line):
+            continue
 
         # Condition 1: the file's own prose, not data.
         key = (ap, f.file)
@@ -1394,12 +1424,17 @@ def _apply_injection_exemplar(findings, target, read_text):
         if f.line > len(lines):
             continue                      # unreadable / shifted -> KEEP
         line = lines[f.line - 1]
+        # Unproven on a long line: KEEP. The engine now reports findings on
+        # lines longer than engine_aisec._LINE_CAP, and this pass plus
+        # `_first_acted_on_mark` loop over every quote mark on that line.
+        # Do not suppress on length.
+        if _finding_line_exceeds_aisec_cap(line):
+            continue
         # One finding per line. Filter only when every match sits inside
         # one quote pair and none of the matches is acted on. A middle
         # match can be bare while the first and last are quoted, so every
         # match is tested. Quote marks for the line are collected once and
-        # reused. The engine does not hand this pass a line over 6000
-        # characters.
+        # reused.
         matches = list(rx.finditer(line))
         if not matches:
             continue                      # no match -> KEEP
@@ -1433,6 +1468,7 @@ def _apply_lexical_context(findings, target, read_text):
     an unreadable file or an unclear line resolves to CODE and the finding is KEPT.
     """
     source_cache: dict = {}
+    lines_cache: dict = {}
     # Bound to this suppression pass, so a whole-tree scan cannot retain labels
     # after its findings have been processed.  File identity is part of the key:
     # identical text may be Markdown in one file and Python in another.
@@ -1452,6 +1488,13 @@ def _apply_lexical_context(findings, target, read_text):
         ap = _finding_source_path(target, f.file)
         if ap not in source_cache:
             source_cache[ap] = read_text(ap) or ""
+            lines_cache[ap] = core.split_lines(source_cache[ap])
+        lines = lines_cache[ap]
+        if f.line > len(lines):
+            continue                      # unreadable / shifted -> KEEP
+        # Unproven on a long line: KEEP. Do not suppress on length.
+        if _finding_line_exceeds_aisec_cap(lines[f.line - 1]):
+            continue
         cache_key = (ap, f.file)
         if cache_key not in label_cache:
             label_cache[cache_key] = lexctx.classify_lines(source_cache[ap], f.file)

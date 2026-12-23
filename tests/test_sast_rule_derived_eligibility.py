@@ -80,6 +80,7 @@ def _resolve_rules_without_requiring_a_live_semgrep(monkeypatch):
             resolved.append({
                 "languages": frozenset(str(item).lower() for item in languages),
                 "has_include": bool(paths.get("include")),
+                "has_filter": bool(paths.get("include") or paths.get("exclude")),
             })
         return resolved
 
@@ -851,7 +852,7 @@ def test_real_generic_none_selector_is_preserved_without_language_coverage():
 
     rules = engine_sast._rules_from_semgrep_dump(dump)
 
-    assert rules == [{"languages": frozenset(), "has_include": False}]
+    assert rules == [{"languages": frozenset(), "has_include": False, "has_filter": False}]
     assert engine_sast._source_rule_counts(rules) == {}
 
 
@@ -950,7 +951,7 @@ def test_resolution_suppression_reaches_each_runtime_mode(mode, monkeypatch):
         "p/fixture", {"mode": mode, "prefix": prefix, "available": True},
     )
 
-    assert rules == [{"languages": frozenset(), "has_include": False}]
+    assert rules == [{"languages": frozenset(), "has_include": False, "has_filter": False}]
     if mode == "native":
         assert observed["env"]["SEMGREP_SEND_METRICS"] == "off"
         assert observed["env"]["SEMGREP_ENABLE_VERSION_CHECK"] == "0"
@@ -981,9 +982,9 @@ def test_rule_resolution_sources_share_one_total_timeout_budget(monkeypatch):
         clock[0] += len(observed) + 1.0
         if config == praetor.BUNDLED_SEMGREP:
             return [
-                {"languages": frozenset({"python"}), "has_include": False},
+                {"languages": frozenset({"python"}), "has_include": False, "has_filter": False},
                 {"languages": frozenset({"javascript", "typescript"}),
-                 "has_include": False},
+                 "has_include": False, "has_filter": False},
             ]
         return []
 
@@ -1011,7 +1012,7 @@ def test_live_semgrep_resolves_pinned_rules_and_scans_python_and_shell(
     generic_rules = _REAL_RESOLVE_RULE_SOURCE(
         str(generic_config), runtime, timeout=30,
     )
-    assert generic_rules == [{"languages": frozenset(), "has_include": False}]
+    assert generic_rules == [{"languages": frozenset(), "has_include": False, "has_filter": False}]
 
     python_target = tmp_path / "python-target"
     python_target.mkdir()
@@ -1215,6 +1216,21 @@ def test_live_every_script_is_scanned_beside_a_rule_that_opens_all_files(
     assert found == {(name, 2) for name in names} | {("app.py", 1)}
     assert rc == 1 and payload["filtered"] == []
     assert payload["meta"]["engines"]["sast"]["status"] == core.ENGINE_OK
+
+
+@pytest.mark.parametrize("paths,has_filter", [
+    ("", False), ("    paths: {}\n", False), ("    paths:\n      exclude: []\n", False),
+    ("    paths:\n      exclude: ['*.py']\n", True),
+    ("    paths:\n      include: ['pre-commit']\n", True),
+])
+def test_live_dump_says_if_a_rule_has_a_path_filter(tmp_path, monkeypatch, paths, has_filter):
+    runtime = _live_runtime(tmp_path, monkeypatch)
+    config = tmp_path / "x.yaml"
+    _write_rule(config, "python")
+    config.write_text(config.read_text(encoding="ascii") + paths, encoding="ascii")
+    rule, = _REAL_RESOLVE_RULE_SOURCE(str(config), runtime)
+    assert rule["has_filter"] is has_filter
+    assert rule["has_include"] is ("include" in paths)
 
 
 def test_live_in_target_operator_rule_runs_without_granting_coverage(
@@ -1516,8 +1532,8 @@ def test_multi_file_dump_aggregates_only_when_every_record_is_valid():
     dump = _fetch_record("Python", "one") + _fetch_record("Bash", "two")
 
     assert engine_sast._rules_from_semgrep_dump(dump) == [
-        {"languages": frozenset({"python"}), "has_include": False},
-        {"languages": frozenset({"bash"}), "has_include": False},
+        {"languages": frozenset({"python"}), "has_include": False, "has_filter": False},
+        {"languages": frozenset({"bash"}), "has_include": False, "has_filter": False},
     ]
 
 

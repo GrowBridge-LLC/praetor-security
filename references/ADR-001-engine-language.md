@@ -327,6 +327,61 @@ needing this same ADR-001 amendment process). **Not wired into the live CLI** �
 still refuses to scan, which is what keeps these two gaps from mattering today. Do not wire this
 port into any live path before they're closed.
 
+**Progress, 2026-12-19.** The two HIGH gaps from the 2026-09-04 review are no
+longer silent. Lone UTF-16 surrogate escapes are rewritten before the Rust
+parse. **Superseded by the 2026-12-20 text:** a rewrite inside an object
+key can merge distinct entries, so a real server entry can still be
+dropped; that case is disclosed, not closed. `_scan_mcp` emits
+`mcp-manifest-unparsed` on both sides for a parse failure of a named
+manifest or of a `.json` / `.jsonc` / `.json5` file; a Markdown or source
+file that fails for a reason Python also rejects stays silent.
+**Superseded for a non-finite literal, an out-of-range number, and the
+recursion limit by the 2026-12-21 note.** A real scan never opens a
+`.json5` file, and never opens a file named exactly `.json`, `.jsonc` or
+`.json5`, so those parse failures produce no finding on the CLI.
+A leading UTF-8 BOM is stripped before parse on both sides. `serde_json`'s
+default recursion limit is unchanged: past that limit Rust discloses and
+Python still emits the real findings. The differential corpus is 51 cases.
+**Not wired into the live CLI** — `rust/praetor/src/main.rs` still refuses to
+scan.
+
+**Progress, 2026-12-20.** Lone surrogates can no longer blind the Rust port
+silently. In a value they are replaced and findings are kept. In a key,
+entries may merge. Whenever the surrogate pre-pass rewrote inside an
+object key and `scan_mcp` went on to scan servers in that document, the
+scan discloses that, whatever the file name. The file-type scope stays
+for a parse failure Python also rejects. It does not cover a non-finite
+literal, an out-of-range number, or the recursion limit (see the
+2026-12-21 note). This key-merge case is not closed.
+`_scan_mcp` treats a file named exactly `.json`, `.jsonc` or `.json5` as
+in scope on both sides for a parse failure. A real scan never opens those
+names. Known Python/Rust differences: the
+nesting-depth band (the Python `json.loads` limit varies by version and
+build; measured here, CPython 3.14.11 parsed 20000 nested arrays and
+the RecursionError start depth varied across runs, while CPython 3.12.3
+raised it at depth 9998; the gap band is therefore version-dependent);
+`NaN`, `Infinity` and `-Infinity` (Python accepts them, `serde_json`
+rejects them, so Rust discloses where Python finds); the lone-surrogate
+key merge; after a key rewrite, a non-object top level or a missing
+`mcpServers` object (Rust emits the key-merge disclosure, Python returns
+nothing); and IEEE-754 overflow such as `1e999`. The list cannot cover
+unmeasured parser differences or fields the identity set does not
+compare. The identical-set differential corpus is 53 cases.
+**Not wired into the live CLI** — `rust/praetor/src/main.rs` still refuses to
+scan.
+
+**Progress, 2026-12-21.** A first `serde_json` error that Python's
+`json.loads` accepts is disclosed for every file that passes the same
+first filter as Python, whatever the suffix. Those errors are a non-finite
+literal (`NaN`, `Infinity`, `-Infinity`), a number out of range (`1e999`),
+and nesting past the recursion limit. The kind comes from the parser error
+category; the literal is read from the text at the error's line and column.
+A prose file or a truncated snippet stays silent unless the name is a
+manifest or a `.json` / `.jsonc` / `.json5` suffix. The identical-set corpus
+is 54 cases.
+**Not wired into the live CLI** — `rust/praetor/src/main.rs` still refuses to
+scan.
+
 **Pin moved, 2026-12-11.** The exact pin moved from `=1.0.151` to `=1.0.157` for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. Default features are unchanged. The `cargo tree` re-measure lists 11 crate names, and no crate name was added or removed.
 
 ## Binding SAST coverage predicate (Python and future Rust)
@@ -427,6 +482,14 @@ reported for the original file and line. No finding of either stage is filtered
 because of a `#!` line. A mention alone is not coverage; without a rule for `L` it is
 a named gap.
 
+A rule with a path filter (`paths.include` or `paths.exclude`) sees the generated name
+of a copy and not the real path. PRAETOR does not apply the filter itself. Such a rule
+never counts for a file of stage 2. When a source has such rules for `L` and stage 2 has
+files for `L`, the report names the source, the number of these rules, `L` and the
+number of files, and it emits `SAST: PATH FILTER GAP (<language>)` before any
+`NO COVERAGE` line. This named gap alone does not make the status untrusted: a registry
+pack can hold such rules, and then every scan with it would fail.
+
 A file counts as scanned for `L` only when its suffix is admitted for `L` and stage 1
 opened it, or when stage 2 for `L` opened its copy. A path that a generic or regex
 rule opened proves nothing. When a file that needs `L` is not scanned (stage 2 failed
@@ -446,7 +509,7 @@ There is no second timeout policy. Resolution disables metrics and version
 checks just as the scan does, propagating that policy inside native, WSL, and
 Docker runtimes rather than relying only on the parent process environment.
 
-Known ceiling: rule-level `paths.exclude` and Semgrep's own per-language
+Known ceiling: for the files of stage 1, rule-level `paths.exclude` and Semgrep's own per-language
 file-extension matching are not modelled. Either can narrow a counted rule, in
 the worst case to no file of `L`, so the report can overstate coverage for `L`.
 That is the unsafe direction. It is accepted because an exclude that removes

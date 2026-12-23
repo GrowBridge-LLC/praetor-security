@@ -240,7 +240,9 @@ It is nonblocking when another selected engine measures the target; if nothing
 measures it, a gated scan still exits `3` (`NOTHING WAS MEASURED`). On a mixed
 Python/shell target, Python is scanned and the text report uses `[ran+GAP]` with
 the shell phrase appended to the engine detail. SARIF carries each gap as a
-warning tool-execution notification.
+warning tool-execution notification. `SAST: PATH FILTER GAP (python)` is also a named
+gap: rules with a path filter did not see the real paths of some scripts, and the detail
+says which source and how many. It does not block a gated scan.
 
 Enabled registry packs and trusted `--semgrep-config` sources can enlarge
 in-effect eligibility and replace a named gap with evidence naming the covering

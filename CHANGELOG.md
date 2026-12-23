@@ -12,11 +12,42 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
-**The published 1.2.0 package does not contain anything in this section**, and that
-includes the SECURITY entry below. 1.2.0 was cut from a branch that did not hold these
-changes. This version of the main line holds both: the released 1.2.0 content and
-everything in this section. The version number stays 1.2.0 until the next release, so
-a source install from the main line reports 1.2.0 too.
+## 2.0.0 — one main line ([release notes](references/RELEASE-NOTES-2.0.0.md))
+
+1.2.0 was cut from a branch that did not hold the changes below. 2.0.0 holds both: the
+1.2.0 content and everything in this section. The Python package, the GitHub Action and
+the Rust crates now carry one version number. The Rust port is still not wired into the
+CLI.
+
+**What breaks**
+
+- `nosec`, `nosemgrep`, `praetor:ignore` and `praetor-ignore` comments no longer filter
+  a finding. Pass `--honor-inline-ignores` to get that back, on a tree that you own.
+- Python 3.10 or later is needed. This is new for users of 1.1.1 and older.
+- More scans end with exit 3, because SAST is now `error` where the result was not
+  complete: semgrep ended with exit 2 or more, it did not answer a query about its file
+  types, a script was not scanned, the time budget ended, or it rejected
+  `--disable-nosem`. A tool that lies inside the target is refused.
+- The snippet of a finding can change, and with it the fingerprint. A stored baseline can
+  then show an old finding as new. Make the baseline again after the upgrade.
+- `schema_version` is 5.2. It only adds a key.
+
+**Fixed for security**
+
+- The scanned tree could supply code that the scan runs.
+- Part of a credential could print in a report.
+- The scanned tree could hide a finding: with a comment, with a long line, with a quoted
+  word, with a variable name, or with a `#!` line.
+- One hostile Python file could stop the whole report.
+
+**Not covered**
+
+- PYTHONPATH is read before PRAETOR can check it.
+- What can still print is listed under "part of a credential could print" below.
+- A rule with a path filter does not see the real path of a script that its suffix hides.
+  The report names this gap.
+- There is no SCA backend that sends nothing.
+- `references/LIMITS.md` has the full list.
 
 ### Changed — the released 1.2.0 content is now in the main line
 
@@ -65,7 +96,222 @@ Where the two lines met, the stricter behaviour of each one is kept:
   and when that cannot be decided (a dead link, an unreadable folder, more than 20,000
   entries). The rules still run.
 - `--semgrep-timeout` is one budget for all SAST processes of a scan. When it ends, SAST
-  is `error`, the detail names what was not scanned, and the findings so far stay.
+  is `error`, the detail names what was not scanned, and the findings so far stay. The
+  budget must also cover the version probes and the queries about rules and file types,
+  so raise a short value. Measured with semgrep 1.177.0, the bundled rules and a folder
+  with one small file: 9 seconds was enough and 8 was not, where 3 was enough before the
+  merge. Registry packs need more.
+- A rule with a path filter (`paths: include` or `exclude`) sees the name of the copy
+  and not the real path of a script. It can miss the script or report it wrongly. The
+  detail says for how many rules of which source and for how many scripts this is so, and
+  ends with the named gap `SAST: PATH FILTER GAP (<language>)`. The text report shows
+  `[ran+GAP]`. Such a rule does not count as coverage of these scripts. The gap alone does
+  not make the status untrusted.
+- Two files whose names differ only in case, such as `a.py` and `a.PY`, are two files,
+  except on Windows. Their findings on the same line were merged into one, for every
+  engine. The `dedup_key` of a file with a capital letter in its path changes. The
+  fingerprint does not.
+
+### Fixed — one hostile Python file could stop the whole report
+
+Python's parser raises `MemoryError`, not `SyntaxError`, for a source that is
+nested too deeply. Three passes read a Python file without expecting that, so
+one such file in the scanned tree ended the command with exit 2 and no report.
+The file now counts as one that cannot be parsed: it gets no docstring or
+reachability suppression, and the other files are scanned as usual.
+
+### Fixed — part of a credential could print in a report
+
+The snippet of a finding was cut to its display length first and masked after
+that. A cut inside a credential removed the part that its pattern needs, and
+the rest printed. On a line with two secrets, the second one could print almost
+whole. Two credentials that overlap also printed in part, because each was
+looked for after the one before it was masked. This was true of the text, JSON
+and SARIF reports.
+
+The credentials of a snippet are now found first, masked together, and cut
+after that. The title and description of a finding, and the fix text of a SAST
+rule, are masked too. In a text of more than 1000 characters, every run of 15 or
+more characters that a credential can hold is masked, recognised or not, so a
+URL there is shortened. For the snippet of a secrets finding, that limit is a
+line of 4000 characters.
+
+What changes for a reader of reports:
+
+- A snippet can show more or less of its line than before, because a mask can be
+  shorter or longer than its credential.
+- A finding whose snippet changes can get a new fingerprint.
+
+What can still print:
+
+- a file name, because it locates the finding;
+- a short encoded blob that a rule decoded, up to 80 characters of it;
+- a value that no pattern recognises, such as a key glued to other letters or to
+  a second key of the same kind;
+- a key in an MCP server or hook command with a JSON escape beside it, because
+  the pattern sees the decoded text;
+- a password in a connection string, in an aisec or SAST finding.
+
+The Rust port, which is not wired into the CLI, still cuts first.
+
+### Fixed — a variable name could filter its own secret finding
+
+The filter for low-entropy assignments looked for `2.`, `1.` or `0.` anywhere in
+the description of the finding. The description also holds the variable name, so
+a name such as `cfg2.password` moved a finding of low confidence to FILTERED,
+whatever the entropy of its value was. The filter now reads the entropy number.
+Such a finding stays active, which can change the exit code.
+
+### Fixed — a long line no longer hides an injection or exfil match
+
+aisec skipped every line longer than 6000 characters in the homoglyph pass,
+the decoded-payload pass, and the INJECTION / EXFIL regex loop. The only
+disclosure said the lines "were skipped by homoglyph scanning". A phrase
+padded onto one long line therefore produced no HIGH finding.
+
+INJECTION and EXFIL now run over those lines in overlapping windows, on
+the line and on a copy in which every run of whitespace is one space. A
+finding reports the real line number, and one rule fires at most once per
+line, including when the same rule matches both the line and the copy.
+Homoglyph scanning and the decoded-payload pass still skip the long
+line; `aisec-long-line-skip` now names those two skips, names the
+1024-character overlap, and states that a match whose span is still
+longer than the overlap after whitespace is collapsed can be missed.
+`markdown-image-exfil` is also checked on the whole long line by a
+linear walk of `](` + `http(s)://` anchors. The URL runs to the first
+whitespace or `)`, and the check looks at every `?` and every keyword
+occurrence, including overlapping ones, in the bounded tail of that
+URL, so a later `?`, a long query, or a keyword that starts inside
+another can no longer hide that HIGH finding. Keyword starts are found
+on the original characters with the same IGNORECASE list as the regex,
+and every distance is measured on that original string. The bounded tail
+is 513 characters: 200 after the keyword, the longest keyword, 300
+between `?` and the keyword, and the `?` itself. A keyword after
+the `)` does not count. Anchors whose URL ends at a terminator already
+examined are skipped, so nested anchors inside one closed URL do not
+repeat the tail work. The remaining unbounded spans are listed in
+`references/LIMITS.md`.
+Python `re` treats a window's end as the end of the string, so `\b`,
+`$` and `\Z` can match at a window edge; that only adds findings.
+Line-oriented suppression passes keep a finding whose line is longer
+than the aisec cap, without examining that line. Length is not a
+reason to suppress. An inline marker on a line over the cap no longer
+filters a finding from any engine; that only adds findings. The filter for
+LOW-confidence phrasing in documentation files does not depend on length and
+still applies. The snippet for a long line masks every run of 15 or more
+characters that a provider credential can hold, recognised or not, so a URL in
+it is shortened too. A password that is shorter, or that holds other characters,
+can print, as on a short line.
+
+### Fixed — an MCP manifest that could not be parsed was reported as clean
+
+`_scan_mcp` returned no finding when JSON parsing failed. A truncated named
+manifest, or a document nested past the parser's limit, therefore looked the
+same as a file with no MCP servers. The Python engine now emits one
+`mcp-manifest-unparsed` COVERAGE finding in that case. The same disclosure
+is on the Rust port. `_scan_mcp` also discloses empty text for a named
+manifest, but a real scan skips empty files before that function runs, so
+the CLI does not report an empty named manifest. A real scan also never
+opens a `.json5` file, because `.json5` is not in the walker text-extension
+list, and never opens a file named exactly `.json`, `.jsonc` or `.json5`,
+because the walker takes no extension from a bare dot-name. Those parse
+failures therefore produce no finding in a real scan.
+
+A parse failure that Python's `json.loads` also rejects (prose, a
+truncated snippet) is disclosed only when a loader would read the file as
+a manifest: the basename is one of the known manifest names, or the suffix
+is `.json`, `.jsonc` or `.json5`. In a real scan the walker opens named
+manifests such as `.mcp.json`, and files whose extension is `.json` or
+`.jsonc`. A Markdown or source file that fails for one of those shared
+reasons stays silent, matching Python. A leading UTF-8 BOM is stripped
+before parse on both sides, so a BOM cannot hide a real server or change
+a disclosure.
+
+On the Rust port, three parse failures that Python accepts are disclosed
+for every file that passes the same first filter as Python (a known
+manifest name, or text that contains the quoted key `"mcpServers"`),
+whatever the suffix. The parser's error category selects them. A syntax
+error whose cause is `recursion limit exceeded` or `number out of range`
+is one. A syntax error whose cause is `expected value` or `invalid
+number` is one only when the text at the reported line and column is the
+literal `NaN`, `Infinity`, or `-Infinity`. `1e999` is the out-of-range
+case. Nesting of 200 arrays is the recursion case. A `config.txt`,
+`notes.md`, `settings.yaml`, or `mcp.conf` file with one of those
+failures gets `mcp-manifest-unparsed`. The same names with a truncated
+snippet stay silent.
+
+A `.json` file with comments that contains `"mcpServers"` now gets that
+INFO finding. `--fail-on INFO` therefore turns exit 0 into exit 1 for
+such a file.
+
+On the Rust port, a lone UTF-16 surrogate escape can no longer blind the
+scan silently. In a string value the escape is replaced and the real
+findings are kept. In an object key, distinct entries may merge after the
+replacement. Whenever the surrogate pre-pass rewrote inside an object key
+and the scan went on to scan servers in that document, the scan emits a
+COVERAGE / INFO finding as well, whatever the file name. The file-type
+scope does not apply to that key-merge disclosure. It also does not apply
+to a first parse error that Python accepts (non-finite literal, number
+out of range, recursion limit): those are disclosed for every name that
+passed the first filter. A Markdown or source file that fails for a
+reason Python also rejects stays quiet. The rule id stays
+`mcp-manifest-unparsed`: a distinct id is not clearer for this known
+difference, and the identical-set corpus does not compare these cases.
+The title and text say the file parsed and that server entries may have
+merged. That key-merge case is disclosed, not closed: Python still keeps
+both keys.
+
+`_scan_mcp` treats a file named exactly `.json`, `.jsonc` or `.json5` as
+in scope on both sides. A real scan never opens those names, so the CLI
+does not report them. The unparsed-file fix text now names comments,
+trailing commas, non-standard constants, invalid JSON and nesting that is
+too deep.
+
+The Rust corpus loader skips a known-difference case only when its label
+is on the same fixed allow-list as the Python runner
+(`lone-surrogate-two-key-merge`, `lone-surrogate-two-key-merge-txt`,
+`nan-with-real-server`, `nan-config-txt`, `nan-notes-md`,
+`nan-settings-yaml`, `overflow-1e999-config-txt`,
+`overflow-1e999-notes-md`, `overflow-1e999-settings-yaml`,
+`depth-200-config-txt`, `depth-200-notes-md`, `depth-200-settings-yaml`).
+An unknown label fails. Rust reports the
+key-merge disclosure on each key-merge known-difference case; a remaining
+benign finding alone does not pass. Other allow-listed known-difference
+cases still require at least one finding, a real finding or the
+disclosure.
+
+Known Python/Rust differences, each disclosed or kept out of the
+identical-set corpus:
+- Nesting depth. Past `serde_json`'s default recursion limit the port
+  emits the disclosure for every file that passed the first filter;
+  Python can still emit the real MCP findings.
+  The Python `json.loads` limit varies by interpreter version and
+  build; on CPython 3.14 it also depends on the C stack size. The gap
+  band is therefore version-dependent. Measured on this tree: CPython
+  3.14.11 parsed 20000 nested arrays. Three consecutive measurements
+  of a bare nested-array document on that interpreter started raising
+  RecursionError at depths 57925, 57933 and 57968. CPython 3.12.3
+  parsed 2998 nested arrays, and RecursionError started at depth 9998
+  for the bare construction (9997 for the wrapped construction).
+- `NaN`, `Infinity` and `-Infinity`. Python `json.loads` accepts them;
+  `serde_json` rejects them, so Rust discloses where Python finds, on
+  every name that passed the first filter, not only on a JSON suffix.
+- Lone-surrogate object keys, as above.
+- After a key rewrite, a non-object top level or a missing `mcpServers`
+  object: Rust emits the key-merge disclosure; Python returns nothing.
+- Numbers that overflow IEEE-754, such as `1e999`. Python accepts them
+  as infinity; `serde_json` rejects them, so Rust discloses where Python
+  finds, on every name that passed the first filter.
+Content-level gaps that need not flip a rule id: large integers can
+stringify differently, and nested arrays or objects in `command`/`args`
+render as JSON text on the Rust side rather than Python `repr`. This list
+cannot cover parser differences nobody has measured, future parser
+changes, or fields the differential identity set does not compare
+(snippet, description, severity).
+
+The port is still not wired into the live CLI.
+
+This change does not move the self-scan pin.
 
 ### Fixed — SECURITY: the scanned tree could supply code that the scan runs
 
@@ -201,12 +447,9 @@ to `args:`.
 The GitHub Action input `honor-inline-ignores` defaults to `"false"` and
 passes `--honor-inline-ignores` only when set to `"true"`. A pull-request
 author controls those comments, so keep the input off for untrusted pull
-requests. The flag needs a PRAETOR release that has it (the first release
-after 1.2.0), or `praetor-version: ""` with a `praetor-ref` at or after this
-commit. With the default 1.2.0 pin, markers are ALWAYS honoured whatever this
-input says, except `dangerous-permission-flag` in Markdown, which stays
-active, and setting it to `"true"` makes the run fail with an
-unrecognized argument.
+requests. The flag needs PRAETOR 2.0.0 or later. If `praetor-version` selects
+an older release, markers are ALWAYS honoured whatever this input says, and
+setting it to `"true"` makes the run fail with an unrecognized argument.
 
 ## 1.2.0 — SAST eligibility and coverage evidence ([release notes](references/RELEASE-NOTES-1.2.0.md))
 

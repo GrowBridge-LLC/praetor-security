@@ -122,7 +122,7 @@ def _engine_status_block(meta: dict) -> list:
         detail = info.get("detail", "")
         mark = _STATUS_MARKS.get(status, "[BLIND]")
         if (name == "sast" and status == ENGINE_OK
-                and core.sast_no_coverage_details(detail)):
+                and core.sast_gap_details(detail)):
             mark = "[ran+GAP]"
         lines.append(f"  {mark:10} {name:8} {detail}")
     blind = engine_blind_spots(engines)

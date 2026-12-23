@@ -100,6 +100,14 @@ reported for the original file and line. No finding of either stage is filtered
 because of a `#!` line. A mention alone is not coverage; without a rule for `L` it is
 a named gap.
 
+A rule with a path filter (`paths.include` or `paths.exclude`) sees the generated name
+of a copy and not the real path. PRAETOR does not apply the filter itself. Such a rule
+never counts for a file of stage 2. When a source has such rules for `L` and stage 2 has
+files for `L`, the report names the source, the number of these rules, `L` and the
+number of files, and it emits `SAST: PATH FILTER GAP (<language>)` before any
+`NO COVERAGE` line. This named gap alone does not make the status untrusted: a registry
+pack can hold such rules, and then every scan with it would fail.
+
 A file counts as scanned for `L` only when its suffix is admitted for `L` and stage 1
 opened it, or when stage 2 for `L` opened its copy. A path that a generic or regex
 rule opened proves nothing. When a file that needs `L` is not scanned (stage 2 failed
@@ -119,7 +127,7 @@ There is no second timeout policy. Resolution disables metrics and version
 checks just as the scan does, propagating that policy inside native, WSL, and
 Docker runtimes rather than relying only on the parent process environment.
 
-Known ceiling: rule-level `paths.exclude` and Semgrep's own per-language
+Known ceiling: for the files of stage 1, rule-level `paths.exclude` and Semgrep's own per-language
 file-extension matching are not modelled. Either can narrow a counted rule, in
 the worst case to no file of `L`, so the report can overstate coverage for `L`.
 That is the unsafe direction. It is accepted because an exclude that removes

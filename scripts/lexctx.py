@@ -231,15 +231,15 @@ def _docstring_start_lines(text: str) -> set:
     positives in scanned code and is accepted, because the direction is
     safe: a finding is kept, never dropped.
 
-    Fail safe: a syntax error, a value error, a recursion error, or a bare
-    carriage return means this file has no docstring lines. Anything else
-    propagates.
+    Fail safe: a syntax, value, recursion or memory error (the parser's own
+    stack), or a bare carriage return, means this file has no docstring lines.
+    Anything else propagates.
     """
     if _BARE_CR.search(text):
         return set()
     try:
         tree = ast.parse(text)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return set()
     # Raw text first: a cheap file-wide case-sensitive test. Any hit drops
     # every docstring label. The visit then uses this same tree. An

@@ -14,6 +14,8 @@ import pytest
 import core
 import engine_sast
 import praetor
+import report
+import sarif
 
 RULE = "praetor-py-eval-exec"
 DUMP = ('config = Valid { rules =\n  [{ Rule.id = ("r", _);\n'
@@ -337,7 +339,152 @@ def test_a_linked_rule_file_runs_and_gives_no_coverage(
     assert sast["status"] == status, sast
 
 
+# -- rules with a path filter: a copy does not have the real path ---------------
+
+NO_FILTER = "paths = (Some { Rule.require = []; exclude = [] })"
+EXCLUDE = 'paths =\n     (Some { Rule.require = [];\n     exclude =\n     [{ Rule.source_pattern = "*.py"; }] })'
+INCLUDE = 'paths =\n     (Some { Rule.require =\n     [{ Rule.source_pattern = "run"; }]; exclude = [] })'
+
+
+def _operator_rules(semgrep, tmp_path, language, *paths):
+    """A config with one rule for each text of a `paths` field."""
+    config = tmp_path / "x.yaml"
+    config.write_text("rules: []\n", encoding="ascii")
+    head, rule, tail = (DUMP % language).partition('{ Rule.id = ("r", _);\n')
+    body, end = tail.split("}];")
+    dump = head + ";\n".join(
+        rule + body.replace("paths = None", text) + "}" for text in paths) + "];" + end
+    semgrep.answer = lambda cmd: dump if cmd[-2:] == ["dump-config", str(config)] else None
+    return ["--semgrep-config", str(config)], f"operator config {config}"
+
+
+@pytest.mark.parametrize("paths", [EXCLUDE, INCLUDE], ids=["exclude", "include"])
+def test_a_rule_with_a_path_filter_is_a_named_gap_for_scripts(semgrep, tmp_path, capsys, paths):
+    _write(semgrep, run="#!/usr/bin/env python3", run__tool=UNPROVEN, app__py="# text")
+    option, source = _operator_rules(semgrep, tmp_path, "Python", paths, "paths = None")
+    rc, findings, sast, _ = _praetor(semgrep, capsys, *option)
+    assert ("run", RULE) in findings and rc == 1
+    assert sast["status"] == core.ENGINE_OK, "each scan with registry packs would fail"
+    assert (f"SAST: 1 python rule(s) of {source} have a path filter and did not see the "
+            "real path of 2 script(s)") in sast["detail"], sast
+    assert core.sast_gap_details(sast["detail"]) == ["SAST: PATH FILTER GAP (python)"]
+    text = "\n".join(report._engine_status_block({"engines": {"sast": sast}}))
+    assert "[ran+GAP]" in text and "DEGRADED" not in text
+    document = json.loads(sarif.render_sarif({"active": [], "filtered": []}, {
+        "version": "x", "timestamp": "now", "scope": {}, "engines": {"sast": sast}}))
+    note, = document["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+    assert note["message"]["text"] == "SAST: PATH FILTER GAP (python)"
+    assert note["descriptor"]["id"] == "praetor-sast-path-filter-gap"
+    # Without app.py only the rule that sees a script counts for it.
+    (semgrep.target / "app.py").unlink()
+    _, _, sast, _ = _praetor(semgrep, capsys, *option)
+    assert f"python covered by {source} (1 rule)" in sast["detail"], sast
+
+
+def test_only_rules_with_a_path_filter_are_no_coverage_of_a_script(semgrep, tmp_path, capsys):
+    _write(semgrep, run="#!/bin/sh")
+    option, source = _operator_rules(semgrep, tmp_path, "Bash", EXCLUDE)
+    rc, findings, sast, _ = _praetor(semgrep, capsys, *option)
+    assert findings == [("run", "shell-rule")] and rc == 1, "the script must still be scanned"
+    assert sast["status"] == core.ENGINE_NO_COVERAGE and "covered by" not in sast["detail"]
+    assert core.sast_gap_details(sast["detail"]) == [
+        "SAST: PATH FILTER GAP (shell)", "SAST: NO COVERAGE (shell)"]
+    # A file whose own name says it is scanned in its place, and the filter is right there.
+    (semgrep.target / "run").rename(semgrep.target / "run.sh")
+    _, _, sast, _ = _praetor(semgrep, capsys, *option)
+    assert f"shell covered by {source} (1 rule)" in sast["detail"]
+    assert core.sast_gap_details(sast["detail"]) == [], sast
+
+
+def test_a_rule_without_a_path_filter_is_no_such_gap(semgrep, tmp_path, capsys):
+    _write(semgrep, run="#!/usr/bin/env python3")
+    option, source = _operator_rules(semgrep, tmp_path, "Python", NO_FILTER, "paths = None")
+    _, _, sast, _ = _praetor(semgrep, capsys, *option)
+    assert f"python covered by {source} (2 rules)" in sast["detail"], sast
+    assert sast["status"] == core.ENGINE_OK and "PATH FILTER" not in sast["detail"]
+
+
+def test_a_path_filter_gap_alone_does_not_make_no_coverage_trusted():
+    gap = {"status": core.ENGINE_NO_COVERAGE, "detail": "SAST: PATH FILTER GAP (python)"}
+    assert core.engine_blind_spots({"sast": gap}) and core.engine_malfunctions({"sast": gap})
+
+
 # -- what scripts can cost, and what they cannot take away ---------------------
+
+def test_a_folder_scan_that_opens_nothing_takes_no_finding_of_a_script(semgrep, capsys):
+    """The real semgrep does not open .git, and PRAETOR lists the hooks in it."""
+    _write(semgrep, app__py="# text", run="#!/usr/bin/env python3")
+    empty = json.dumps({"results": [], "errors": [], "paths": {"scanned": []}})
+    semgrep.answer = lambda cmd: (
+        empty if "--json" in cmd and not semgrep.of_copies(cmd) else None)
+    rc, findings, sast, _ = _praetor(semgrep, capsys)
+    assert findings == [("run", RULE)] and rc == 1
+    assert sast["status"] == core.ENGINE_ERROR and "scope disagreement" in sast["detail"], sast
+
+
+def test_an_unreadable_file_is_not_called_a_script(semgrep, capsys, monkeypatch):
+    image, real_open = semgrep.target / "img", os.open
+    image.write_text("data", encoding="utf-8")
+
+    def deny(path, *args, **kwargs):
+        if path == str(image):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny)
+    rc, _, sast, _ = _praetor(semgrep, capsys)
+    assert sast["status"] == core.ENGINE_ERROR and rc == 3
+    assert "1 file(s) not scanned and not readable, first line unknown: img" in sast["detail"]
+    assert "script" not in sast["detail"], sast
+
+
+def test_copying_scripts_ends_with_the_time_budget(semgrep, capsys, monkeypatch):
+    for index in range(50):
+        (semgrep.target / f"run{index}").write_text(UNPROVEN + "\nx()\n", encoding="utf-8")
+    real_workdir, real_open = core.ToolFinder.workdir, core.open_regular
+    copying = []
+
+    def workdir(self):
+        copying.append(True)
+        return real_workdir(self)
+
+    def slow_open(path):
+        semgrep.clock += 100.0 if copying else 0.0
+        return real_open(path)
+
+    monkeypatch.setattr(core.ToolFinder, "workdir", workdir)
+    monkeypatch.setattr(core, "open_regular", slow_open)
+    rc, _, sast, _ = _praetor(semgrep, capsys)
+    assert semgrep.clock <= 100.0 + 900.0, "the target chose how long the copies take"
+    assert "50 file(s) not scanned as python" in sast["detail"] and rc == 3, sast
+
+
+@pytest.mark.skipif(os.name == "nt", reason="there the two names are one file")
+def test_two_files_that_differ_only_in_case_are_two_findings(semgrep, capsys):
+    _write(semgrep, a__py="# text", a__PY="# text")
+    _, findings, _, _ = _praetor(semgrep, capsys)
+    assert sorted(findings) == [("a.PY", RULE), ("a.py", RULE)]
+
+
+def test_a_finding_from_a_copy_is_masked_like_every_other(semgrep, capsys):
+    key = "AKIA" + "Q7RTZWMK9L2VD4NB"
+    (semgrep.target / "run").write_text(
+        f"{UNPROVEN}\nx({' ' * 180}'{key}')\n", encoding="utf-8")
+
+    def answer(cmd):
+        if not semgrep.of_copies(cmd):
+            return None
+        copy = os.path.join(cmd[-1], "0.py")
+        return json.dumps({"errors": [], "paths": {"scanned": [copy]}, "results": [{
+            "path": copy, "check_id": RULE, "start": {"line": 2},
+            "extra": {"severity": "ERROR", "message": "m" * 585 + " " + key,
+                      "fix": "f" * 385 + " " + key,
+                      "metadata": {"shortDescription": "calls " + key}}}]})
+
+    semgrep.answer = answer
+    _, findings, _, full = _praetor(semgrep, capsys)
+    assert findings == [("run", RULE)]
+    assert key[:12] not in json.dumps(full), "a cut before the mask shows a part of the key"
 
 def test_any_number_of_scripts_costs_one_scan_for_each_language(semgrep, capsys):
     _write(semgrep, app__py="# text")
@@ -449,7 +596,7 @@ def test_a_script_that_cannot_be_scanned_blocks_the_gate(
         monkeypatch.setattr(os, "open", deny)
     rc, _, sast, _ = _praetor(semgrep, capsys)
     assert sast["status"] == core.ENGINE_ERROR and rc == 3, sast
-    assert "1 file(s) not scanned as " in sast["detail"] and name in sast["detail"], sast
+    assert "1 file(s) not scanned " in sast["detail"] and name in sast["detail"], sast
 
 
 def test_the_copies_have_a_total_limit(semgrep, capsys, monkeypatch):

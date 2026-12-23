@@ -2,9 +2,9 @@
 The version sources this file NAMES must agree, and the CHANGELOG must describe
 the current version.
 
-🔴 WHY. The tool version lives in TWO files that no code connects:
-`pyproject.toml` (what pip installs) and `scripts/praetor.py` (what
-`praetor --version` prints, and what every report's `meta.version` carries).
+🔴 WHY. The tool version lives in files that no code connects: `pyproject.toml`
+(what pip installs), `scripts/praetor.py` (what `praetor --version` prints, and what
+every report's `meta.version` carries), the Rust workspace, `action.yml` and documents.
 
 Nothing asserted they matched. A release cut from a tree where they had drifted
 would install as one version and report itself as another — and the report is the
@@ -94,6 +94,44 @@ def test_the_action_defaults_to_its_matching_pypi_release():
         f"action.yml installs {match.group(1)!r} by default, but this Action is "
         f"version {praetor.VERSION!r}"
     )
+
+
+def test_the_rust_crates_carry_the_same_version():
+    """One main line, one version. A lock file that differs fails `cargo --locked`."""
+    workspace = (_ROOT / "rust/Cargo.toml").read_text(encoding="utf-8")
+    section = workspace.split("[workspace.package]", 1)[1].split("\n[", 1)[0]
+    assert re.findall(r'^version = "([^"]+)"$', section, re.M) == [praetor.VERSION]
+    members = re.findall(r'"([^"]+)"', re.search(r"^members = \[(.*)\]$", workspace, re.M)[1])
+    for member in members:
+        crate = (_ROOT / "rust" / member / "Cargo.toml").read_text(encoding="utf-8")
+        assert "\nversion.workspace = true\n" in crate, f"{member} has a version of its own"
+    # A package without a source is one of this workspace.
+    lock = (_ROOT / "rust/Cargo.lock").read_text(encoding="utf-8").split("[[package]]")[1:]
+    own = dict(re.search(r'name = "([^"]+)"\nversion = "([^"]+)"', block).groups()
+               for block in lock if "\nsource = " not in block)
+    assert own == dict.fromkeys(members, praetor.VERSION)
+
+
+def test_no_install_text_names_another_version():
+    """README and SKILL state no version today. One that is added must be this one."""
+    pin = re.compile(r"praetor-security(?:\[[^]]*\])?(?:[=~>]=|@v)(\d+\.\d+\.\d+)"
+                     r"|(?i:\bcurrent (?:version|release)\W+(\d+\.\d+\.\d+))")
+    for name in ("README.md", "SKILL.md", "AGENTS.md", "action.yml", ".pre-commit-hooks.yaml",
+                 "references/ARCHITECTURE.md", "references/CAPABILITIES.md",
+                 "references/LIMITS.md", "references/VERSIONING.md"):
+        for match in pin.finditer((_ROOT / name).read_text(encoding="utf-8")):
+            assert (match[1] or match[2]) == praetor.VERSION, f"{name}: {match[0]}"
+    action = (_ROOT / "action.yml").read_text(encoding="utf-8")
+    examples = re.findall(r'"[=~>]=(\d+\.\d+\.\d+)"', action)
+    assert examples and set(examples) == {praetor.VERSION}, "action.yml"
+
+
+def test_the_release_notes_and_the_first_changelog_section_are_of_this_version():
+    notes = _ROOT / f"references/RELEASE-NOTES-{praetor.VERSION}.md"
+    assert notes.read_text(encoding="utf-8").startswith(f"# PRAETOR {praetor.VERSION} ")
+    changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    first = re.search(r"^## (\d+\.\d+\.\d+) .*$", changelog, re.M)
+    assert first[1] == praetor.VERSION and f"references/{notes.name}" in first[0]
 
 
 def test_python_floor_and_ci_matrix_cover_both_supported_edges():

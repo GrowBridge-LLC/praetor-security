@@ -581,9 +581,9 @@ def test_count_code_files_counts_code_and_not_prose(monkeypatch):
         "detail": "test", "version": "test",
     })
     monkeypatch.setattr(engine_sast, "_resolve_rule_source", lambda *a, **kw: [
-        {"languages": frozenset({"python"}), "has_include": False},
-        {"languages": frozenset({"javascript"}), "has_include": False},
-        {"languages": frozenset({"typescript"}), "has_include": False},
+        {"languages": frozenset({"python"}), "has_include": False, "has_filter": False},
+        {"languages": frozenset({"javascript"}), "has_include": False, "has_filter": False},
+        {"languages": frozenset({"typescript"}), "has_include": False, "has_filter": False},
     ])
     monkeypatch.setattr(engine_sast, "_runtime_filename_extensions", lambda *a, **kw: {
         "python": (".py",), "js": (".js",), "ts": (".ts",)})
