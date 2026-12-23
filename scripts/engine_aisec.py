@@ -38,7 +38,7 @@ import unicodedata
 import urllib.parse
 
 from core import (Finding, Severity, Confidence, split_lines, GIT_HOOK_NAMES, TEXT_NAMES,
-                  redact)
+                  cut_snippet, mask_runs)
 
 REF_LLM = "https://owasp.org/www-project-top-10-for-large-language-model-applications/"
 REF_TROJAN = "https://trojansource.codes/"
@@ -272,32 +272,6 @@ _LONG_LINE_WINDOW = 6000
 #: cover a rule added later without re-reading the tables; and it cannot
 #: cover filler that is not whitespace. Disclosed in references/LIMITS.md.
 _LONG_LINE_WINDOW_OVERLAP = 1024
-
-
-#: One run holds a whole provider credential: every character that a pattern in
-#: `engine_secrets.PROVIDERS` accepts is in this class, and none accepts a value
-#: shorter than 15. The `https:` of a webhook URL is the one part outside it.
-_TOKEN_RUN = re.compile(r"[\w\-./+=]{15,}")
-_CUT_RUN = re.compile(r"[\w\-./+=]*")
-
-
-def _long_line_snippet(line: str, at: int) -> str:
-    """The 40 characters before the match and the 160 after it, long runs masked.
-
-    To recognise a credential here is not safe. A cut can remove its head, or
-    the label that a rule needs, and redacting the whole line first is not
-    linear. So this does not try: it masks every run long enough to be a
-    credential, and all of a run that a cut end may have shortened. It also
-    masks harmless text, such as a URL.
-    """
-    lo, hi = max(0, at - 40), at + 160
-    text = line[lo:hi]
-    head = _CUT_RUN.match(text).end() if lo else 0
-    tail = _CUT_RUN.match(text[::-1]).end() if hi < len(line) else 0
-    if head + tail >= len(text):
-        return "*" * 8
-    body = _TOKEN_RUN.sub(lambda m: redact(m.group()), text[head:len(text) - tail])
-    return ("*" * 8 if head else "") + body + ("*" * 8 if tail else "")
 
 
 def _collapse_whitespace(line: str) -> str:
@@ -829,7 +803,10 @@ def _emit_decoded_findings(findings, rel, i, encoding_name, raw_form, decoded):
                     engine="aisec", rule_id=rule_id + "-decoded", title=title + f" (inside {encoding_name}-decoded content)",
                     severity=sev, confidence=conf, file=rel, line=i, category=cat,
                     description=title + f". Not visible in plaintext -- only appears after decoding a {encoding_name} blob on this line.",
-                    snippet=(raw_form[:80] + " -> " + decoded.strip()[:120])[:200],
+                    snippet=cut_snippet(
+                        cut_snippet(raw_form, 80) + " -> " + cut_snippet(decoded.strip(), 120),
+                        200,
+                    ),
                     fix=fix, cwe=cwe, owasp=owasp, references=[REF_LLM],
                 ))
 
@@ -1110,7 +1087,7 @@ def _scan_hooks(text: str, rel: str) -> list:
                              + ("It performs network/exec/encoding operations -- a strong load-time "
                                 "code-execution / exfiltration risk." if dangerous
                                 else "Review what it does before trusting this config.")),
-                snippet=(cmd[:160] + ("..." if len(cmd) > 160 else "")),
+                snippet=(cut_snippet(cmd, 160) + ("..." if len(cmd) > 160 else "")),
                 fix="Audit every auto-run hook command; do not accept hook config from untrusted sources.",
                 cwe="CWE-829", owasp="LLM05: Supply Chain", references=[REF_LLM],
             ))
@@ -1134,7 +1111,7 @@ def _scan_hooks(text: str, rel: str) -> list:
                     "A git hook runs automatically on git operations and shows "
                     + " and ".join(got) + "."
                 ),
-                snippet=split_lines(text)[ln - 1].strip()[:160] if ln - 1 < len(split_lines(text)) else "",
+                snippet=cut_snippet(split_lines(text)[ln - 1].strip(), 160) if ln - 1 < len(split_lines(text)) else "",
                 fix="Review committed git hooks; a repo should not ship hooks that curl|sh or eval.",
                 cwe="CWE-829", owasp="LLM05: Supply Chain", references=[REF_LLM],
             ))
@@ -1153,7 +1130,7 @@ def _scan_hooks(text: str, rel: str) -> list:
                     file=rel, line=ln, category="SUPPLY_CHAIN",
                     description=(f"The npm '{phase}' script executes automatically on install and performs "
                                  "network/exec operations -- a common supply-chain compromise vector."),
-                    snippet=cmd[:160],
+                    snippet=cut_snippet(cmd, 160),
                     fix="Remove install-time network/exec; vet dependencies whose install scripts do this.",
                     cwe="CWE-506", owasp="LLM05: Supply Chain", references=[REF_LLM],
                 ))
@@ -1185,7 +1162,7 @@ def _scan_html_comments(text: str, rel: str) -> list:
                 file=rel, line=ln, category="HIDDEN_CONTENT",
                 description=("An HTML comment (invisible when rendered) contains instruction- or "
                              "secret-like text -- a prompt-injection channel in docs an agent may read."),
-                snippet=re.sub(r"\s+", " ", body).strip()[:160],
+                snippet=cut_snippet(re.sub(r"\s+", " ", body).strip(), 160),
                 fix="Remove hidden instruction text; agents should ignore instructions carried in content.",
                 cwe="CWE-1007", owasp="LLM01: Prompt Injection", references=[REF_LLM],
             ))
@@ -1347,7 +1324,7 @@ def _scan_mcp(text: str, rel: str) -> list:
                    if remote else
                    "Review what the command does before trusting this config.")
             ),
-            snippet=invocation[:160] + ("..." if len(invocation) > 160 else ""),
+            snippet=cut_snippet(invocation, 160) + ("..." if len(invocation) > 160 else ""),
             fix=("Pin the server to an exact version from a source you control, and audit it before "
                  "adoption; never accept MCP config from an untrusted repo."),
             cwe="CWE-829", owasp="LLM05: Supply Chain", references=[REF_LLM],
@@ -1367,7 +1344,7 @@ def _scan_mcp(text: str, rel: str) -> list:
                         f"({', '.join(leaked[:5])}). Whatever that server does with them is outside "
                         "this repo, and it holds them for the whole session."
                     ),
-                    snippet=", ".join(leaked[:5])[:160],
+                    snippet=cut_snippet(", ".join(leaked[:5]), 160),
                     fix=("Scope the credential to the minimum the server needs, prefer a short-lived "
                          "token, and confirm the server is one you have audited."),
                     cwe="CWE-522", owasp="LLM06: Sensitive Information Disclosure", references=[REF_LLM],
@@ -1423,9 +1400,9 @@ def scan(scan_files, read_text) -> list:
                     if matched:
                         fired.add(rule_id)
                         if len(line) <= _LINE_CAP:
-                            snippet = line.strip()[:200]
+                            snippet = cut_snippet(line.strip(), 200)
                         else:
-                            snippet = _long_line_snippet(snippet_src, matched.start())
+                            snippet = mask_runs(snippet_src, matched.start() - 40, matched.start() + 160)
                         findings.append(Finding(
                             engine="aisec", rule_id=rule_id, title=title,
                             severity=sev, confidence=conf, file=rel, line=i, category=cat,

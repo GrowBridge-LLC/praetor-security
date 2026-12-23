@@ -606,6 +606,9 @@ class Finding:
         # only formats known to the secrets provider table; unknown formats may
         # still require a future provider rule.
         self.snippet = redact_finding_snippet(self.snippet)
+        # These two can quote the target: a server name, a rule message.
+        self.title = mask_text(self.title)
+        self.description = mask_text(self.description)
 
     def compute_dedup_key(self) -> str:
         """
@@ -742,10 +745,67 @@ def redact(secret: str, keep: int = 4) -> str:
 
 
 def redact_line(line: str, secret: str, keep: int = 4) -> str:
-    """Redact every occurrence of `secret` within a source line for safe display."""
-    if not secret:
-        return line.strip()[:200]
-    return line.replace(secret, redact(secret, keep)).strip()[:200]
+    """Redact every occurrence of `secret`, and every provider credential, within
+    a source line for safe display. The line is cut only after that."""
+    return mask_spans(line, credential_spans(line, [secret]), keep=keep).strip()[:200]
+
+
+#: On a longer text, a value is masked where a pattern matched it, but its other
+#: occurrences are not searched for: one search per value is not linear.
+_REPEAT_SEARCH_MAX = 6000
+
+
+def credential_spans(text: str, values=()) -> list:
+    """Sorted, merged (start, end) of each provider credential in `text`, and of
+    each occurrence of `values`.
+
+    All of them are found in the ORIGINAL text. Masking one credential before
+    the next is looked for loses the next one when the two overlap, or when the
+    mask covers the name that its pattern needs, and it then prints in clear.
+    """
+    spans = []
+    values = {v for v in values if v}
+    try:
+        from engine_secrets import PROVIDERS
+    except (ImportError, AttributeError):
+        PROVIDERS = ()
+    for _rule_id, _title, pattern, _severity, _confidence, _fix in PROVIDERS:
+        for match in pattern.finditer(text):
+            spans.append(match.span("secret"))
+            if len(text) <= _REPEAT_SEARCH_MAX:
+                values.add(match.group("secret"))
+    for value in values:
+        at = text.find(value)
+        while at >= 0:
+            spans.append((at, at + len(value)))
+            at = text.find(value, at + len(value))
+    return merge_spans(spans)
+
+
+def merge_spans(spans) -> list:
+    """Sort (start, end) pairs and join those that overlap."""
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def mask_spans(text: str, spans, lo: int = 0, hi=None, keep: int = 4) -> str:
+    """text[lo:hi] with each of the merged `spans` redacted. A span that crosses
+    an end is redacted as a whole, so a cut never shows a part of it."""
+    hi = len(text) if hi is None else hi
+    out, pos = [], lo
+    for start, end in spans:
+        if end <= lo or start >= hi:
+            continue
+        out.append(text[pos:start])
+        out.append(redact(text[start:end], keep))
+        pos = end
+    out.append(text[pos:hi])
+    return "".join(out)
 
 
 def redact_finding_snippet(snippet: str) -> str:
@@ -753,20 +813,71 @@ def redact_finding_snippet(snippet: str) -> str:
     if not snippet:
         return snippet
     text = str(snippet)
-    try:
-        from engine_secrets import PROVIDERS
-    except (ImportError, AttributeError):
+    return mask_spans(text, credential_spans(text))
+
+
+#: Recognition of every finding snippet is cheap only while the text is short.
+#: Running the provider patterns on a long string, once per finding, is not
+#: linear in the size of the scan.
+SNIPPET_RECOGNISE_MAX = 1000
+
+#: One run holds a whole provider credential: every character that a pattern in
+#: `engine_secrets.PROVIDERS` accepts is in this class, and none accepts a value
+#: shorter than 15. The `https:` of a webhook URL is the one part outside it.
+_TOKEN_RUN = re.compile(r"[\w\-./+=]{15,}")
+_CUT_RUN = re.compile(r"[\w\-./+=]*")
+
+
+def mask_runs(text: str, lo: int, hi: int) -> str:
+    """The piece text[lo:hi] (lo clamped at 0), long runs masked.
+
+    To recognise a credential here is not safe. A cut can remove its head, or
+    the label that a rule needs, and redacting the whole line first is not
+    linear. So this does not try: it masks every run long enough to be a
+    credential, and all of a run that a cut end may have shortened. It also
+    masks harmless text, such as a URL.
+    """
+    lo = max(0, lo)
+    piece = text[lo:hi]
+    head = _CUT_RUN.match(piece).end() if lo else 0
+    tail = _CUT_RUN.match(piece[::-1]).end() if hi < len(text) else 0
+    if head + tail >= len(piece):
+        return "*" * 8
+    body = _TOKEN_RUN.sub(lambda m: redact(m.group()), piece[head:len(piece) - tail])
+    return ("*" * 8 if head else "") + body + ("*" * 8 if tail else "")
+
+
+def token_runs(text: str, lo: int, hi: int) -> list:
+    """(start, end) of each run long enough to be a credential that shows in
+    text[lo:hi]. The search goes 15 characters past each end, so a run that an
+    end cuts is found although only a few of its characters show."""
+    lo, hi = max(0, lo - 15), hi + 15
+    return [(lo + m.start(), lo + m.end()) for m in _TOKEN_RUN.finditer(text[lo:hi])]
+
+
+def mask_text(text: str) -> str:
+    """Mask credentials in a whole text: recognised in a short one, and every
+    run that could be one in a long one, so that the cost stays linear."""
+    if not text or len(text) <= SNIPPET_RECOGNISE_MAX:
+        return redact_finding_snippet(text)
+    return mask_runs(text, 0, len(text))
+
+
+def cut_snippet(text: str, limit: int) -> str:
+    """Mask credentials in `text`, then keep at most `limit` characters.
+
+    Two ways, because recognition on long text for every finding is not
+    linear. At or below SNIPPET_RECOGNISE_MAX the provider patterns run on
+    the whole text and the already-masked result is cut. Above that length
+    every run of 15 or more credential characters is masked, including a
+    run that a cut has shortened.
+    """
+    if not text:
         return text
-    for _rule_id, _title, pattern, _severity, _confidence, _fix in PROVIDERS:
-        for match in pattern.finditer(text):
-            secret = match.groupdict().get("secret") if match.groupdict() else None
-            if not secret:
-                try:
-                    secret = match.group(1)
-                except IndexError:
-                    continue
-            text = text.replace(secret, redact(secret))
-    return text
+    text = str(text)
+    if len(text) <= SNIPPET_RECOGNISE_MAX:
+        return redact_finding_snippet(text)[:limit]
+    return mask_runs(text, 0, limit)[:limit]
 
 
 # --------------------------------------------------------------------------- #

@@ -11,6 +11,7 @@ parts, and the split sits INSIDE a trigger word. The override rule's
 between trigger words would still be one match in this file's own source.
 """
 
+import core
 import engine_aisec
 from core import ScanFile
 
@@ -219,7 +220,7 @@ def test_every_provider_credential_is_one_run_that_the_snippet_masks():
         group = secret_group(sre.parse(rx.pattern), rx.groupindex["secret"])
         assert group is not None, rule_id
         shortest = group.getwidth()[0]
-        bad = {c for c in chars(group) if not engine_aisec._TOKEN_RUN.fullmatch(c * shortest)}
+        bad = {c for c in chars(group) if not core._TOKEN_RUN.fullmatch(c * shortest)}
         if rule_id == "slack-webhook":
             bad -= {":"}
         assert not bad, (rule_id, bad)

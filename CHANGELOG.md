@@ -12,6 +12,40 @@ Because PRAETOR is a security scanner, entries say what a change means for
 
 ## Unreleased
 
+### Fixed — part of a credential could print in a report
+
+The snippet of a finding was cut to its display length first and masked after
+that. A cut inside a credential removed the part that its pattern needs, and
+the rest printed. On a line with two secrets, the second one could print almost
+whole. Two credentials that overlap also printed in part, because each was
+looked for after the one before it was masked. This was true of the text, JSON
+and SARIF reports.
+
+The credentials of a snippet are now found first, masked together, and cut
+after that. The title and description of a finding, and the fix text of a SAST
+rule, are masked too. In a text of more than 1000 characters, every run of 15 or
+more characters that a credential can hold is masked, recognised or not, so a
+URL there is shortened. For the snippet of a secrets finding, that limit is a
+line of 4000 characters.
+
+What changes for a reader of reports:
+
+- A snippet can show more or less of its line than before, because a mask can be
+  shorter or longer than its credential.
+- A finding whose snippet changes can get a new fingerprint.
+
+What can still print:
+
+- a file name, because it locates the finding;
+- a short encoded blob that a rule decoded, up to 80 characters of it;
+- a value that no pattern recognises, such as a key glued to other letters or to
+  a second key of the same kind;
+- a key in an MCP server or hook command with a JSON escape beside it, because
+  the pattern sees the decoded text;
+- a password in a connection string, in an aisec or SAST finding.
+
+The Rust port, which is not wired into the CLI, still cuts first.
+
 ### Fixed — a variable name could filter its own secret finding
 
 The filter for low-entropy assignments looked for `2.`, `1.` or `0.` anywhere in
@@ -58,7 +92,8 @@ filters a finding from any engine; that only adds findings. The filter for
 LOW-confidence phrasing in documentation files does not depend on length and
 still applies. The snippet for a long line masks every run of 15 or more
 characters that a provider credential can hold, recognised or not, so a URL in
-it is shortened too. A shorter password can print, as on a short line.
+it is shortened too. A password that is shorter, or that holds other characters,
+can print, as on a short line.
 
 ### Fixed — an MCP manifest that could not be parsed was reported as clean
 
