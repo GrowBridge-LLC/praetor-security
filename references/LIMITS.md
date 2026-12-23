@@ -38,9 +38,25 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   path in the target runs, and its findings count, but the coverage line ignores it.
   The same applies if any link or folder on the way to a rule file lies in the target,
   also when it leads out again. A hard link or a mount of a target file is not recognised.
+- **A report can hold a secret. Treat it as private.** The snippet of a finding is a line of
+  the target. The secrets engine masks what it reports in its own snippets. A finding of
+  another engine can print the same secret, for example a password after `password =`, a token
+  or a line of a private key. Provider keys are masked there. The password of a connection
+  string is masked where the text is at most 1000 characters and holds the whole string.
+  A secret that PRAETOR does not report prints in each engine, and so does a file name.
+  CHANGELOG has the full list under "What can still print".
+- **What a mask shows.** A masked secret prints as eight stars. The key of a provider with 20
+  or more characters can show its first and last four characters and its length. The finding of
+  a high-entropy string names its length and entropy. The confidence of a finding, and the
+  words "low entropy", tell a little about the value.
+- **A fingerprint is a hash of the snippet as it is shown.** Where a snippet holds a password
+  in clear, somebody can test guesses against the fingerprint too.
 - **The path of a config URL prints.** The report shows a `--semgrep-config` URL without its
   password, query and fragment, but with its path. Other users of the machine can see the
   whole URL in the process list while semgrep runs.
+- **Install PRAETOR in an environment of its own** (pipx, or a venv). Its modules have short
+  top-level names such as `core` and `report`. Another package with the same module name in
+  the same environment can overwrite one of them, or be overwritten.
 - **Do not install PRAETOR into the folder that you scan.** The folder of its modules is
   trusted, rules included. With `pip install --target`, files that are already there stay.
 - **The operator's own settings are trusted.** The tools run in an empty temporary

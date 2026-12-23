@@ -52,9 +52,12 @@ always run. If a SAST or SCA backend is missing, that engine reports
 Install the current release from PyPI:
 
 ```bash
-python -m pip install praetor-security
+pipx install praetor-security     # or, in a new venv: python -m pip install praetor-security
 praetor --version
 ```
+
+Give PRAETOR an environment of its own. PRAETOR's modules have short names such as
+`core` and `report`, and another package with the same names can overwrite them.
 
 The distribution name is `praetor-security`; the `praetor` name on PyPI belongs
 to an unrelated project. To install the development version from source instead:
@@ -163,7 +166,9 @@ Every finding includes: severity x confidence, engine, location, category,
 CWE/OWASP mapping, a concrete fix, and a reference. Findings are sorted
 most-dangerous-first. Likely false positives are moved to a separate **FILTERED**
 section with a stated reason (never dropped silently). Detected secrets are
-**redacted** - PRAETOR never prints a live credential.
+**redacted** in the findings of the secrets engine. A finding of another engine shows a line
+of your code, and that line can hold a password: see `references/LIMITS.md`. Treat a report
+as private.
 
 The JSON report is a stable schema (`schema_version`) suitable for a CI job, an
 apply-gate, or another agent to consume.
@@ -304,8 +309,8 @@ there is nothing to tell them apart. Group by fingerprint and count. SARIF's own
 `partialFingerprints` has the same property for the same reason.
 
 ⚠️ The snippet is redacted at the `Finding` boundary before the fingerprint is
-computed, so a fingerprint can be stored and transmitted without carrying a
-credential. `tests/test_finding_fingerprint.py` asserts that.
+computed. A secret that still shows in a snippet is in the fingerprint as a hash:
+see `references/LIMITS.md`. `tests/test_finding_fingerprint.py` tests the order.
 
 ### schema_version 4.1 — two additive report sections
 

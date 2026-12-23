@@ -169,13 +169,35 @@ detail now shows such a URL without its query and fragment, and a URL with an `@
 scheme only. A message of semgrep that can hold a part of it is not shown. The path of the
 URL is still shown, so do not put a secret there.
 
-### Fixed for security — a report no longer holds a hash of a secret
+### Fixed for security — `dedup_key` no longer holds a hash of a secret
 
 `dedup_key` in the JSON report was made with the value of the secret. Somebody with a report
 could test guesses of a weak password against it. The key now holds the place of the secret
 on its line and nothing of its value. A long random key could not be found in this way.
 **What to do:** if a report with a finding of a weak password left your hands, change that
-password. Each `dedup_key` of a secret changes once. The `fingerprint` does not.
+password. The `dedup_key` of a secret changes, except for a private key. The `fingerprint` is
+a hash of the snippet as it is shown, so of the masked text.
+
+### Fixed for security — a masked password shows nothing of itself
+
+A masked secret of 9 or more characters showed its first and last four characters and its
+length. Of a password with 9 characters, one was hidden. Now a masked secret prints as eight
+stars. Only the key of a provider with 20 or more characters can still show its ends and its
+length, so that you can find it. The description of an assignment no longer names the entropy,
+which is measured from the value. It says "of low entropy" where that is the reason for the filter.
+
+**What to do:** if a report with a finding of a password left your hands, change that password.
+**The `fingerprint` of such a finding changes once.** A baseline or a suppression that uses it
+must be made again. After that it does not depend on the value, so two assignments in one file
+that differ only in the value have the same fingerprint.
+
+### Fixed for security — the password of a connection string, in any engine's finding
+
+The secrets engine masked the password of a connection string. An aisec or SAST finding on the
+same line printed it. Each engine now masks it where the text holds the whole string and has at
+most 1000 characters. A password that holds an `@` is masked as a whole. The text of a finding,
+and with it its fingerprint, can change. Other reported secrets can still print in the finding
+of another engine: see "What can still print" below.
 
 ### Fixed — an installed PRAETOR has one place for its rules
 
@@ -249,11 +271,17 @@ What can still print:
 
 - a file name, because it locates the finding;
 - a short encoded blob that a rule decoded, up to 80 characters of it;
-- a value that no pattern recognises, such as a key glued to other letters or to
-  a second key of the same kind;
+- **in the finding of an engine other than `secrets`: a secret that the secrets engine
+  reports**, such as a password after `password =`, a token, or a line of a private key. What
+  is masked there: provider keys, and the password of a connection string where the text is at
+  most 1000 characters and holds the whole string;
+- a password that also stands where a variable name stands;
+- a value that PRAETOR does not report as a secret: a key glued to other letters or to
+  a second key of the same kind, a short password of low entropy, a placeholder, or a
+  password that is assigned on a line of more than 4000 characters;
+- an encoded or decoded form of a reported secret;
 - a key in an MCP server or hook command with a JSON escape beside it, because
-  the pattern sees the decoded text;
-- a password in a connection string, in an aisec or SAST finding.
+  the pattern sees the decoded text.
 
 The Rust port, which is not wired into the CLI, still cuts first.
 
@@ -262,8 +290,9 @@ The Rust port, which is not wired into the CLI, still cuts first.
 The filter for low-entropy assignments looked for `2.`, `1.` or `0.` anywhere in
 the description of the finding. The description also holds the variable name, so
 a name such as `cfg2.password` moved a finding of low confidence to FILTERED,
-whatever the entropy of its value was. The filter now reads the entropy number.
-Such a finding stays active, which can change the exit code.
+whatever the entropy of its value was. The filter now reads the start of the description,
+which the scanned code cannot change. Such a finding stays active, which can change the
+exit code.
 
 ### Fixed — a long line no longer hides an injection or exfil match
 

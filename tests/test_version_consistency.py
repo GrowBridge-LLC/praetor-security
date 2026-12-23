@@ -212,13 +212,13 @@ exit "$RC"
 @pytest.mark.skipif(os.name == "nt", reason="the step runs on a Linux runner only")
 @pytest.mark.parametrize("case,good", [
     ("complete", True), ("no rules", False), ("one rule file missing", False),
-    ("another rule file", False), ("error", False), ("error with exit 0", False),
+    ("another rule file", False), ("one file too many", False), ("error", False), ("error with exit 0", False),
     ("unavailable", False), ("no finding", False), ("rules of another install", False),
     ("broken: packs", False), ("broken: system", False), ("broken: folder", False)])
 def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good):
     """`error` passed here once: the check refused only the word `unavailable`."""
     rules, fake = tmp_path / "wheel-rules", tmp_path / "path"
-    shutil.copytree(_ROOT / "rules", rules)
+    shutil.copytree(_ROOT / "rules", rules, ignore=shutil.ignore_patterns("pending"))
     if case == "no rules":
         for path in rules.glob("*.*"):
             path.unlink()
@@ -226,6 +226,8 @@ def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good
         (rules / "aisec-flag-allowlist.json").unlink()
     elif case == "another rule file":
         (rules / "semgrep-praetor.yaml").write_text("rules: []\n", encoding="ascii")
+    elif case == "one file too many":
+        (rules / ".note").write_text("x", encoding="ascii")
     fake.mkdir()
     for name in ("python", "system-python"):
         (fake / name).write_text(_FAKE_INSTALL, encoding="utf-8")

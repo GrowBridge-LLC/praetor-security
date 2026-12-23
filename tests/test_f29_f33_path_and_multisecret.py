@@ -75,14 +75,18 @@ def test_f33_distinct_same_line_secrets_survive_with_one_safe_display_line(tmp_p
 def test_the_keys_of_a_report_do_not_depend_on_the_value_of_a_secret(tmp_path):
     """A hash of the value was in dedup_key: enough to test guesses of a weak password."""
     def keys(first, second):
+        padding = " " * (engine_secrets._LINE_CAP + 1)
         found = _scan_secrets(tmp_path, f"DB=postgres://app:{first}@db.internal/x\n"
-                                        f'password = "{second}"\n')
-        assert {f.line for f in found} == {1, 2}, found
+                                        f'password = "{second}"\n'
+                                        f"DB=postgres://app:{first}@db.internal/x{padding}\n")
+        assert {f.line for f in found} == {1, 2, 3}, found
         return [(f.line, f.rule_id, f.dedup_key) for f in found]
 
     assert keys("Winter2025xQ", "Summer2025xQ") == keys("Wolves9041xQ", "Sommer9042xQ")
 
 
-def test_the_same_secret_twice_on_a_line_is_one_finding(tmp_path):
-    findings = _scan_secrets(tmp_path, f"a={_AWS_KEY} b={_AWS_KEY} c={_SENDGRID_KEY}\n")
+@pytest.mark.parametrize("long_line", [False, True])
+def test_the_same_secret_twice_on_a_line_is_one_finding(tmp_path, long_line):
+    padding = " " * (engine_secrets._LINE_CAP + 1) * long_line
+    findings = _scan_secrets(tmp_path, f"a={_AWS_KEY} b={_AWS_KEY} c={_SENDGRID_KEY}{padding}\n")
     assert sorted(f.rule_id for f in findings) == ["aws-access-key-id", "sendgrid-key"]

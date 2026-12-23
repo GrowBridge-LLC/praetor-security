@@ -111,7 +111,9 @@ blind spot is knowingly accepted.
   skim it; suppression is a judgment call, not proof of safety.
 - Always read the **LIMITS** section. A clean result means "nothing matched these
   rules," never "this code is safe." See `references/LIMITS.md`.
-- Detected secrets are **redacted** in every report (first/last few chars only).
+- Detected secrets are **redacted** in the findings of the secrets
+  engine. The key of a provider shows its first and last four characters, and any other secret
+  shows nothing of itself. A finding of another engine can print a password.
 
 ## Prerequisites and graceful degradation
 
@@ -149,7 +151,7 @@ PRAETOR is designed to be safe to run against hostile input:
   service, npm audit to the pinned registry). There is no air-gapped SCA
   backend today. For a run that sends nothing, use `--no-registry` and leave
   `sca` out of `--engines`.
-- **No secret leakage** - matched credentials are redacted before display.
+- **A report can hold a secret.** Treat it as private: see `references/LIMITS.md`.
 - The code is dependency-light and auditable; see `references/ARCHITECTURE.md`.
 
 ## Further reading (progressive disclosure)

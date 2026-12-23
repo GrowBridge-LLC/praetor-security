@@ -685,9 +685,9 @@ class Finding:
         which a rule change can move without the underlying issue changing.
 
         The basis is (rule, file, normalised snippet). The snippet is already
-        REDACTED by the time it gets here, so a fingerprint can be stored and
-        transmitted without carrying a credential -- `__post_init__` redacts at
-        the Finding boundary, before this can run.
+        REDACTED by the time it gets here -- `__post_init__` redacts at the Finding
+        boundary, before this can run. What still shows in a snippet (LIMITS.md) is
+        in the fingerprint too, as a hash.
 
         ⚠️ TWO IDENTICAL LINES IN ONE FILE SHARE A FINGERPRINT. That is accepted,
         not overlooked: without a line there is nothing to tell them apart, and a
@@ -767,16 +767,25 @@ def split_lines(text: str) -> list:
 # --------------------------------------------------------------------------- #
 
 
+def _is_provider_key(text: str) -> bool:
+    try:
+        from engine_secrets import PROVIDERS
+    except (ImportError, AttributeError):
+        return False
+    return 20 <= len(text) <= 4096 and any(row[2].fullmatch(text) for row in PROVIDERS)
+
+
 def redact(secret: str, keep: int = 4) -> str:
     """
-    Mask the middle of a sensitive token. The report must never itself leak a
-    live credential, so PRAETOR shows only enough to locate/rotate it.
+    Mask a secret. Only the key of a provider shows its ends and its length, to find it and
+    rotate it. The rest shows nothing: the ends of a password are most of it, and a long text
+    can be a URL, a label or two values that overlap, with a short password at an end.
     """
     if secret is None:
         return ""
     s = str(secret)
-    if len(s) <= keep * 2:
-        return s[:1] + "*" * max(1, len(s) - 1)
+    if not _is_provider_key(s):
+        return "*" * 8
     return f"{s[:keep]}{'*' * 8}{s[-keep:]} (len={len(s)})"
 
 
@@ -791,9 +800,13 @@ def redact_line(line: str, secret: str, keep: int = 4) -> str:
 _REPEAT_SEARCH_MAX = 6000
 
 
+#: CONNSTR stops at the first `@`. A password can hold one, and the host follows the last.
+_PASSWORD_REST = re.compile(r"(?:@[^\s/\"'@]*)*(?=@)")
+
+
 def credential_spans(text: str, values=()) -> list:
-    """Sorted, merged (start, end) of each provider credential in `text`, and of
-    each occurrence of `values`.
+    """Sorted, merged (start, end) of each provider credential and each password of a
+    connection string in `text`, and of each occurrence of `values`.
 
     All of them are found in the ORIGINAL text. Masking one credential before
     the next is looked for loses the next one when the two overlap, or when the
@@ -802,14 +815,18 @@ def credential_spans(text: str, values=()) -> list:
     spans = []
     values = {v for v in values if v}
     try:
-        from engine_secrets import PROVIDERS
+        from engine_secrets import PROVIDERS, CONNSTR
+        patterns = [row[2] for row in PROVIDERS] + [CONNSTR]
     except (ImportError, AttributeError):
-        PROVIDERS = ()
-    for _rule_id, _title, pattern, _severity, _confidence, _fix in PROVIDERS:
+        patterns, CONNSTR = [], None
+    for pattern in patterns:
         for match in pattern.finditer(text):
-            spans.append(match.span("secret"))
+            start, end = match.span("secret")
+            if pattern is CONNSTR:
+                end = _PASSWORD_REST.match(text, end).end()
+            spans.append((start, end))
             if len(text) <= _REPEAT_SEARCH_MAX:
-                values.add(match.group("secret"))
+                values.add(text[start:end])
     for value in values:
         at = text.find(value)
         while at >= 0:
@@ -845,7 +862,7 @@ def mask_spans(text: str, spans, lo: int = 0, hi=None, keep: int = 4) -> str:
 
 
 def redact_finding_snippet(snippet: str) -> str:
-    """Mask provider-recognised credentials in any engine's finding snippet."""
+    """Mask provider credentials and passwords of connection strings in any engine's snippet."""
     if not snippet:
         return snippet
     text = str(snippet)
@@ -879,7 +896,8 @@ def mask_runs(text: str, lo: int, hi: int) -> str:
     tail = _CUT_RUN.match(piece[::-1]).end() if hi < len(text) else 0
     if head + tail >= len(piece):
         return "*" * 8
-    body = _TOKEN_RUN.sub(lambda m: redact(m.group()), piece[head:len(piece) - tail])
+    # No ends: a run can hold a label and a short password, `DB_PASS=...`.
+    body = _TOKEN_RUN.sub("*" * 8, piece[head:len(piece) - tail])
     return ("*" * 8 if head else "") + body + ("*" * 8 if tail else "")
 
 

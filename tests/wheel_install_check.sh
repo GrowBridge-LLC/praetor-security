@@ -26,6 +26,7 @@ for modules in "$venv" "$system" "$folder"; do
   for rule in semgrep-praetor.yaml aisec-flag-allowlist.json; do
     cmp "rules/$rule" "$modules/praetor_rules/$rule"
   done
+  test "$(ls -A "$modules/praetor_rules" | wc -l)" = 2    # and nothing else
 done
 mkdir "$check/target"
 echo 'eval(input())' > "$check/target/app.py"

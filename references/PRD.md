@@ -104,9 +104,10 @@ credential.
 No telemetry, no licence check, no usage counting, ever — including as a trial
 condition. The CLI is uncapped. Commercial value lives in the hosted product.
 
-### INV-6 · A report can never leak a credential ✅
-Secrets are redacted at the `Finding` boundary, before anything downstream —
-snippet, fingerprint, SARIF — can see them.
+### INV-6 · A report must not leak a credential 🟡
+Known credentials are redacted at the `Finding` boundary, before anything downstream —
+snippet, fingerprint, SARIF — can see them. Not met yet for each secret in a finding of
+another engine than `secrets`: see `LIMITS.md`.
 
 > **Verified by** `test_a_fingerprint_cannot_carry_a_credential`,
 > `test_a_snippet_in_sarif_is_redacted`.

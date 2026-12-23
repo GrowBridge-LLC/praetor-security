@@ -61,8 +61,8 @@ cannot go through `core.read_text`'s UTF-8 decode contract.
   ERROR/WARNING/INFO, npm moderate, etc.).
 - `Finding` - the single normalized record every engine emits, with a
   category-aware `compute_dedup_key()` (see interpretation, below).
-- `redact()` / `redact_line()` - mask secrets so a report can never leak a live
-  credential.
+- `redact()` / `redact_line()` - mask known secrets in a report. `LIMITS.md` says
+  what can still print.
 - `walk_files()` - enumerates scannable **text** files once (shared by the two
   built-in engines), skipping VCS/build/vendor noise dirs but deliberately **not**
   skipping `.claude/` or `hooks/` (prime AI-security targets). Binary detection

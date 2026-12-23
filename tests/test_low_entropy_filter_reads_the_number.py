@@ -1,5 +1,5 @@
 """
-The low-entropy filter must read the entropy, not the variable name.
+The low-entropy filter must read what the engine measured, not the variable name.
 
 The filter looked for "2.", "1." or "0." anywhere in the description. The
 description also holds the variable name, so the scanned code could move its own
@@ -24,13 +24,19 @@ def _assignment(name, value):
 
 def test_a_name_with_a_digit_and_a_dot_does_not_filter_the_finding():
     value = "aB3d" + "E6gHq"          # 9 different characters: 3.2 bits
-    for name in (_KEY, "cfg0." + _KEY, "cfg1." + _KEY, "cfg2." + _KEY, _KEY + "_v2.x"):
+    for name in (_KEY, "cfg0." + _KEY, "cfg2." + _KEY, _KEY + "_v2.x", "low_entropy_" + _KEY):
         f = _assignment(name, value)
-        assert "entropy 3.2" in f.description
         assert not f.filtered, (name, f.filter_reason)
 
 
 def test_a_low_entropy_value_is_still_filtered():
     for name in (_KEY, "cfg2." + _KEY):
-        f = _assignment(name, "abababababababab" + "cdcd")
-        assert f.filtered and "low-entropy" in f.filter_reason, f.description
+        for value in ("abababababababab" + "cdcd", ("aabcd" + "efgh") * 2):    # 1.72 and 2.948 bits
+            f = _assignment(name, value)
+            assert f.filtered and "low-entropy" in f.filter_reason, f.description
+
+
+def test_the_text_holds_no_number_that_was_measured_from_the_value():
+    for value in ("aB3d" + "E6gHq", "abababababababab" + "cdcd"):
+        f = _assignment(_KEY, value)
+        assert not any(c.isdigit() for c in f.title + f.description), f.description

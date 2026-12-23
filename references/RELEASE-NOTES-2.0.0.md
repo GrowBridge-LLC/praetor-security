@@ -36,9 +36,11 @@ names that source after `unresolved:`, and it does not count as coverage.
 ## What is fixed for security
 
 - The scanned tree could supply code that the scan runs, as a tool or through a tool.
-- A part of a credential could print in a report. The `dedup_key` in the JSON report was made
-  with the value of the secret, so a reader could test guesses of a weak password. If such a
-  report left your hands, change that password.
+- A part of a credential could print in a report. A masked password showed its first and last
+  four characters and its length. A masked password now shows nothing.
+- The `dedup_key` in the JSON report was made with the value of the secret, so a reader could
+  test guesses of a weak password.
+- If a report with a finding of a password left your hands, change that password.
 - A comment, a long line, a quoted word or a variable name in the scanned tree could hide a
   finding.
 - A `#!` line could remove a finding or hide a script from SAST.
@@ -51,8 +53,9 @@ These fixes can make a gate fail that passed before. The finding was there befor
 
 - Python reads PYTHONPATH before PRAETOR can check it. Unset it, or start PRAETOR with
   `python -I scripts/praetor.py`.
-- A value that no pattern recognises can still print in a snippet. A file name can hold a
-  credential, and it prints.
+- A report can still hold a secret, so treat it as private. A finding of another engine than
+  `secrets` can print a password that the secrets engine masks. A value that PRAETOR does not
+  report prints, and so does a file name. `LIMITS.md` names the cases.
 - A script whose suffix hides its language is scanned as a copy with another name. A rule
   with a path filter does not see the real path. The report names this as a gap, or says that
   the filters of a source were not checked. It does not count the rule as coverage. The

@@ -288,15 +288,22 @@ def bundled_rules_folder(modules: str) -> str:
     """The one place of the bundled rules for the program in the folder `modules`.
 
     A wheel installs them as `praetor_rules` beside the modules, whatever the way of the
-    install. Only a source tree has them in `../rules`. An installed program never looks
-    there: `pip install --target` can put it into a project that has a `rules` folder of
-    its own, and the bundled rules are trusted without a further check.
+    install. Only a source tree has them in `../rules`, and its own `pyproject.toml` proves
+    that it is one. An installed program never looks there: `pip install --target` can put it
+    into a project that has a `rules` folder of its own, and the bundled rules are trusted
+    without a further check.
     """
     beside = os.path.join(modules, "praetor_rules")
-    if os.path.isdir(beside) or glob.glob(os.path.join(
+    root, folder = os.path.split(modules)
+    if folder != "scripts" or os.path.isdir(beside) or glob.glob(os.path.join(
             glob.escape(modules), "praetor_security-*.dist-info")):
         return beside
-    return os.path.normpath(os.path.join(modules, os.pardir, "rules"))
+    try:
+        with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as fh:
+            ours = re.search(r'^name = "praetor-security"$', fh.read(), re.M)
+    except (OSError, UnicodeError):
+        ours = None
+    return os.path.join(root, "rules") if ours else beside
 
 
 def _default_bundled_rules_path() -> str:

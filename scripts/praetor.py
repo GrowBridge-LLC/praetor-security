@@ -28,8 +28,8 @@ call. Two kinds of call happen through the tools it runs: Semgrep registry rules
 versions read from the target's manifests to their advisory services (osv-scanner
 to the OSV API, pip-audit to its vulnerability service, npm audit to the pinned
 registry). There is no air-gapped SCA backend today. For a run that sends
-nothing, use --no-registry and leave sca out of --engines. Detected secrets are
-redacted in all output.
+nothing, use --no-registry and leave sca out of --engines. A report can hold a
+secret in clear (references/LIMITS.md): treat it as private.
 
 Usage:
   python praetor.py <target> [options]

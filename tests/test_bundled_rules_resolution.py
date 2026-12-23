@@ -86,12 +86,24 @@ def test_an_installed_program_uses_only_the_rules_beside_its_modules(tmp_path, c
     assert _rules_of(folder) == str(folder / "praetor_rules")
 
 
-def test_a_copy_of_the_source_tree_uses_the_rules_of_that_tree(tmp_path):
-    folder = tmp_path / "vendor" / "scripts"
+@pytest.mark.parametrize("name, project, ours", [
+    ("scripts", "praetor-security", True),
+    ("scripts", "other", False),        # modules without their rules, copied into a project
+    ("scripts", None, False),
+    ("tools", "praetor-security", False),
+])
+def test_only_a_source_tree_uses_the_rules_folder_beside_it(tmp_path, name, project, ours):
+    root = tmp_path / "vendor"
+    folder = root / name
     _installed(folder)
     (folder / "praetor_security-2.0.0.dist-info").rmdir()
-    (folder / "praetor_rules").rename(tmp_path / "vendor" / "rules")
-    assert _rules_of(folder) == str(tmp_path / "vendor" / "rules")
+    (folder / "praetor_rules").rename(root / "rules")
+    if project == "other":
+        project = 'other"\ndependencies = ["praetor-security'
+        project += '"]\nx = "'
+    if project:
+        (root / "pyproject.toml").write_text(f'[project]\nname = "{project}"\n', encoding="utf-8")
+    assert _rules_of(folder) == str(root / "rules" if ours else folder / "praetor_rules")
 
 
 def test_the_wheel_holds_each_rule_file_that_the_program_reads():

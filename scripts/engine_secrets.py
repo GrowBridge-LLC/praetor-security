@@ -337,6 +337,10 @@ def looks_like_placeholder(value: str) -> bool:
     return False
 
 
+#: The start of the description of a finding that the false-positive filter may take.
+LOW_ENTROPY_TEXT = "A secret-like value of low entropy"
+
+
 def shannon_entropy(s: str) -> float:
     if not s:
         return 0.0
@@ -759,7 +763,9 @@ def scan(scan_files, read_text) -> list:
                     title=f"Possible hard-coded secret assigned to `{name}`",
                     severity=Severity.MEDIUM, confidence=conf,
                     file=rel, line=i, category="SECRET",
-                    description=f"A secret-like value (entropy {ent:.1f} bits/char) is assigned to `{name}`.",
+                    # No number: it is measured from the value. interpret.py reads the first words.
+                    description=(LOW_ENTROPY_TEXT if ent < 2.95 else "A secret-like value")
+                                + f" is assigned to `{name}`.",
                     snippet="",
                     fix="If this is a real credential, rotate it and load it from configuration/secret storage.",
                     cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,

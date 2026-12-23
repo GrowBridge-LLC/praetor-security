@@ -61,7 +61,7 @@ adoption and integration breadth, not basic package availability.
   Up to 1.2.0 the rules shipped via `[tool.setuptools.data-files]`. Since 2.0.0 they
   are the package `praetor_rules` beside the flat modules; build the real wheel and
   `pip install` it into a fresh empty venv to confirm `praetor --no-registry`
-  still finds `rules/semgrep-praetor.yaml` from the installed copy, not the source
+  still finds `praetor_rules/semgrep-praetor.yaml` in the installed copy, not the source
   tree.
 - [~] **Publish a GitHub Action** wrapping the CLI, so a repo can add PRAETOR to its
   own CI in a few lines of YAML instead of scripting a Python invocation. Shape:
