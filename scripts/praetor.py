@@ -251,7 +251,7 @@ def _atomic_write_text(path: str, content: str) -> None:
             pass
         raise
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 def _find_bundled_rules():
     """
     Locate the bundled offline Semgrep rules: PRAETOR_RULES_DIR when it holds them, else
@@ -351,7 +351,7 @@ def parse_args(argv):
                         "unpacked npm tarball, where dist/ is the shipped code "
                         "rather than generated output. .git is still skipped.")
     p.add_argument("--no-redact", action="store_true",
-                   help="(Discouraged) do not redact matched secrets. Off by default.")
+                   help="Has no effect. Masking cannot be switched off. Kept so that old commands still run.")
     p.add_argument("--quiet", action="store_true", help="Suppress progress messages on stderr.")
     p.add_argument("--honor-inline-ignores", action="store_true",
                    help="The scanned tree's own `nosec` / `nosemgrep` / `praetor:ignore` comments "

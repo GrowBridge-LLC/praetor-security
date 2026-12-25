@@ -46,11 +46,12 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   CHANGELOG lists the known cases under "What can still print".
 - **What a mask shows.** A masked secret prints as eight stars, without its length. The snippet
   of a `secrets` finding ends at the first secret of the line. A private key block shows only
-  the start of its header and `(redacted)`. The confidence of a finding,
+  a short form of its header and `(redacted)`. The confidence of a finding,
   and the words "low entropy" or "high entropy", tell a little about the value.
 - **A fingerprint does not tell that a secret has another value.** Another value in the same
   place has the same fingerprint. So has a new line in the same file with the same text before
-  its secret: group by fingerprint and count.
+  its secret: group by fingerprint and count. Of the private keys in one file, the fingerprint
+  tells only the number: a key that is replaced by another key keeps it.
 - **A fingerprint is a hash of the snippet as it is shown.** Where a snippet holds a password
   in clear, somebody can test guesses against the fingerprint too.
 - **The path of a config URL prints.** The report shows a `--semgrep-config` URL without its

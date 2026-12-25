@@ -462,7 +462,7 @@ def _b64_unwrap_hit(blob: str) -> str:
 
 #: Above this length a line stops getting the unanchored passes (generic
 #: keyword assignment, standalone entropy, base64 unwrap). The anchored
-#: provider rules still run, in windows -- see the comment at the scan loop.
+#: provider rules still read the whole line -- see the comment at the scan loop.
 _LINE_CAP = 4000
 
 #: A cheap substring that MUST be present before an expensive provider regex is
@@ -490,6 +490,9 @@ _PROVIDER_LINE_PRECONDITION = {
 
 #: How much of a line is shown before its first secret. A match can sit three megabytes in.
 _SNIPPET_CONTEXT = 160
+
+#: A secrets finding on a line longer than this names the column of its secret.
+_COLUMN_LINE = 1000
 
 
 #: A captured value containing any of these is a CODE FRAGMENT, not a credential.
@@ -593,10 +596,41 @@ def _set_line_keys(findings: list, values: list) -> None:
         finding.dedup_key = hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def _add_line_secret(findings: list, values: list, finding: Finding, raw_secret: str) -> None:
+def _add_line_secret(findings: list, values: list, finding: Finding, raw_secret: str,
+                     starts: list = None, start: int = 0) -> None:
     """Keep the raw value beside its finding until the whole line is done."""
     findings.append(finding)
     values.append(raw_secret)
+    if starts is not None:
+        starts.append(start)
+
+
+def _name_column(finding: Finding, line_len: int, start: int) -> None:
+    """On a line of more than 1000 characters, name the column of this secret.
+
+    interpret.py reads the START of a description, so the column is added only
+    at the end. Coverage findings do not use this. `line_len` is the length of
+    the line; a trailing `\\r` is not counted, as in split_lines.
+    """
+    if finding.category == "COVERAGE" or line_len <= _COLUMN_LINE:
+        return
+    finding.description = (finding.description or "") + f" Column {start + 1} of the line."
+
+
+def _line_at(text: str, offset: int) -> tuple:
+    """Start, stop and length of the line that holds `offset`.
+
+    `stop` is the index of the newline, or the end of the text. Length does not
+    count a trailing `\\r`, as in split_lines. The line itself is not copied.
+    """
+    line_start = text.rfind("\n", 0, offset) + 1
+    line_stop = text.find("\n", offset)
+    if line_stop < 0:
+        line_stop = len(text)
+    line_end = line_stop
+    if line_end > line_start and text[line_end - 1] == "\r":
+        line_end -= 1
+    return line_start, line_stop, line_end - line_start
 
 
 # --------------------------------------------------------------------------- #
@@ -613,9 +647,20 @@ def scan(scan_files, read_text) -> list:
         lines = split_lines(text)
 
         # ---- multi-line: PEM private keys ----
+        pem_nth = 0
+        pem_line_start = -1
+        pem_line_stop = -1
+        pem_line_len = 0
+        pem_line_no = 1
+        pem_counted_to = 0
         for m in PEM.finditer(text):
-            line_no = text.count("\n", 0, m.start()) + 1
-            findings.append(Finding(
+            pos = m.start()
+            if pos >= pem_line_stop:
+                pem_line_start, pem_line_stop, pem_line_len = _line_at(text, pos)
+                pem_line_no += text.count("\n", pem_counted_to, pos)
+                pem_counted_to = pos
+            line_no = pem_line_no
+            finding = Finding(
                 engine="secrets", rule_id="private-key-pem",
                 title="Private key (PEM block) committed to source",
                 severity=Severity.CRITICAL, confidence=Confidence.HIGH,
@@ -624,11 +669,28 @@ def scan(scan_files, read_text) -> list:
                 snippet="-----BEGIN ... PRIVATE KEY----- (redacted)",
                 fix="Remove the key, rotate it, and load it from a secret store or key-management service.",
                 cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-            ))
+            )
+            # The first block keeps the fingerprint interpret.py would compute.
+            # Each later block of this rule in this file gets its own nth.
+            finding.compute_fingerprint(pem_nth)
+            pem_nth += 1
+            _name_column(finding, pem_line_len, pos - pem_line_start)
+            findings.append(finding)
 
+        sa_nth = 0
+        sa_line_start = -1
+        sa_line_stop = -1
+        sa_line_len = 0
+        sa_line_no = 1
+        sa_counted_to = 0
         for m in SA_KEY.finditer(text):
-            line_no = text.count("\n", 0, m.start()) + 1
-            findings.append(Finding(
+            pos = m.start()
+            if pos >= sa_line_stop:
+                sa_line_start, sa_line_stop, sa_line_len = _line_at(text, pos)
+                sa_line_no += text.count("\n", sa_counted_to, pos)
+                sa_counted_to = pos
+            line_no = sa_line_no
+            finding = Finding(
                 engine="secrets", rule_id="gcp-service-account-key",
                 title="GCP service-account private key in JSON",
                 severity=Severity.CRITICAL, confidence=Confidence.HIGH,
@@ -637,7 +699,11 @@ def scan(scan_files, read_text) -> list:
                 snippet='"private_key": "-----BEGIN ... (redacted)',
                 fix="Delete and rotate the service-account key; use workload identity / ADC instead of key files.",
                 cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-            ))
+            )
+            finding.compute_fingerprint(sa_nth)
+            sa_nth += 1
+            _name_column(finding, sa_line_len, pos - sa_line_start)
+            findings.append(finding)
 
         # ---- per-line scanning ----
         skipped = 0
@@ -645,6 +711,7 @@ def scan(scan_files, read_text) -> list:
             line_findings: list = []
             line_secrets: list = []
             line_starts: list = []
+            line_ats: list = []
 
             # 🔴 A LONG LINE USED TO SKIP EVERY CHECK, AND THAT WAS AN EVASION.
             # A breaker audit padded one line past the cap and PRAETOR exited 0
@@ -708,7 +775,8 @@ def scan(scan_files, read_text) -> list:
                         if secret in KNOWN_EXAMPLES:
                             f.filtered = True
                             f.filter_reason = "well-known published documentation example token (not a live credential)"
-                        _add_line_secret(line_findings, line_secrets, f, secret)
+                        _add_line_secret(line_findings, line_secrets, f, secret,
+                                         line_ats, m.start("secret"))
                         line_starts.append(m.start("secret"))
                 # connection strings w/ embedded password
                 for m in CONNSTR.finditer(seg):
@@ -724,7 +792,7 @@ def scan(scan_files, read_text) -> list:
                         snippet="",
                         fix="Move the credential to an environment variable / secret manager and reference it; rotate the exposed password.",
                         cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-                    ), pw)
+                    ), pw, line_ats, m.start("secret"))
                     line_starts.append(m.start("secret"))
 
             def finish():
@@ -734,6 +802,8 @@ def scan(scan_files, read_text) -> list:
                 for finding in line_findings:
                     finding.snippet = snippet
                 _set_line_keys(line_findings, line_secrets)
+                for finding, at in zip(line_findings, line_ats):
+                    _name_column(finding, len(line), at)
                 findings.extend(line_findings)
 
             if long_line:
@@ -772,7 +842,8 @@ def scan(scan_files, read_text) -> list:
                     snippet="",
                     fix="If this is a real credential, rotate it and load it from configuration/secret storage.",
                     cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-                ), value)
+                ), value, line_ats,
+                   m.start("secret") if m.group("secret") is not None else m.start("secret_bare"))
 
             # base64-wrapped secret unwrap
             for m in B64BLOB.finditer(line):
@@ -788,11 +859,12 @@ def scan(scan_files, read_text) -> list:
                         snippet="",
                         fix="Remove and rotate the underlying credential; base64 is encoding, not encryption.",
                         cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-                    ), blob)
+                    ), blob, line_ats, m.start("blob"))
 
             # standalone high-entropy token in a lockfile-free context (LOW confidence)
             if not _path_is_lockfile(rel):
-                for tok in re.findall(r"[\"'`]([A-Za-z0-9+/=_\-]{24,})[\"'`]", line):
+                for m in re.finditer(r"[\"'`]([A-Za-z0-9+/=_\-]{24,})[\"'`]", line):
+                    tok = m.group(1)
                     if looks_like_placeholder(tok) or is_known_fp_shape(tok):
                         continue
                     ent = shannon_entropy(tok)
@@ -809,7 +881,7 @@ def scan(scan_files, read_text) -> list:
                             snippet="",
                             fix="Confirm whether this is a credential; if so, rotate and externalize it.",
                             cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-                        ), tok)
+                        ), tok, line_ats, m.start(1))
             if line_findings:
                 finish()
         if skipped:

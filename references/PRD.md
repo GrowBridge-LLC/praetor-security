@@ -4,7 +4,7 @@ The structured specification: who it is for, what it must do, what it must never
 do, and how each requirement is verified. Every requirement has an ID so it can
 be cited, tested against, and argued with.
 
-**Version 2.0.0.** Status keys: ✅ met · 🔨 committed, not built · 🔬 researched,
+**Version 2.0.1.** Status keys: ✅ met · 🔨 committed, not built · 🔬 researched,
 undecided · ❌ out of scope with a reason.
 
 ---

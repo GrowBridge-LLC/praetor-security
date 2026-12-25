@@ -52,7 +52,7 @@ def test_missing_everywhere_returns_a_path_rather_than_raising(tmp_path, monkeyp
 
 def _installed(folder):
     """The files of a wheel, as an installer puts them into its folder for modules."""
-    (folder / "praetor_security-2.0.0.dist-info").mkdir(parents=True)
+    (folder / "praetor_security-2.0.1.dist-info").mkdir(parents=True)
     for name in os.listdir(praetor.HERE):
         if name.endswith(".py"):
             shutil.copy(os.path.join(praetor.HERE, name), folder)
@@ -97,7 +97,7 @@ def test_only_a_source_tree_uses_the_rules_folder_beside_it(tmp_path, name, proj
     root = tmp_path / "vendor"
     folder = root / name
     _installed(folder)
-    (folder / "praetor_security-2.0.0.dist-info").rmdir()
+    (folder / "praetor_security-2.0.1.dist-info").rmdir()
     (folder / "praetor_rules").rename(root / "rules")
     if project == "other":
         project = 'other"\ndependencies = ["praetor-security'
