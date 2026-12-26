@@ -284,16 +284,17 @@ def _is_local_config(config: str) -> bool:
     return os.path.isabs(config) and os.path.exists(config)
 
 
-def bundled_rules_folder(modules: str) -> str:
-    """The one place of the bundled rules for the program in the folder `modules`.
+def bundled_rules_folder(modules: str, beside_name: str = "praetor_rules",
+                       source_name: str = "rules") -> str:
+    """The one place of a bundled folder for the program in the folder `modules`.
 
-    A wheel installs them as `praetor_rules` beside the modules, whatever the way of the
-    install. Only a source tree has them in `../rules`, and its own `pyproject.toml` proves
-    that it is one. An installed program never looks there: `pip install --target` can put it
-    into a project that has a `rules` folder of its own, and the bundled rules are trusted
-    without a further check.
+    A wheel installs it as `beside_name` beside the modules, whatever the way of the
+    install. Only a source tree has it in `../source_name`, and its own `pyproject.toml`
+    proves that it is one. An installed program never looks there: `pip install --target`
+    can put it into a project that has a folder of that name of its own, and the bundled
+    files are trusted without a further check.
     """
-    beside = os.path.join(modules, "praetor_rules")
+    beside = os.path.join(modules, beside_name)
     root, folder = os.path.split(modules)
     if folder.lower() != "scripts" or os.path.isdir(beside) or glob.glob(os.path.join(
             glob.escape(modules), "praetor_security-*.dist-info")):
@@ -303,7 +304,7 @@ def bundled_rules_folder(modules: str) -> str:
             ours = re.search(r'^name = "praetor-security"$', fh.read(), re.M)
     except (OSError, UnicodeError):
         ours = None
-    return os.path.join(root, "rules") if ours else beside
+    return os.path.join(root, source_name) if ours else beside
 
 
 def _default_bundled_rules_path() -> str:
@@ -1922,7 +1923,7 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
                     with open(os.path.join(spare, name), "xb") as copy:
                         copy.write(text)
                 except OSError as exc:
-                    left.append(f"{rel} ({exc.strerror or exc})")
+                    left.append((rel, f"{rel} ({exc.strerror or exc})"))
                 else:
                     copies[name] = rel
             found, why = _scan(spare, common) if copies else ({}, "")
@@ -1930,7 +1931,9 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             for res in found.get("results", []):
                 name = os.path.basename(res.get("path", ""))
                 _add(res, rels.get(name, name), os.path.join(spare, name))
-            scan_errors.extend(found.get("errors", []) or [])
+            copy_errors = list(found.get("errors", []) or [])
+            scan_errors.extend(copy_errors)
+            copy_error_batches.append((copy_errors, os.path.abspath(spare), dict(copies)))
             opened = {os.path.basename(path)
                       for path in (found.get("paths") or {}).get("scanned") or []}
         copies_opened |= {rel for name, rel in copies.items() if name in opened}
@@ -1938,20 +1941,26 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         if copies and not why and language in filter_only and _scanned_count(found) == 0:
             left_out[language] = len(copies)
             return left
-        return left + [f"{rel} ({why or 'semgrep did not open it'})"
+        return left + [(rel, f"{rel} ({why or 'semgrep did not open it'})")
                        for name, rel in copies.items() if why or name not in opened]
 
     copies_opened: set = set()
     left_out: dict = {}
+    copy_error_batches = []
     # Nothing says that these are scripts: the first line is not known.
-    not_scanned = {None: [_relative_to_report_root(path, root) for path in unread]}
+    # Each item is (path, text for detail): a name can hold brackets, so the
+    # path is never cut back out of that text.
+    not_scanned = {None: [
+        (rel, rel) for rel in (_relative_to_report_root(path, root) for path in unread)]}
     for language, members in (scripts or {}).items():
         try:
             not_scanned[language] = _scan_scripts(language, members)
         except Exception as exc:  # noqa -- such as no place for the copies
             # Whatever it is, what the first scan found must stay.
             not_scanned[language] = [
-                f"{_relative_to_report_root(path, root)} ({exc})" for path, _suffix in members]
+                (rel, f"{rel} ({exc})")
+                for path, _suffix in members
+                for rel in [_relative_to_report_root(path, root)]]
     if scanned >= 0:
         scanned += len(copies_opened - scanned_relpaths)
     n_errors = len(scan_errors)
@@ -1965,8 +1974,9 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         detail += f"; {len(missing_paths)} eligible file(s) not scanned"
     if untrusted:
         detail += f"; {untrusted}"
-    for language, names in not_scanned.items():
-        if names:
+    for language, entries in not_scanned.items():
+        if entries:
+            names = [shown for _rel, shown in entries]
             more = f" and {len(names) - 5} more" if len(names) > 5 else ""
             what = f"as {language}" if language else "and not readable, first line unknown"
             detail += (f"; {len(names)} file(s) not scanned {what}: "
@@ -2030,6 +2040,51 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
                 detail += ("; --honor-inline-ignores was given, and Semgrep dropped "
                            "findings on nosemgrep lines before PRAETOR saw them, so "
                            "they appear in neither active nor FILTERED")
+
+    def _error_path(err):
+        if not isinstance(err, dict):
+            return None
+        path = err.get("path")
+        if isinstance(path, str) and path:
+            return path
+        return None
+
+    def _inside(raw, folder):
+        if not isinstance(raw, str) or not raw:
+            return None
+        raw = raw.replace("\\", "/")
+        folder_slash = (folder or "").replace("\\", "/").rstrip("/")
+        if folder_slash and (raw == folder_slash or raw.startswith(folder_slash + "/")):
+            rel = raw[len(folder_slash):].lstrip("/")
+        elif not os.path.isabs(raw) and not raw.startswith("../") and raw != "..":
+            rel = raw
+        else:
+            rel = _relative_to_report_root(raw, folder).replace("\\", "/")
+        if not rel or rel.startswith("../") or rel == ".." or os.path.isabs(rel):
+            return None
+        joined = os.path.normpath(os.path.join(os.path.abspath(folder), rel.replace("/", os.sep)))
+        root_abs = os.path.abspath(folder)
+        if joined != root_abs and not joined.startswith(root_abs + os.sep):
+            return None
+        return rel
+
+    gaps = [(rel, "not-opened") for rel in missing_paths]
+    for entries in not_scanned.values():
+        for rel, _shown in entries:
+            gaps.append((rel, "script-not-scanned"))
+    for err in data.get("errors", []) or []:
+        kind = _error_type_name(err) if isinstance(err, dict) else ""
+        gaps.append((_inside(_error_path(err), report_root), kind))
+    for copy_errors, spare_root, copies in copy_error_batches:
+        for err in copy_errors:
+            kind = _error_type_name(err) if isinstance(err, dict) else ""
+            copy_rel = _inside(_error_path(err), spare_root)
+            original = copies.get(os.path.basename(copy_rel)) if copy_rel else None
+            gaps.append((original, kind))
+    if untrusted:
+        gaps.append((None, "untrusted"))
+    if rejected_flag == _DISABLE_NOSEM and not honor_inline_ignores:
+        gaps.append((None, "nosem-rejected"))
     return {"findings": findings, "status": error_status, "detail": detail,
             "runtime": mode, "version": rt.get("version"),
-            "scanned_file_count": scanned}
+            "scanned_file_count": scanned, "gaps": gaps}

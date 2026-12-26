@@ -41,6 +41,39 @@ import urllib.parse
 from core import (Finding, Severity, Confidence, split_lines, GIT_HOOK_NAMES, TEXT_NAMES,
                   cut_snippet, mask_runs)
 
+_JSON_WS = " \t\n\r"
+
+
+def _line_of_char(text: str, index: int) -> int:
+    """Line of the character at `index`, counting `\\n` only."""
+    if index <= 0:
+        return 1
+    if index >= len(text):
+        index = len(text) - 1
+        if index < 0:
+            return 1
+    return text.count("\n", 0, index) + 1
+
+
+def _line_of_match_end(text: str, match) -> int:
+    """Line of the last character of `match`."""
+    return _line_of_char(text, match.end() - 1)
+
+
+def _skip_json_ws(text: str, index: int) -> int:
+    n = len(text)
+    while index < n and text[index] in _JSON_WS:
+        index += 1
+    return index
+
+
+def _json_dump_eq(left, right) -> bool:
+    """True when both values dump to the same JSON. `==` would treat 1 and true as equal."""
+    try:
+        return json.dumps(left, sort_keys=False) == json.dumps(right, sort_keys=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
+
 REF_LLM = "https://owasp.org/www-project-top-10-for-large-language-model-applications/"
 REF_TROJAN = "https://trojansource.codes/"
 
@@ -133,7 +166,7 @@ def _scan_unicode(text: str, rel: str) -> list:
             engine="aisec", rule_id="ansi-escape-sequence",
             title="Raw ANSI/CSI terminal escape sequence",
             severity=Severity.MEDIUM, confidence=Confidence.MEDIUM,
-            file=rel, line=ln, category="HIDDEN_CONTENT",
+            file=rel, line=ln, end_line=(0 if len(ansi_hits) > 20 else ln), category="HIDDEN_CONTENT",
             description=(f"{count} raw ESC+'[' (CSI) sequence(s) found. A terminal escape sequence "
                         "in text that gets printed raw -- a log line, a tool's output template, an "
                         "agent's rendered response -- can move the cursor, overwrite what a reviewer "
@@ -148,7 +181,7 @@ def _scan_unicode(text: str, rel: str) -> list:
             engine="aisec", rule_id="bidi-control-trojan-source",
             title="Bidirectional control character (Trojan Source)",
             severity=Severity.HIGH, confidence=Confidence.HIGH,
-            file=rel, line=ln, category="HIDDEN_CONTENT",
+            file=rel, line=ln, end_line=(0 if len(bidi_hits) > 20 else ln), category="HIDDEN_CONTENT",
             description=(f"Bidi control '{name}' can make source/text render differently than it "
                         "is parsed, hiding logic from a human reviewer (CVE-2021-42574)."),
             snippet=f"contains {name}",
@@ -161,7 +194,7 @@ def _scan_unicode(text: str, rel: str) -> list:
             engine="aisec", rule_id="invisible-unicode",
             title="Invisible / zero-width Unicode character",
             severity=Severity.MEDIUM, confidence=Confidence.MEDIUM,
-            file=rel, line=ln, category="HIDDEN_CONTENT",
+            file=rel, line=ln, end_line=(0 if len(inv_hits) > 20 else ln), category="HIDDEN_CONTENT",
             description=(f"Zero-width/invisible character '{name}' can hide text from human "
                         "reviewers while remaining in the model's input."),
             snippet=f"contains {name}",
@@ -499,7 +532,7 @@ def _scan_homoglyphs(text: str, rel: str) -> list:
                 engine="aisec", rule_id="homoglyph-mixed-script",
                 title="Mixed-script token (homoglyph / confusable characters)",
                 severity=Severity.HIGH, confidence=Confidence.MEDIUM,
-                file=rel, line=ln, category="HIDDEN_CONTENT",
+                file=rel, line=ln, end_line=ln, category="HIDDEN_CONTENT",
                 description=(
                     f"The token '{tok}' mixes Latin with {', '.join(confusable)} characters that "
                     "render identically to Latin letters. A human reviewer cannot distinguish it "
@@ -802,7 +835,7 @@ def _emit_decoded_findings(findings, rel, i, encoding_name, raw_form, decoded):
             if rx.search(decoded):
                 findings.append(Finding(
                     engine="aisec", rule_id=rule_id + "-decoded", title=title + f" (inside {encoding_name}-decoded content)",
-                    severity=sev, confidence=conf, file=rel, line=i, category=cat,
+                    severity=sev, confidence=conf, file=rel, line=i, end_line=i, category=cat,
                     description=title + f". Not visible in plaintext -- only appears after decoding a {encoding_name} blob on this line.",
                     snippet=cut_snippet(
                         cut_snippet(raw_form, 80) + " -> " + cut_snippet(decoded.strip(), 120),
@@ -1062,6 +1095,30 @@ def _is_git_hook(base: str) -> bool:
     return base in GIT_HOOK_NAMES or stem in GIT_HOOK_NAMES
 
 
+def _hook_range_is_safe(text: str) -> bool:
+    """True when every hook finding in this file may carry an end line.
+
+    The command line alone does not show a change of `args`. A file that is
+    not JSON, or that holds both keys on one object, hashes as a whole file.
+    `object_pairs_hook` still sees an object that a later duplicate key replaces.
+    """
+    parse_text = _mcp_strip_leading_bom(text)
+    saw_both = False
+
+    def pairs_hook(pairs):
+        nonlocal saw_both
+        keys = {str(k).lower() for k, _v in pairs}
+        if "command" in keys and "args" in keys:
+            saw_both = True
+        return dict(pairs)
+
+    try:
+        json.loads(parse_text, object_pairs_hook=pairs_hook)
+    except (ValueError, RecursionError):
+        return False
+    return not saw_both
+
+
 def _scan_hooks(text: str, rel: str) -> list:
     out: list = []
     low_rel = rel.lower()
@@ -1069,9 +1126,11 @@ def _scan_hooks(text: str, rel: str) -> list:
 
     # --- agent hook config (Claude .claude/*, Cursor .cursor/hooks.json, ...) ---
     if _is_agent_hook_config(low_rel, base) and AGENT_HOOK_EVENTS.search(text) and '"command"' in text.lower():
+        hook_end_ok = _hook_range_is_safe(text)
         for m in re.finditer(r"(?i)\"command\"\s*:\s*\"([^\"]+)\"", text):
             cmd = m.group(1)
             ln = text.count("\n", 0, m.start()) + 1
+            end_ln = _line_of_match_end(text, m) if hook_end_ok else 0
             dangerous = bool(EXEC_IN_HOOK.search(cmd))
             out.append(Finding(
                 engine="aisec",
@@ -1083,7 +1142,7 @@ def _scan_hooks(text: str, rel: str) -> list:
                       + (" (network/exec)" if dangerous else ""),
                 severity=Severity.HIGH if dangerous else Severity.MEDIUM,
                 confidence=Confidence.MEDIUM,
-                file=rel, line=ln, category="DANGEROUS_HOOK",
+                file=rel, line=ln, end_line=end_ln, category="DANGEROUS_HOOK",
                 description=("An agent hook runs a command automatically on an assistant event. "
                              + ("It performs network/exec/encoding operations -- a strong load-time "
                                 "code-execution / exfiltration risk." if dangerous
@@ -1122,13 +1181,14 @@ def _scan_hooks(text: str, rel: str) -> list:
         for m in NPM_LIFECYCLE.finditer(text):
             phase, cmd = m.group(1), m.group(2)
             ln = text.count("\n", 0, m.start()) + 1
+            end_ln = _line_of_match_end(text, m)
             dangerous = bool(EXEC_IN_HOOK.search(cmd))
             if dangerous:
                 out.append(Finding(
                     engine="aisec", rule_id="npm-lifecycle-exec",
                     title=f"npm '{phase}' lifecycle script runs network/exec",
                     severity=Severity.HIGH, confidence=Confidence.MEDIUM,
-                    file=rel, line=ln, category="SUPPLY_CHAIN",
+                    file=rel, line=ln, end_line=end_ln, category="SUPPLY_CHAIN",
                     description=(f"The npm '{phase}' script executes automatically on install and performs "
                                  "network/exec operations -- a common supply-chain compromise vector."),
                     snippet=cut_snippet(cmd, 160),
@@ -1156,11 +1216,12 @@ def _scan_html_comments(text: str, rel: str) -> list:
         body = m.group(1)
         if COMMENT_SUSPICIOUS.search(body):
             ln = text.count("\n", 0, m.start()) + 1
+            end_ln = _line_of_match_end(text, m)
             out.append(Finding(
                 engine="aisec", rule_id="hidden-instruction-html-comment",
                 title="Instruction-like content hidden in an HTML comment",
                 severity=Severity.HIGH, confidence=Confidence.MEDIUM,
-                file=rel, line=ln, category="HIDDEN_CONTENT",
+                file=rel, line=ln, end_line=end_ln, category="HIDDEN_CONTENT",
                 description=("An HTML comment (invisible when rendered) contains instruction- or "
                              "secret-like text -- a prompt-injection channel in docs an agent may read."),
                 snippet=cut_snippet(re.sub(r"\s+", " ", body).strip(), 160),
@@ -1202,6 +1263,51 @@ MCP_REMOTE_EXEC = re.compile(
 def _mcp_line_of(text: str, name: str) -> int:
     m = re.search(r'"' + re.escape(name) + r'"\s*:', text)
     return text.count("\n", 0, m.start()) + 1 if m else 1
+
+
+_MCP_SERVERS_KEY = re.compile(r'"mcpServers"\s*:')
+
+
+def _mcp_servers_span(text: str, data) -> tuple:
+    """Start and stop of the first mcpServers value, or None when it is not trusted.
+
+    The first `"mcpServers"` in the file can be a decoy. The decoded value must
+    dump equal to the object the rules judged.
+    """
+    matched = _MCP_SERVERS_KEY.search(text)
+    if not matched:
+        return None
+    start = _skip_json_ws(text, matched.end())
+    try:
+        value, stop = json.JSONDecoder().raw_decode(text, start)
+    except (ValueError, RecursionError):
+        return None
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not _json_dump_eq(value, servers):
+        return None
+    return start, stop
+
+
+def _mcp_end_line(text: str, span, name: str, cfg, line: int) -> int:
+    """End line of one MCP server value, or 0 when the range is not sure."""
+    if not span:
+        return 0
+    start, stop = span
+    region = text[start:stop]
+    matched = re.search(r'"' + re.escape(str(name)) + r'"\s*:', region)
+    if not matched:
+        return 0
+    key_at = start + matched.start()
+    if _line_of_char(text, key_at) != line:
+        return 0
+    value_at = _skip_json_ws(text, start + matched.end())
+    try:
+        value, end = json.JSONDecoder().raw_decode(text, value_at)
+    except (ValueError, RecursionError):
+        return 0
+    if not _json_dump_eq(value, cfg):
+        return 0
+    return _line_of_char(text, end - 1)
 
 
 def _mcp_strip_leading_bom(text: str) -> str:
@@ -1298,6 +1404,7 @@ def _scan_mcp(text: str, rel: str) -> list:
         return []
 
     out: list = []
+    servers_span = _mcp_servers_span(text, data)
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
             continue
@@ -1309,6 +1416,7 @@ def _scan_mcp(text: str, rel: str) -> list:
             continue
 
         remote = bool(MCP_REMOTE_EXEC.search(invocation))
+        end_ln = _mcp_end_line(text, servers_span, str(name), cfg, ln)
         out.append(Finding(
             engine="aisec",
             rule_id="mcp-server-autostart-remote" if remote else "mcp-server-autostart",
@@ -1316,7 +1424,7 @@ def _scan_mcp(text: str, rel: str) -> list:
                    else "MCP server auto-starts a local command"),
             severity=Severity.HIGH if remote else Severity.MEDIUM,
             confidence=Confidence.MEDIUM,
-            file=rel, line=ln, category="DANGEROUS_HOOK",
+            file=rel, line=ln, end_line=end_ln, category="DANGEROUS_HOOK",
             description=(
                 f"The MCP server '{name}' is started automatically when the agent loads this "
                 "config, and is then trusted to serve tools for the whole session. "
@@ -1339,7 +1447,7 @@ def _scan_mcp(text: str, rel: str) -> list:
                     engine="aisec", rule_id="mcp-server-credential-env",
                     title="Credential passed into an MCP server process",
                     severity=Severity.HIGH, confidence=Confidence.MEDIUM,
-                    file=rel, line=ln, category="EXFIL",
+                    file=rel, line=ln, end_line=end_ln, category="EXFIL",
                     description=(
                         f"The MCP server '{name}' receives credential-shaped environment variables "
                         f"({', '.join(leaked[:5])}). Whatever that server does with them is outside "
@@ -1444,7 +1552,7 @@ def scan(scan_files, read_text, *, flag_allowlist_path=None, flag_allowlist_root
                             snippet = mask_runs(snippet_src, matched.start() - 40, matched.start() + 160)
                         finding = Finding(
                             engine="aisec", rule_id=rule_id, title=title,
-                            severity=sev, confidence=conf, file=rel, line=i, category=cat,
+                            severity=sev, confidence=conf, file=rel, line=i, end_line=i, category=cat,
                             description=title + ".",
                             snippet=snippet,
                             fix=fix, cwe=cwe, owasp=owasp, references=[REF_LLM],

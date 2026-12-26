@@ -599,6 +599,7 @@ def _set_line_keys(findings: list, values: list) -> None:
 def _add_line_secret(findings: list, values: list, finding: Finding, raw_secret: str,
                      starts: list = None, start: int = 0) -> None:
     """Keep the raw value beside its finding until the whole line is done."""
+    finding.end_line = finding.line
     findings.append(finding)
     values.append(raw_secret)
     if starts is not None:
@@ -633,6 +634,31 @@ def _line_at(text: str, offset: int) -> tuple:
     return line_start, line_stop, line_end - line_start
 
 
+def _find_literal(text: str, needle: str, start: int) -> int:
+    """Index of `needle` at or after `start`, or -1."""
+    return text.find(needle, start)
+
+
+def _forward_mark(text: str, needle: str, after: int,
+                  last_at: int, last_line: int, counted_to: int,
+                  line_no: int, none: bool):
+    """Line of the next `needle` after `after`, or 0.
+
+    Search only when the last mark found lies before the end of this match.
+    A miss is remembered so later matches do not scan the rest of the file
+    again. Line numbers count onward from the last mark, as the BEGIN loops do.
+    """
+    if none:
+        return 0, last_at, last_line, counted_to, line_no, True
+    if last_at >= after:
+        return last_line, last_at, last_line, counted_to, line_no, False
+    found = _find_literal(text, needle, after)
+    if found < 0:
+        return 0, last_at, last_line, counted_to, line_no, True
+    line_no += text.count("\n", counted_to, found)
+    return line_no, found, line_no, found, line_no, False
+
+
 # --------------------------------------------------------------------------- #
 # Engine entry
 # --------------------------------------------------------------------------- #
@@ -653,6 +679,12 @@ def scan(scan_files, read_text) -> list:
         pem_line_len = 0
         pem_line_no = 1
         pem_counted_to = 0
+        pem_end_at = -1
+        pem_end_line = 0
+        pem_end_counted_to = 0
+        pem_end_line_no = 1
+        pem_end_none = False
+        pem_end_mark = "-----" + "END"
         for m in PEM.finditer(text):
             pos = m.start()
             if pos >= pem_line_stop:
@@ -660,11 +692,15 @@ def scan(scan_files, read_text) -> list:
                 pem_line_no += text.count("\n", pem_counted_to, pos)
                 pem_counted_to = pos
             line_no = pem_line_no
+            end_no, pem_end_at, pem_end_line, pem_end_counted_to, pem_end_line_no, pem_end_none = (
+                _forward_mark(text, pem_end_mark, m.end(), pem_end_at, pem_end_line,
+                              pem_end_counted_to, pem_end_line_no, pem_end_none)
+            )
             finding = Finding(
                 engine="secrets", rule_id="private-key-pem",
                 title="Private key (PEM block) committed to source",
                 severity=Severity.CRITICAL, confidence=Confidence.HIGH,
-                file=rel, line=line_no, category="SECRET",
+                file=rel, line=line_no, end_line=end_no, category="SECRET",
                 description="A PEM-encoded private key block is embedded in this file. Private keys must never live in a repository.",
                 snippet="-----BEGIN ... PRIVATE KEY----- (redacted)",
                 fix="Remove the key, rotate it, and load it from a secret store or key-management service.",
@@ -683,6 +719,11 @@ def scan(scan_files, read_text) -> list:
         sa_line_len = 0
         sa_line_no = 1
         sa_counted_to = 0
+        sa_end_at = -1
+        sa_end_line = 0
+        sa_end_counted_to = 0
+        sa_end_line_no = 1
+        sa_end_none = False
         for m in SA_KEY.finditer(text):
             pos = m.start()
             if pos >= sa_line_stop:
@@ -690,11 +731,15 @@ def scan(scan_files, read_text) -> list:
                 sa_line_no += text.count("\n", sa_counted_to, pos)
                 sa_counted_to = pos
             line_no = sa_line_no
+            end_no, sa_end_at, sa_end_line, sa_end_counted_to, sa_end_line_no, sa_end_none = (
+                _forward_mark(text, '"', m.end(), sa_end_at, sa_end_line,
+                              sa_end_counted_to, sa_end_line_no, sa_end_none)
+            )
             finding = Finding(
                 engine="secrets", rule_id="gcp-service-account-key",
                 title="GCP service-account private key in JSON",
                 severity=Severity.CRITICAL, confidence=Confidence.HIGH,
-                file=rel, line=line_no, category="SECRET",
+                file=rel, line=line_no, end_line=end_no, category="SECRET",
                 description="A Google Cloud service-account JSON key with an embedded private_key was found.",
                 snippet='"private_key": "-----BEGIN ... (redacted)',
                 fix="Delete and rotate the service-account key; use workload identity / ADC instead of key files.",

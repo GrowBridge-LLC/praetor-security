@@ -19,10 +19,16 @@ Responsibilities:
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
+from collections import defaultdict
+
 import capability
 import chains
+import core
 from engine_secrets import LOW_ENTROPY_TEXT
-from core import Finding, Severity, Confidence
+from core import Finding, Severity, Confidence, file_identity
 
 # engine priority when severity+confidence tie (higher = surfaced first)
 _ENGINE_RANK = {"sca": 4, "sast": 3, "secrets": 2, "model": 2, "aisec": 1}
@@ -257,3 +263,257 @@ def interpret(findings: list) -> dict:
         "total_active": len(active),
         "total_filtered": len(filtered),
     }
+
+
+# Rules whose last line gains a comma when a later entry is added.
+_COMMA_RULES = ("mcp-server", "npm-lifecycle", "agent-hook")
+_TRAIL_COMMA = re.compile(rb"[ \t]*,?[ \t]*\r?\Z")
+_LINE_NO = re.compile(r":\d+\b")
+# Model files may be tens of gigabytes; hash them in blocks, never whole.
+_HASH_BLOCK = 1024 * 1024
+
+
+def _raw_lines(raw: bytes) -> list:
+    """Split on newline the way line numbers are counted: a final newline is not a line."""
+    if not raw:
+        return []
+    parts = raw.split(b"\n")
+    if raw.endswith(b"\n"):
+        parts.pop()
+    return parts
+
+
+def _finding_path(finding, root):
+    if os.path.isfile(root):
+        return root
+    return os.path.join(root, (finding.file or "").replace("/", os.sep))
+
+
+def _load_raw(path, read_raw, cache):
+    if cache is not None and path in cache:
+        return cache[path]
+    raw = read_raw(path)
+    if raw is None:
+        rec = None
+    else:
+        rec = (raw, _raw_lines(raw), b"\x00" in raw, hashlib.sha256(raw).hexdigest())
+    if cache is not None:
+        cache[path] = rec
+    return rec
+
+
+def _model_digest(path, cache):
+    key = ("model", path)
+    if cache is not None and key in cache:
+        return cache[key]
+    digest = None
+    try:
+        hasher = hashlib.sha256()
+        with core.open_regular(path) as src:
+            while True:
+                chunk = src.read(_HASH_BLOCK)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+    except OSError:
+        digest = None
+    if cache is not None:
+        cache[key] = digest
+    return digest
+
+
+def finding_identity(finding, root, read_raw, cache=None):
+    """Hashable identity for comparing two scans, or None when there is none.
+
+    None never matches. The hash stays in memory: it is a digest of file bytes.
+    Without cache, each call reads the file again.
+    """
+    engine = finding.engine
+    rule_id = finding.rule_id
+    file_id = file_identity(finding.file)
+    prefix = (engine, rule_id, file_id)
+
+    if engine == "sca":
+        return prefix + (finding.snippet, finding.description)
+
+    snippet = _LINE_NO.sub("", finding.snippet or "")
+    if engine == "model":
+        whole = _model_digest(_finding_path(finding, root), cache)
+        if whole is None:
+            return None
+        return prefix + ("file", whole, snippet)
+
+    if finding.file == ".":
+        return prefix + (finding.snippet,)
+
+    path = _finding_path(finding, root)
+    if cache is None or path not in cache:
+        try:
+            core.open_regular(path).close()
+        except OSError:
+            if cache is not None:
+                cache[path] = None
+            return None
+    rec = _load_raw(path, read_raw, cache)
+    if rec is None:
+        return None
+    raw, lines, has_nul, whole = rec
+
+    line = int(finding.line or 0)
+    end_line = int(finding.end_line or 0)
+    if (end_line >= line > 0 and len(lines) >= end_line and not has_nul):
+        chunk_lines = list(lines[line - 1:end_line])
+        if (rule_id or "").startswith(_COMMA_RULES) and chunk_lines:
+            chunk_lines[-1] = _TRAIL_COMMA.sub(b"", chunk_lines[-1])
+        digest = hashlib.sha256(b"\n".join(chunk_lines)).hexdigest()
+        return prefix + ("lines", digest)
+
+    return prefix + ("file", whole, snippet)
+
+
+def _side_parts(side):
+    if isinstance(side, tuple) and len(side) == 3:
+        raw, identities, active = side
+        return raw, identities, active
+    return side.raw_findings, side.identities, side.result["active"]
+
+
+def _groups(raw):
+    groups = defaultdict(list)
+    for f in raw:
+        if not f.dedup_key:
+            f.compute_dedup_key()
+        groups[f.dedup_key].append(f)
+    return groups
+
+
+def _members(finding, groups):
+    return [m for m in groups.get(finding.dedup_key, ()) if not m.filtered]
+
+
+def _id_map(raw, identities):
+    return {id(f): ident for f, ident in zip(raw, identities)}
+
+
+def _pool_for(base):
+    raw, identities, active = _side_parts(base)
+    groups = _groups(raw)
+    ids = _id_map(raw, identities)
+    pool = defaultdict(list)
+    for finding in active:
+        for member in _members(finding, groups):
+            ident = ids.get(id(member))
+            if ident is None:
+                continue
+            pool[ident].append(member.severity)
+    return pool
+
+
+def _take(pool, ident, severity):
+    if ident is None:
+        return False
+    entries = pool.get(ident)
+    if not entries:
+        return False
+    eligible = [s for s in entries if s >= severity]
+    if not eligible:
+        return False
+    chosen = min(eligible)
+    entries.remove(chosen)
+    return True
+
+
+def _match_against(head, base):
+    """Return whether each head member is known, and the unused base pool."""
+    raw, identities, active = _side_parts(head)
+    groups = _groups(raw)
+    ids = _id_map(raw, identities)
+    pool = _pool_for(base)
+
+    members = []
+    for finding in active:
+        members.extend(_members(finding, groups))
+    members.sort(key=lambda m: (-int(m.severity), m.line))
+
+    known = {}
+    for member in members:
+        ident = ids.get(id(member))
+        known[id(member)] = _take(pool, ident, member.severity)
+    return known, pool
+
+
+def mark_new(head, bases):
+    """Mark each active finding of head as new or known against the bases.
+
+    head and each base are (raw_findings, identities, active) or a TreeScan.
+    An active finding is new when one of its unfiltered members is new.
+    With more than one base, it is new only when it is new against every base.
+
+    Returns (marks, extras, gone):
+      marks: "new" or "known" for each active finding of head, same order
+      extras: for each active finding, None or (equal_in_head, new_in_head)
+              when the finding is new, its identity was in the first base,
+              and every matching entry of that base was already used
+      gone: active findings of the first base with no member identity in head
+    """
+    raw, identities, active = _side_parts(head)
+    groups = _groups(raw)
+    ids = _id_map(raw, identities)
+    bases = list(bases or [])
+
+    if not bases:
+        marks = ["new"] * len(active)
+        return marks, [None] * len(active), 0
+
+    matched = [_match_against(head, base) for base in bases]
+    per_base = [item[0] for item in matched]
+    first_left = matched[0][1]
+
+    marks = []
+    finding_new = []
+    for finding in active:
+        members = _members(finding, groups)
+        if not members:
+            is_new = True
+        else:
+            is_new = True
+            for known in per_base:
+                if all(known.get(id(m), False) for m in members):
+                    is_new = False
+                    break
+        finding_new.append(is_new)
+        marks.append("new" if is_new else "known")
+
+    first_idents = set(first_left)
+
+    equal_counts = defaultdict(int)
+    new_counts = defaultdict(int)
+    for finding, is_new in zip(active, finding_new):
+        ident = ids.get(id(finding))
+        if ident is None:
+            continue
+        equal_counts[ident] += 1
+        if is_new:
+            new_counts[ident] += 1
+
+    extras = []
+    for finding, is_new in zip(active, finding_new):
+        ident = ids.get(id(finding))
+        if (is_new and ident is not None and ident in first_idents
+                and not first_left.get(ident)):
+            extras.append((equal_counts[ident], new_counts[ident]))
+        else:
+            extras.append(None)
+
+    head_idents = {ident for ident in identities if ident is not None}
+    b_raw, b_ids, b_active = _side_parts(bases[0])
+    b_groups = _groups(b_raw)
+    b_map = _id_map(b_raw, b_ids)
+    gone = 0
+    for finding in b_active:
+        member_ids = [b_map.get(id(m)) for m in _members(finding, b_groups)]
+        if not any(ident is not None and ident in head_idents for ident in member_ids):
+            gone += 1
+
+    return marks, extras, gone

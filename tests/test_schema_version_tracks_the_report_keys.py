@@ -103,6 +103,20 @@ _CONTRACT["5.2"] = {
     for name, values in _CONTRACT["5.1"].items()
 }
 
+# 5.3 adds `meta.compare` and `Finding.baseline_state`. 5.2 is published
+# without those keys, and an entry of a published version does not change.
+_CONTRACT["5.3"] = {
+    name: (
+        set(values) | (
+            {"compare"} if name == "meta"
+            else {"baseline_state"} if name == "finding"
+            else set()
+        )
+    )
+    if isinstance(values, set) else values
+    for name, values in _CONTRACT["5.2"].items()
+}
+
 _BUMP = (
     "\n\nThe report's keys no longer match what schema_version {v!r} promises.\n"
     "Per references/VERSIONING.md: keys added is a MINOR schema bump.\n"

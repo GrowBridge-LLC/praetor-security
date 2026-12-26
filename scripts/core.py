@@ -635,6 +635,9 @@ class Finding:
     # This is the same class as the KB-anchor defect this repository hit the same
     # week: a prepend invalidates every anchor below it.
     fingerprint: str = ""
+    # "" without --new-since and for every filtered finding. With the option:
+    # new, known, or known-file-changed.
+    baseline_state: str = ""
 
     def __post_init__(self):
         # Compare first, mask last: two packages whose names look like tokens are two.
@@ -678,10 +681,12 @@ class Finding:
     def compute_fingerprint(self, nth: int = 0) -> str:
         """Identity that survives the finding MOVING within its file.
 
+        This value is for tracking and for display. A gate that must fail only
+        on new findings uses `--new-since`, not this fingerprint.
+
         Consumed by anything that compares one scan to another: a dashboard
-        answering "is this finding new, or the one we saw last week?", a CI job
-        gating only on newly-introduced findings, a triage record that must stay
-        attached to its finding.
+        answering "is this finding new, or the one we saw last week?", a triage
+        record that must stay attached to its finding.
 
         DELIBERATELY EXCLUDES THE LINE NUMBER. That is the whole point -- see the
         note on the `fingerprint` field. It also excludes severity and confidence,
@@ -1179,6 +1184,25 @@ def open_regular(path: str):
     raise OSError("not a regular file")
 
 
+def same_regular_file(a: str, b: str) -> bool:
+    """True when both paths are regular files, not links, and equal byte by byte."""
+    try:
+        left, right = os.lstat(a), os.lstat(b)
+        if not (stat.S_ISREG(left.st_mode) and stat.S_ISREG(right.st_mode)):
+            return False
+        if left.st_size != right.st_size:
+            return False
+        with open_regular(a) as fa, open_regular(b) as fb:
+            while True:
+                chunk_a, chunk_b = fa.read(1 << 16), fb.read(1 << 16)
+                if chunk_a != chunk_b:
+                    return False
+                if not chunk_a:
+                    return True
+    except OSError:
+        return False
+
+
 def script_candidate(path: str) -> bool:
     """Whether a file starts with `#!`, whatever its name is.
 
@@ -1392,6 +1416,9 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
             stats["unstattable_files"] += 1
             if len(stats["unstattable_examples"]) < 20:
                 stats["unstattable_examples"].append((rel, type(exc).__name__))
+            # Names are kept only when the caller asked; the report still shows 20.
+            if "refused" in stats:
+                stats["refused"][(rel or "").replace("\\", "/")] = "unstattable"
         return None
     if size > max_bytes:
         # 🔴 THIS DROP USED TO BE COMPLETELY SILENT, and a breaker audit turned
@@ -1413,6 +1440,8 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
             # the report says so rather than implying the list is complete.
             if len(stats["oversize_examples"]) < 20:
                 stats["oversize_examples"].append((rel, size))
+            if "refused" in stats:
+                stats["refused"][(rel or "").replace("\\", "/")] = "oversize"
         return None
     if mode != "text":
         return ScanFile(ap, rel, size, False)
@@ -1436,6 +1465,8 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
             stats["binary_files"] += 1
             if len(stats["binary_examples"]) < 20:
                 stats["binary_examples"].append((rel, size))
+            if "refused" in stats:
+                stats["refused"][(rel or "").replace("\\", "/")] = "binary"
         return None
     # 🔴 A GIT HOOK IS NOT THE TARGET'S OWN SOURCE, and counting it as such
     # disarmed a floor. `is_code()` returns True for every name in
@@ -1553,6 +1584,8 @@ def walk_files(
                 stats["unstattable_files"] += 1
                 if len(stats["unstattable_examples"]) < 20:
                     stats["unstattable_examples"].append((name, type(exc).__name__))
+                if "refused" in stats:
+                    stats["refused"][name.replace("\\", "/")] = "unstattable"
             return out
         if mode == "script":
             return [ScanFile(target, name, size)] if script_candidate(target) else out
@@ -1565,6 +1598,8 @@ def walk_files(
                 stats["oversize_files"] += 1
                 if len(stats["oversize_examples"]) < 20:
                     stats["oversize_examples"].append((name, size))
+                if "refused" in stats:
+                    stats["refused"][name.replace("\\", "/")] = "oversize"
             if model_candidate(name) and size <= max_bytes:
                 try:
                     rel = os.path.relpath(target, os.getcwd()).replace("\\", "/")
@@ -1583,11 +1618,15 @@ def walk_files(
                     stats["oversize_files"] += 1
                     if len(stats["oversize_examples"]) < 20:
                         stats["oversize_examples"].append((name, size))
+                    if "refused" in stats:
+                        stats["refused"][name.replace("\\", "/")] = "oversize"
             elif binary:
                 if stats is not None:
                     stats["binary_files"] += 1
                     if len(stats["binary_examples"]) < 20:
                         stats["binary_examples"].append((name, size))
+                    if "refused" in stats:
+                        stats["refused"][name.replace("\\", "/")] = "binary"
         if scannable(name) and size <= max_bytes and not binary:
             # Report a path relative to the CWD, not the bare basename. A
             # single-file scan used to report "x.js" no matter how deep the

@@ -52,7 +52,7 @@ def test_missing_everywhere_returns_a_path_rather_than_raising(tmp_path, monkeyp
 
 def _installed(folder):
     """The files of a wheel, as an installer puts them into its folder for modules."""
-    (folder / "praetor_security-2.0.1.dist-info").mkdir(parents=True)
+    (folder / "praetor_security-2.1.0.dist-info").mkdir(parents=True)
     for name in os.listdir(praetor.HERE):
         if name.endswith(".py"):
             shutil.copy(os.path.join(praetor.HERE, name), folder)
@@ -97,7 +97,7 @@ def test_only_a_source_tree_uses_the_rules_folder_beside_it(tmp_path, name, proj
     root = tmp_path / "vendor"
     folder = root / name
     _installed(folder)
-    (folder / "praetor_security-2.0.1.dist-info").rmdir()
+    (folder / "praetor_security-2.1.0.dist-info").rmdir()
     (folder / "praetor_rules").rename(root / "rules")
     if project == "other":
         project = 'other"\ndependencies = ["praetor-security'
@@ -116,4 +116,54 @@ def test_the_wheel_holds_each_rule_file_that_the_program_reads():
     shipped = {name for name in os.listdir(os.path.join(root, "rules"))
                if name.endswith((".yaml", ".json"))}
     assert set(re.findall('"([^"]+)"', listed)) == shipped
-    assert 'packages = ["praetor_rules"]' in text and '"praetor_rules" = "rules"' in text
+    assert 'packages = ["praetor_rules", "praetor_ci"]' in text
+    assert '"praetor_rules" = "rules"' in text and '"praetor_ci" = "ci"' in text
+    listed_ci, = re.findall(r"^praetor_ci = \[(.*)\]$", text, re.M)
+    shipped_ci = {name for name in os.listdir(os.path.join(root, "ci"))
+                  if name.endswith(".sh")}
+    assert set(re.findall('"([^"]+)"', listed_ci)) == shipped_ci
+
+
+def _script_of(folder):
+    env = {**os.environ, "PYTHONPATH": str(folder)}
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         "import praetor; print(praetor.only_new_script_path())"],
+        env=env, cwd=str(folder.parent), capture_output=True, text=True, check=True,
+    )
+    return proc.stdout.strip()
+
+
+def test_only_new_script_in_a_source_tree():
+    """Guard: a source tree uses ci/only-new.sh beside scripts/."""
+    path = praetor.only_new_script_path()
+    assert os.path.isfile(path)
+    assert os.path.basename(os.path.dirname(path)) == "ci"
+
+
+def test_only_new_script_beside_the_modules(tmp_path):
+    """Guard: an installed copy uses praetor_ci beside the modules."""
+    folder = tmp_path / "site"
+    folder.mkdir()
+    _installed(folder)
+    ci = folder / "praetor_ci"
+    ci.mkdir()
+    src = os.path.join(praetor.HERE, "..", "ci", "only-new.sh")
+    shutil.copy(src, ci / "only-new.sh")
+    assert _script_of(folder) == str(ci / "only-new.sh")
+
+
+def test_only_new_script_never_uses_another_projects_ci(tmp_path):
+    """Guard: a program in scripts/ of another project never uses that project's ci/."""
+    root = tmp_path / "other"
+    folder = root / "scripts"
+    _installed(folder)
+    (folder / "praetor_security-2.1.0.dist-info").rmdir()
+    other = root / "ci"
+    other.mkdir()
+    (other / "only-new.sh").write_text("#!/bin/sh\necho other\n", encoding="utf-8")
+    (root / "pyproject.toml").write_text('[project]\nname = "other"\n', encoding="utf-8")
+    path = _script_of(folder)
+    assert path != str(other / "only-new.sh")
+    assert path == str(folder / "praetor_ci" / "only-new.sh")
+

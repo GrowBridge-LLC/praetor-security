@@ -10,6 +10,78 @@ Because PRAETOR is a security scanner, entries say what a change means for
 **detection** — a bug here is not a broken feature, it is a scanner reporting
 "nothing found" while something is there.
 
+## 2.1.0 — fail only on new findings ([release notes](references/RELEASE-NOTES-2.1.0.md))
+
+A MINOR release. `--new-since` is a new option. Without it, no finding is new
+and none is gone.
+
+Without `--new-since`, findings, exit codes and masking are those of 2.0.1.
+The report is not the same. `schema_version` is 5.3. Each finding has
+`baseline_state`. `meta.compare` is present. `end_line` now names the last
+line for more rules of `secrets` and `aisec`. The text report shows a range
+such as `12-15` for them.
+
+**What it means for detection**
+
+- Without `--new-since`, every `baseline_state` is empty and `meta.compare` is
+  `null`. The scan does not mark a finding as new or as gone.
+- With `--new-since`, each active finding is `new`, `known`, or
+  `known-file-changed`. A filtered finding keeps an empty `baseline_state`.
+  With `--fail-on`, exit 1 is only for a new finding at that level from an
+  engine that worked in each base. Exit 0 means no new finding. It does not
+  mean safe. Without `--fail-on`, `--new-since` still marks findings. A new
+  finding does not then choose the exit code.
+- A known finding whose file changed is still known. The report shows it. It
+  does not change the exit code.
+- With `--new-since` and `--fail-on`, exit 3 also comes from a new file that
+  was not examined, a folder that cannot be listed, or a file or folder name
+  with a backslash. A new file that was not examined is an MCP manifest that
+  is not strict JSON, or a model file that no parser knows or whose
+  examination stopped early. A new file that is read only in part does not
+  block. stderr names it.
+- With `--new-since`, the walk reads every folder except `.git`. PRAETOR does
+  not start git. The caller makes the older folders.
+
+**What a consumer sees**
+
+- `schema_version` is 5.3. Each finding has `baseline_state`. `meta.compare`
+  holds `new`, `known`, `hidden`, `gone`, `old_unread_files`, `skipped_new`,
+  `could_not_tell`, and `base_engines`. `new` and `known` count active findings
+  that `--min-severity` hides. `hidden` is how many findings that option hid.
+  `skipped_new` also names a new file that was not examined. A 5.2 consumer
+  that ignores unknown keys keeps working.
+- `end_line` now names the last line for more rules of the engines `secrets`
+  and `aisec`. The text report shows a range such as `12-15` for them.
+  Secrets: every finding of one line (`aws-access-key-id`,
+  `aws-secret-access-key`, `azure-storage-account-key`, `gcp-api-key`,
+  `gcp-oauth-client-secret`, `google-oauth-refresh-token`, the other provider
+  rules, `db-connection-string-password`, `hardcoded-secret-assignment`,
+  `base64-wrapped-secret`, `high-entropy-string`); `private-key-pem` ends on
+  the END mark; `gcp-service-account-key` ends on the closing quote.
+  Aisec: the injection and exfil rules of one line, including the decoded
+  forms; `homoglyph-mixed-script`; `hidden-instruction-html-comment`;
+  `npm-lifecycle-exec`; `ansi-escape-sequence`, `bidi-control-trojan-source`
+  and `invisible-unicode` until a file has more than 20 such lines;
+  `agent-hook-autorun` and `agent-hook-autorun-dangerous` when the file is
+  JSON and no hook has `args`; `mcp-server-autostart`,
+  `mcp-server-autostart-remote` and `mcp-server-credential-env` when the
+  last line of the server is sure.
+  `end_line` stays 0 where the range is not sure: a key without an END mark,
+  a git hook, more than 20 lines with hidden characters, a hook file with
+  `args`, and the coverage notes of these two engines.
+
+**The script, the flag, and the Action**
+
+- `ci/only-new.sh MAIN_COMMIT HEAD_COMMIT OUT_DIR` decides whether a change
+  may land. It exports the trees and starts PRAETOR. It needs Git 2.41 or
+  later and GNU tools.
+- `praetor --only-new-script` prints the full path of the installed only-new
+  script and exits.
+- The Action input `only-new` defaults to `"false"`. When it is `"true"`, the
+  Action runs that script on a pull request or merge group against the tip of
+  the default branch.
+- README, part "only-new", has the detail.
+
 ## 2.0.1 — small corrections ([release notes](references/RELEASE-NOTES-2.0.1.md))
 
 A PATCH release: no finding is new and none is gone. The masking of secrets is that of 2.0.0.
