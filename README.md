@@ -303,14 +303,22 @@ The basis is `(rule_id, file, normalised snippet)`. It deliberately ignores
 severity and confidence, so a rule re-rating does not orphan an existing triage
 record: the issue did not change, the tool's opinion of it did.
 
-⚠️ **Two identical lines in one file share a fingerprint.** Without a line number
+⚠️ **Two identical lines in one file share a fingerprint.** (Two private keys do
+not: see below.) Without a line number
 there is nothing to tell them apart. Group by fingerprint and count. SARIF's own
 `partialFingerprints` has the same property for the same reason.
 
-For a `secrets` finding, the fingerprint holds the text before the first secret of the line
-and the place of the secret on it, and nothing of its value. A second secret on a known line is
-new. Another value in the same place is not, and a new line in the same file with the same text
-before its secret shares the fingerprint too.
+For a `secrets` finding other than a private key, the fingerprint holds the text before
+the first secret of the line and the place of the secret on it. A second reported secret
+on a known line is new. Another value in the same place is not, and a new line in the
+same file with the same text before its secret shares the fingerprint too. One exception:
+when the value also stands earlier on the line, the text ends there. Then a change of the
+value can change the fingerprint, and a known finding shows as new. A private key is
+different: its fingerprint holds nothing of the line. It holds the rule, the file and the
+number of the key among the keys of that rule in the file. So the second and each later
+key has its own fingerprint, and a key that is added above moves the fingerprints of the
+keys below it.
+Keys of the same rule on one line are reported as one finding, with the fingerprint of the first.
 
 ⚠️ The snippet is redacted at the `Finding` boundary before the fingerprint is
 computed. A secret that still shows in a snippet is in the fingerprint as a hash:

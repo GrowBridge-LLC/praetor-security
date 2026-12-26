@@ -10,7 +10,19 @@ Because PRAETOR is a security scanner, entries say what a change means for
 **detection** — a bug here is not a broken feature, it is a scanner reporting
 "nothing found" while something is there.
 
-## Unreleased
+## 2.0.1 — small corrections ([release notes](references/RELEASE-NOTES-2.0.1.md))
+
+A PATCH release: no finding is new and none is gone. The masking of secrets is that of 2.0.0.
+
+- The second and each later private key block in one file has its own fingerprint. The first
+  keeps its own. When a block is added above the others, the fingerprints of the later ones move.
+  Blocks of the same rule on one line are still reported as one finding, with the fingerprint
+  of the first.
+  Make a stored baseline again if it holds a file with more than one private key.
+- A `secrets` finding on a line of more than 1000 characters names the column of its secret.
+- `--no-redact` had no effect in 2.0.0 either. Its help text says so now.
+- README, `references/LIMITS.md` and the 2.0.0 section below say more exactly when a fingerprint
+  changes and what the snippet of a private key shows.
 
 ## 2.0.0 — one main line ([release notes](references/RELEASE-NOTES-2.0.0.md))
 
@@ -176,7 +188,8 @@ could test guesses of a weak password against it. The key now holds the place of
 on its line and nothing of its value. A long random key could not be found in this way.
 **What to do:** if a report with a finding of a weak password left your hands, change that
 password. The `dedup_key` of a secret changes, except for a private key. The `fingerprint` is
-a hash of the snippet as it is shown, so of the masked text.
+a hash of the snippet as it is shown, so of the masked text, and of the place on the line,
+except for a private key.
 
 ### Fixed for security — a masked password shows nothing of itself
 
@@ -194,7 +207,9 @@ A line of it with more than 1000 characters is not shown.
 **The `fingerprint` of such a finding changes once.** A baseline or a suppression that uses it
 must be made again. After that it does not depend on the value, so two assignments in one file
 that differ only in the value have the same fingerprint. They are still two findings. The
-fingerprint holds the place of the secret on its line, so a second secret on a known line is new.
+fingerprint holds the place of the secret on its line, so a second reported secret on a known
+line is new. When a value also stands earlier on its line, the text ends there. Then a change
+of the value can change the fingerprint, and a known finding shows as new.
 
 ### Fixed for security — the password of a connection string, in any engine's finding
 
