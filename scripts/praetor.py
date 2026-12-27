@@ -2625,13 +2625,29 @@ def _compare_exit3_reasons(scan, comparison, gate_findings, fail_on):
 
     for name, status, detail in core.engine_blind_spots(scan.engine_meta):
         if not _engine_excused(comparison, name):
-            line = (f"praetor: ENGINE BLIND -- {name} [{status}] did not measure "
-                    f"the target, and the gap is not old: {detail}")
+            old_gaps = comparison.old_gaps.get(name) or ()
+            new_gaps = comparison.new_gaps.get(name) or ()
+            # The detail names the first unread file of os.walk. That order
+            # changes with the file system, so an old file can appear as the
+            # cause when this engine also has a new unread file.
+            name_new_files = (
+                any(path is not None for path, _kind in old_gaps)
+                and bool(new_gaps)
+                and all(path is not None for path, _kind in new_gaps)
+            )
+            if name_new_files:
+                n = len({path for path, _kind in new_gaps})
+                line = (f"praetor: ENGINE BLIND -- {name} [{status}] did not measure "
+                        f"the target, and the gap is not old: {n} new or changed "
+                        f"file(s) were not read by this engine.")
+            else:
+                line = (f"praetor: ENGINE BLIND -- {name} [{status}] did not measure "
+                        f"the target, and the gap is not old: {detail}")
             kinds = {kind for _path, kind in (scan.gaps.get(name) or ())}
             if name == "sast" and ("Timeout" in kinds or "timeout" in str(detail).lower()):
                 line += " Raise PRAETOR_SEMGREP_TIMEOUT if the tree needs more time."
             fresh = []
-            for path, kind in comparison.new_gaps.get(name) or ():
+            for path, kind in new_gaps:
                 pair = (kind, path)
                 if pair in named_pairs:
                     continue
@@ -2642,6 +2658,8 @@ def _compare_exit3_reasons(scan, comparison, gate_findings, fail_on):
             if fresh:
                 line += " " + _named(report._gap_shown(name, path, kind)
                                      for path, kind in fresh)
+            elif name_new_files:
+                line += " They are named above."
             reasons.append(line)
 
     skipped = comparison.new_skipped

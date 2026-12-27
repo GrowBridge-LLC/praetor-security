@@ -38,8 +38,8 @@ such as `12-15` for them.
   with a backslash. A new file that was not examined is an MCP manifest that
   is not strict JSON, or a model file that no parser knows or whose
   examination stopped early. A new file that is read only in part does not
-  block. stderr names it.
-- With `--new-since`, the walk reads every folder except `.git`. PRAETOR does
+  block. stderr names it. Text behind the limit is not seen.
+- With `--new-since`, the walk reads every folder except `.git`. The package engine still skips its own folders, such as `node_modules`, `vendor`, `dist` and `build`, and `references/LIMITS.md` has the list. PRAETOR does
   not start git. The caller makes the older folders.
 
 **What a consumer sees**

@@ -30,7 +30,8 @@ With `--new-since` and `--fail-on`, the exit code is the first matching row:
 | `3` | The compare could not tell. |
 | `0` | No new finding at or above `--fail-on`. This does not mean safe. |
 
-Three limits count most. Exit 0 is not "safe". Files with a name or type that PRAETOR does not know
-are not opened. The caller chooses the base.
+Four limits count most. Exit 0 is not "safe". Files with a name or type that PRAETOR does not know
+are not opened. The caller chooses the base. A file that is read only in part does not give exit 3.
+Text behind that limit is not seen.
 
 `README.md` and `references/LIMITS.md` say more.

@@ -14,13 +14,30 @@ import stat
 import subprocess
 import sys
 
+import pytest
 import yaml
+
+_TESTS = pathlib.Path(__file__).resolve().parent
+if str(_TESTS) not in sys.path:
+    sys.path.insert(0, str(_TESTS))
+import clean_git
 
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
 _ACTION = _ROOT / "action.yml"
 _PRAETOR = _ROOT / "scripts" / "praetor.py"
 _KEY = "AKIA" + "Q7RTZWMK" + "9L2VD4NB"
 _TOKEN = "tok_" + "A1B2C3D4" + "E5F6G7H8"
+
+
+@pytest.fixture(autouse=True)
+def _clean_git_and_github_files(tmp_path, monkeypatch):
+    clean_git.apply_to_process(monkeypatch, tmp_path)
+    output = tmp_path / "github-output"
+    summary = tmp_path / "github-summary"
+    output.write_text("", encoding="utf-8")
+    summary.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
 
 
 def _action():
@@ -42,6 +59,32 @@ def _run_block(name):
 
 def _new_run_names():
     return ("Check only-new", "Fetch only-new", "Run only-new")
+
+
+def test_git_helper_keeps_a_sentinel_project_untouched(tmp_path, monkeypatch):
+    """Guard: GIT_* of a hook do not make _git write into that project."""
+    sentinel = tmp_path / "sentinel"
+    sentinel.mkdir()
+    _git(sentinel, "init", "--initial-branch=main")
+    _write(sentinel, "ok.py", "x = 1\n")
+    _git(sentinel, "add", "ok.py")
+    _git(sentinel, "commit", "-m", "init")
+    before = clean_git.tree_bytes(sentinel)
+    monkeypatch.setenv("GIT_DIR", str(sentinel / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(sentinel))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(sentinel / ".git" / "index"))
+    monkeypatch.setenv("GIT_PREFIX", "sentinel/")
+    clean_git.apply_to_process(monkeypatch, tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "--initial-branch=main")
+    _git(other, "checkout", "-b", "side")
+    _write(other, "a.py", "a = 1\n")
+    _git(other, "add", "a.py")
+    _git(other, "commit", "-m", "c")
+    assert clean_git.tree_bytes(sentinel) == before
+    assert (other / ".git").is_dir()
+    assert _sha(other)
 
 
 def test_only_new_defaults_to_false():
@@ -133,6 +176,8 @@ def test_wrong_event_exits_2():
     """Guard: an event other than pull_request, pull_request_target or merge_group exits 2."""
     proc = _run_check(_check_env(EVENT_NAME="push"))
     assert proc.returncode == 2
+    written = pathlib.Path(os.environ["GITHUB_OUTPUT"]).read_text(encoding="utf-8")
+    assert "exit-code=2" in written
 
 
 def test_target_branch_not_default_exits_2():
@@ -222,12 +267,7 @@ def test_run_step_has_no_token_in_its_environment():
 
 
 def _git(repo, *args, check=True):
-    env = os.environ.copy()
-    env["GIT_AUTHOR_NAME"] = "t"
-    env["GIT_AUTHOR_EMAIL"] = "t@t"
-    env["GIT_COMMITTER_NAME"] = "t"
-    env["GIT_COMMITTER_EMAIL"] = "t@t"
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env = clean_git.call_env()
     proc = subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t",
          "-c", "commit.gpgsign=false", *args],
@@ -333,13 +373,15 @@ def _origin_project(tmp_path, change="clean"):
     origin = tmp_path / "origin.git"
     subprocess.run(
         ["git", "clone", "--bare", str(src), str(origin)],
-        check=True, capture_output=True,
+        check=True, capture_output=True, env=clean_git.call_env(),
+        cwd=str(tmp_path),
     )
     _git(origin, "update-ref", "refs/pull/1/head", head)
     work = tmp_path / "work"
     subprocess.run(
         ["git", "clone", str(origin), str(work)],
-        check=True, capture_output=True,
+        check=True, capture_output=True, env=clean_git.call_env(),
+        cwd=str(tmp_path),
     )
     _git(work, "checkout", "main")
     if change == "blob":
@@ -596,14 +638,21 @@ def test_summary_fence_grows_and_long_report_is_cut(tmp_path):
     text = summary.read_text(encoding="utf-8")
     fence = "`" * 6
     lines = text.splitlines()
-    assert fence in lines, text
     assert ticks in text
+    opened = None
+    found = False
     for i, line in enumerate(lines):
-        if line == fence:
-            assert i == 0 or lines[i - 1] != fence or True
+        if line != fence:
+            continue
+        if opened is None:
+            opened = i
+            continue
+        inner = lines[opened + 1:i]
+        if any(ticks in row for row in inner):
+            found = True
             break
-    else:
-        raise AssertionError(text)
+        opened = None
+    assert found, text
 
     long_root = tmp_path / "long"
     long_root.mkdir()
@@ -639,6 +688,10 @@ def test_shown_file_is_removed_after_use(tmp_path):
     assert leftover == []
 
 
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root can still write a file with mode 444",
+)
 def test_unwritable_summary_keeps_the_script_code(tmp_path):
     """Guard: a summary that cannot be written does not change the script code."""
     work, origin, head, main = _origin_project(tmp_path, "clean")
@@ -680,7 +733,8 @@ def test_unshallow_when_the_workspace_is_shallow(tmp_path):
     subprocess.run(
         ["git", "clone", "--depth", "1", "--branch", "main",
          origin.as_uri(), str(shallow)],
-        check=True, capture_output=True,
+        check=True, capture_output=True, env=clean_git.call_env(),
+        cwd=str(tmp_path),
     )
     assert _git(shallow, "rev-parse", "--is-shallow-repository").stdout.strip() == b"true"
     gitbin, log = _record_git(tmp_path)

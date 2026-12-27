@@ -377,7 +377,7 @@ def test_new_finding_in_a_default_skip_folder_exits_1(tmp_path, folder):
     _write(head, folder + "/keys.py", 'KEY = "' + _KEY_A + '"\n')
     proc = _run(head, "--new-since", base, "--fail-on", "HIGH")
     assert proc.returncode == 1, proc.stderr
-    assert folder + "/keys.py" in proc.stdout or folder in proc.stdout
+    assert folder + "/keys.py" in proc.stdout
 
 
 @pytest.mark.parametrize("folder", _SKIP_DIRS)
@@ -468,8 +468,25 @@ def test_one_new_unreadable_among_old_exits_3(tmp_path):
     assert "fresh.py" in proc.stderr
 
 
-def test_one_old_and_one_new_unreadable_names_only_the_new(tmp_path, capsys):
+def _walk_in_order(reverse):
+    """Walk with folders and files sorted. Keep the os.walk arguments and dirs pruning."""
+    real = os.walk
+
+    def ordered(top, topdown=True, onerror=None, followlinks=False):
+        for root, dirs, files in real(
+                top, topdown=topdown, onerror=onerror, followlinks=followlinks):
+            dirs.sort(reverse=reverse)
+            files.sort(reverse=reverse)
+            yield root, dirs, files
+
+    return ordered
+
+
+@pytest.mark.parametrize("order", ("up", "down"))
+def test_one_old_and_one_new_unreadable_names_only_the_new(
+        tmp_path, capsys, monkeypatch, order):
     """Guard: one old and one new unread file exits 3 and stderr names only the new one."""
+    monkeypatch.setattr(os, "walk", _walk_in_order(order == "down"))
     base, head = _pair(tmp_path)
     _write(base, "oldbad.py", _BAD)
     _write(head, "oldbad.py", _BAD)
@@ -482,6 +499,44 @@ def test_one_old_and_one_new_unreadable_names_only_the_new(tmp_path, capsys):
     assert rc == 3
     assert "UnicodeDecodeError newbad.py" in err
     assert "oldbad.py" not in err
+
+
+def test_only_a_new_unreadable_keeps_the_detail_text(tmp_path, capsys):
+    """Guard: an engine with only a new unread file still prints the detail text."""
+    base, head = _pair(tmp_path)
+    _write(head, "newbad.py", _BAD)
+    rc = praetor.main([
+        head, "--new-since", base, "--engines", "secrets,aisec", "--no-registry",
+        "--fail-on", "HIGH", "--quiet",
+    ])
+    err = capsys.readouterr().err
+    assert rc == 3
+    assert "could not be decoded" in err
+    assert "first:" in err
+    assert "newbad.py" in err
+
+
+def test_old_and_new_unreadable_count_is_the_new_files_only(tmp_path, capsys):
+    """Guard: with two old unread files and one new, the ENGINE BLIND count is 1."""
+    base, head = _pair(tmp_path)
+    _write(base, "olda.py", _BAD)
+    _write(base, "oldb.py", _BAD)
+    _write(head, "olda.py", _BAD)
+    _write(head, "oldb.py", _BAD)
+    _write(head, "newbad.py", _BAD)
+    rc = praetor.main([
+        head, "--new-since", base, "--engines", "secrets,aisec", "--no-registry",
+        "--fail-on", "HIGH", "--quiet",
+    ])
+    err = capsys.readouterr().err
+    assert rc == 3
+    blind = [line for line in err.splitlines() if "ENGINE BLIND" in line]
+    assert blind
+    assert all("1 new or changed file(s) were not read by this engine" in line
+               for line in blind)
+    assert "olda.py" not in err
+    assert "oldb.py" not in err
+    assert "newbad.py" in err
 
 
 def test_new_finding_and_new_unreadable_exit_1_and_name_both(tmp_path):
@@ -1256,14 +1311,40 @@ def test_manifest_with_a_comment_exits_3(tmp_path, capsys):
     assert ".mcp.json" in err
 
 
-def test_manifest_nested_too_deep_exits_3(tmp_path, capsys):
+def test_manifest_nested_too_deep_exits_3(tmp_path, capsys, monkeypatch):
     """Guard: a new manifest nested too deep exits 3."""
+    real = engine_aisec.json.loads
+
+    def loads(text, *args, **kwargs):
+        if text == _MCP_DEEP:
+            raise RecursionError("forced")
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(engine_aisec.json, "loads", loads)
     base, head = _pair(tmp_path)
     _write(base, ".mcp.json", _MCP_HIGH)
     _write(head, ".mcp.json", _MCP_DEEP)
     rc = _main(head, "--new-since", base, "--fail-on", "HIGH")
     err = capsys.readouterr().err
     assert rc == 3
+    assert ".mcp.json" in err
+
+
+def test_manifest_nested_100000_never_exits_0(tmp_path, capsys):
+    """Guard: a new manifest of 100000 levels never exits 0.
+
+    With Python 3.14 the depth that json.loads accepts depends on the stack
+    size of the process. If the text is parsed, PRAETOR sees the server and
+    the exit is 1. If json.loads raises RecursionError, the file was not
+    examined and the exit is 3. Both exits block. Exit 0 would hide the file.
+    """
+    base, head = _pair(tmp_path)
+    _write(base, ".mcp.json", _MCP_HIGH)
+    _write(head, ".mcp.json", _MCP_DEEP)
+    rc = _main(head, "--new-since", base, "--fail-on", "HIGH")
+    err = capsys.readouterr().err
+    assert rc in (1, 3)
+    assert rc != 0
     assert ".mcp.json" in err
 
 

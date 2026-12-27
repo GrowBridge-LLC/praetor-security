@@ -16,6 +16,11 @@ import time
 
 import pytest
 
+_TESTS = pathlib.Path(__file__).resolve().parent
+if str(_TESTS) not in sys.path:
+    sys.path.insert(0, str(_TESTS))
+import clean_git
+
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
 _SCRIPT = _ROOT / "ci" / "only-new.sh"
 _PRAETOR = _ROOT / "scripts" / "praetor.py"
@@ -28,7 +33,7 @@ _PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 def _git_version():
     proc = subprocess.run(
         ["git", "--version"], capture_output=True, text=True,
-        cwd=os.environ.get("TMPDIR", "/tmp"),
+        cwd=str(pathlib.Path(__file__).resolve().parent),
     )
     match = re.search(r"(\d+)\.(\d+)", proc.stdout or "")
     if not match:
@@ -40,11 +45,37 @@ _GIT_OK = _git_version() >= (2, 41)
 
 
 @pytest.fixture(autouse=True)
+def _clean_git_process(tmp_path, monkeypatch):
+    clean_git.apply_to_process(monkeypatch, tmp_path)
+
+
+@pytest.fixture(autouse=True)
 def _need_git(request):
     if request.node.name == "test_ci_fails_when_git_is_older_than_2_41":
         return
     if not _GIT_OK:
         pytest.skip("git 2.41 or later is required")
+
+
+def test_git_helper_keeps_a_sentinel_project_untouched(tmp_path, monkeypatch):
+    """Guard: GIT_* of a hook do not make _git write into that project."""
+    sentinel = _init(tmp_path, "sentinel")
+    before = clean_git.tree_bytes(sentinel)
+    monkeypatch.setenv("GIT_DIR", str(sentinel / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(sentinel))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(sentinel / ".git" / "index"))
+    monkeypatch.setenv("GIT_PREFIX", "sentinel/")
+    clean_git.apply_to_process(monkeypatch, tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "--initial-branch=main")
+    _git(other, "checkout", "-b", "side")
+    (other / "a.py").write_text("a = 1\n", encoding="utf-8")
+    _git(other, "add", "a.py")
+    _git(other, "commit", "-m", "c")
+    assert clean_git.tree_bytes(sentinel) == before
+    assert (other / ".git").is_dir()
+    assert _sha(other)
 
 
 def test_ci_fails_when_git_is_older_than_2_41():
@@ -56,14 +87,7 @@ def test_ci_fails_when_git_is_older_than_2_41():
 
 
 def _git(repo, *args, check=True, env=None):
-    cmd_env = os.environ.copy()
-    cmd_env["GIT_AUTHOR_NAME"] = "t"
-    cmd_env["GIT_AUTHOR_EMAIL"] = "t@t"
-    cmd_env["GIT_COMMITTER_NAME"] = "t"
-    cmd_env["GIT_COMMITTER_EMAIL"] = "t@t"
-    cmd_env["GIT_CONFIG_NOSYSTEM"] = "1"
-    if env:
-        cmd_env.update(env)
+    cmd_env = clean_git.call_env(env)
     proc = subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t",
          "-c", "commit.gpgsign=false", *args],
@@ -338,6 +362,64 @@ def test_clean_change_exits_0(tmp_path):
     assert _codes(proc) == (0, 0, 0)
 
 
+def test_head_equal_to_main_exits_0(tmp_path):
+    """Guard: HEAD equal to MAIN exits 0."""
+    repo = _init(tmp_path)
+    main = _sha(repo)
+    proc = _run(repo, main, main, _out(tmp_path), _real_praetor(tmp_path))
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_unrelated_histories_exit_2(tmp_path):
+    """Guard: unrelated histories exit 2 and the output names merge-base."""
+    repo = _init(tmp_path)
+    main = _sha(repo)
+    _git(repo, "checkout", "--orphan", "other")
+    _git(repo, "rm", "-rf", ".")
+    _write(repo, "o.py", "o = 1\n")
+    head = _commit(repo, "orphan")
+    proc = _run(repo, main, head, _out(tmp_path), _real_praetor(tmp_path))
+    assert proc.returncode == 2, proc.stderr + proc.stdout
+    blob = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+    assert "merge-base" in blob
+
+
+def _merge_orphan(tmp_path, secret):
+    repo = _init(tmp_path)
+    main = _sha(repo)
+    _git(repo, "checkout", "--orphan", "alien")
+    _git(repo, "rm", "-rf", ".")
+    if secret:
+        _write(repo, "n.py", _secret_line())
+    else:
+        _write(repo, "n.py", "y = 2\n")
+    _commit(repo, "root")
+    (repo / "n.py").unlink()
+    alien = _commit(repo, "rm")
+    _git(repo, "checkout", "main")
+    _git(repo, "checkout", "-b", "change")
+    _git(repo, "merge", alien, "--allow-unrelated-histories", "-m", "merge-alien")
+    return repo, main, _sha(repo)
+
+
+def test_root_commit_in_range_with_secret_exits_1(tmp_path):
+    """Guard: a root commit in the range that added then removed a secret exits 1."""
+    repo, main, head = _merge_orphan(tmp_path, True)
+    proc = _run(repo, main, head, _out(tmp_path), _real_praetor(tmp_path))
+    assert proc.returncode == 1, proc.stderr + proc.stdout
+    tree, range_, result = _codes(proc)
+    assert tree == 0
+    assert range_ == 1
+    assert result == 1
+
+
+def test_root_commit_in_range_without_secret_exits_0(tmp_path):
+    """Guard: a root commit in the range with no secret exits 0."""
+    repo, main, head = _merge_orphan(tmp_path, False)
+    proc = _run(repo, main, head, _out(tmp_path), _real_praetor(tmp_path))
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
 def test_new_secret_exits_1(tmp_path):
     """Guard: a new secret exits 1."""
     repo = _init(tmp_path)
@@ -560,8 +642,7 @@ def test_utf16_working_tree_encoding_does_not_hide_the_secret(tmp_path):
     export = tmp_path / "plain-export"
     export.mkdir()
     index = tmp_path / "plain-index"
-    env = os.environ.copy()
-    env["GIT_INDEX_FILE"] = str(index)
+    env = clean_git.call_env({"GIT_INDEX_FILE": str(index)})
     subprocess.run(
         ["git", "read-tree", head], cwd=str(repo), check=True,
         capture_output=True, env=env,
@@ -614,13 +695,22 @@ def test_post_index_change_hook_does_not_run(tmp_path):
 
 
 def test_replace_object_has_no_effect(tmp_path):
-    """Guard: a replace object has no effect on the scan."""
+    """Guard: a replace ref of the project has no effect on the result.
+
+    The script reads from a project of its own and tells git to ignore
+    replace objects.
+    """
     repo = _init(tmp_path)
     clean = _sha(repo)
     main = _branch_off(repo)
     _write(repo, "n.py", _secret_line())
     dirty = _commit(repo)
     _git(repo, "replace", dirty, clean)
+    clean_tree = _git(repo, "rev-parse", clean + "^{tree}").stdout
+    asked = _git(repo, "rev-parse", dirty + "^{tree}").stdout
+    real = _git(repo, "--no-replace-objects", "rev-parse", dirty + "^{tree}").stdout
+    assert asked == clean_tree
+    assert real != clean_tree
     proc = _run(repo, main, dirty, _out(tmp_path), _real_praetor(tmp_path))
     assert proc.returncode == 1, proc.stderr + proc.stdout
 
@@ -703,7 +793,8 @@ def test_shallow_project_exits_2(tmp_path):
     clone = tmp_path / "repo"
     subprocess.run(
         ["git", "clone", "--depth", "1", src.as_uri(), str(clone)],
-        check=True, capture_output=True,
+        check=True, capture_output=True, env=clean_git.call_env(),
+        cwd=str(tmp_path),
     )
     main = _sha(clone)
     proc = _run(clone, main, main, _out(tmp_path), _real_praetor(tmp_path))
@@ -1222,7 +1313,16 @@ def _write_global_filter(path, marker):
     )
 
 
-def test_info_attributes_filter_in_global_config_does_not_run(tmp_path):
+def _plain_git_env(home):
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(pathlib.Path(home) / ".config")
+    env.pop("GIT_CONFIG_GLOBAL", None)
+    env.pop("GIT_CONFIG_NOSYSTEM", None)
+    return env
+
+
+def test_info_attributes_filter_in_global_config_does_not_run(tmp_path, monkeypatch):
     """Guard: a filter from GIT_CONFIG_GLOBAL and HOME does not run."""
     repo, main, head = _secret_repo_for_filter(tmp_path)
     marker = tmp_path / "global-ran"
@@ -1236,6 +1336,15 @@ def test_info_attributes_filter_in_global_config_does_not_run(tmp_path):
     info = repo / ".git" / "info"
     info.mkdir(exist_ok=True)
     (info / "attributes").write_text("n.py filter=zz\n", encoding="utf-8")
+    (repo / "n.py").unlink()
+    subprocess.run(
+        ["git", "checkout", "--", "n.py"], cwd=str(repo),
+        capture_output=True, env=_plain_git_env(home),
+    )
+    assert marker.exists()
+    marker.unlink()
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
     proc = _run(
         repo, main, head, _out(tmp_path), _real_praetor(tmp_path),
         extra_env={"HOME": str(home), "GIT_CONFIG_GLOBAL": str(cfg)},
@@ -1256,24 +1365,34 @@ def test_info_attributes_filter_from_git_config_count_does_not_run(tmp_path):
     attr_dir = home / ".config" / "git"
     attr_dir.mkdir(parents=True)
     (attr_dir / "attributes").write_text("n.py filter=zz\n", encoding="utf-8")
+    trap = {
+        "HOME": str(home),
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_0": "filter.zz.smudge",
+        "GIT_CONFIG_VALUE_0": "touch %s; %s" % (marker, _CLEAN_SMUDGE),
+        "GIT_CONFIG_KEY_1": "filter.zz.clean",
+        "GIT_CONFIG_VALUE_1": "cat",
+        "GIT_CONFIG_KEY_2": "filter.zz.required",
+        "GIT_CONFIG_VALUE_2": "true",
+    }
+    (repo / "n.py").unlink()
+    proof = os.environ.copy()
+    proof.update(trap)
+    subprocess.run(
+        ["git", "checkout", "--", "n.py"], cwd=str(repo),
+        capture_output=True, env=proof,
+    )
+    assert marker.exists()
+    marker.unlink()
     proc = _run(
         repo, main, head, _out(tmp_path), _real_praetor(tmp_path),
-        extra_env={
-            "HOME": str(home),
-            "GIT_CONFIG_COUNT": "3",
-            "GIT_CONFIG_KEY_0": "filter.zz.smudge",
-            "GIT_CONFIG_VALUE_0": "touch %s; %s" % (marker, _CLEAN_SMUDGE),
-            "GIT_CONFIG_KEY_1": "filter.zz.clean",
-            "GIT_CONFIG_VALUE_1": "cat",
-            "GIT_CONFIG_KEY_2": "filter.zz.required",
-            "GIT_CONFIG_VALUE_2": "true",
-        },
+        extra_env=trap,
     )
     assert proc.returncode == 1, proc.stderr + proc.stdout
     assert not marker.exists()
 
 
-def test_global_attributes_file_does_not_hide_the_secret(tmp_path):
+def test_global_attributes_file_does_not_hide_the_secret(tmp_path, monkeypatch):
     """Guard: a filter from HOME attributes and config does not run."""
     repo, main, head = _secret_repo_for_filter(tmp_path)
     marker = tmp_path / "home-attr-ran"
@@ -1284,15 +1403,24 @@ def test_global_attributes_file_does_not_hide_the_secret(tmp_path):
     attr_dir = home / ".config" / "git"
     attr_dir.mkdir(parents=True)
     (attr_dir / "attributes").write_text("n.py filter=zz\n", encoding="utf-8")
+    (repo / "n.py").unlink()
+    subprocess.run(
+        ["git", "checkout", "--", "n.py"], cwd=str(repo),
+        capture_output=True, env=_plain_git_env(home),
+    )
+    assert marker.exists()
+    marker.unlink()
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
     proc = _run(
         repo, main, head, _out(tmp_path), _real_praetor(tmp_path),
-        extra_env={"HOME": str(home), "GIT_CONFIG_GLOBAL": str(cfg)},
+        extra_env={"HOME": str(home)},
     )
     assert proc.returncode == 1, proc.stderr + proc.stdout
     assert not marker.exists()
 
 
-def test_global_hooks_path_does_not_run(tmp_path):
+def test_global_hooks_path_does_not_run(tmp_path, monkeypatch):
     """Guard: core.hooksPath from the global config does not run a hook."""
     repo = _init(tmp_path)
     main = _branch_off(repo)
@@ -1307,9 +1435,17 @@ def test_global_hooks_path_does_not_run(tmp_path):
     hook.chmod(0o755)
     cfg = home / ".gitconfig"
     cfg.write_text("[core]\n\thooksPath = %s\n" % hooks, encoding="utf-8")
+    subprocess.run(
+        ["git", "checkout", "--", "ok.py"], cwd=str(repo),
+        capture_output=True, env=_plain_git_env(home),
+    )
+    assert marker.exists()
+    marker.unlink()
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
     proc = _run(
         repo, main, head, _out(tmp_path), _real_praetor(tmp_path),
-        extra_env={"HOME": str(home), "GIT_CONFIG_GLOBAL": str(cfg)},
+        extra_env={"HOME": str(home)},
     )
     assert proc.returncode == 0, proc.stderr
     assert not marker.exists()
@@ -1392,7 +1528,8 @@ def test_from_a_shared_clone_clean_and_secret(tmp_path):
     clone = tmp_path / "repo"
     subprocess.run(
         ["git", "clone", "--shared", str(src), str(clone)],
-        check=True, capture_output=True,
+        check=True, capture_output=True, env=clean_git.call_env(),
+        cwd=str(tmp_path),
     )
     _run_pair(tmp_path, clone)
 
@@ -1468,14 +1605,16 @@ def test_partial_clone_missing_blob_exits_2_and_does_not_fetch(tmp_path):
     origin = tmp_path / "origin.git"
     subprocess.run(
         ["git", "clone", "--bare", str(src), str(origin)],
-        check=True, capture_output=True,
+        check=True, capture_output=True, env=clean_git.call_env(),
+        cwd=str(tmp_path),
     )
     _git(origin, "config", "uploadpack.allowFilter", "true")
     clone = tmp_path / "repo"
     subprocess.run(
         ["git", "clone", "--filter=blob:none", "--no-checkout",
          origin.as_uri(), str(clone)],
-        check=True, capture_output=True,
+        check=True, capture_output=True, env=clean_git.call_env(),
+        cwd=str(tmp_path),
     )
     blob = _git(src, "rev-parse", "change:n.py").stdout.decode("ascii").strip()
     listed = _git(clone, "rev-list", "--objects", "--missing=print", "origin/change")

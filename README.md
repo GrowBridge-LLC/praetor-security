@@ -196,6 +196,10 @@ The second exit 3 has one or more of these reasons:
 - A file or folder has a backslash in its name.
 - A new file was not examined, or a folder could not be listed.
 
+A file that is read only in part does not give exit 3. Text behind such a
+limit is not seen, so a change can hide a finding there. stderr names the
+file under READ ONLY IN PART. The limits are in references/LIMITS.md.
+
 Exit 0 means: no new finding. It never means: safe. Known findings can still be
 in the report.
 
