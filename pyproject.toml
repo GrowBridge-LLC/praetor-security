@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "praetor-security"
-version = "2.0.1"
+version = "2.1.0"
 description = "Multi-engine static security analysis (SAST, secrets, SCA, AI-security, serialized-model) for code, repos, and AI-agent skills/plugins/MCP servers. Reads, never runs."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -51,8 +51,8 @@ Repository = "https://github.com/GrowBridge-LLC/praetor-security"
 Issues = "https://github.com/GrowBridge-LLC/praetor-security/issues"
 
 [tool.setuptools]
-package-dir = { "" = "scripts", "praetor_rules" = "rules" }
-packages = ["praetor_rules"]
+package-dir = { "" = "scripts", "praetor_rules" = "rules", "praetor_ci" = "ci" }
+packages = ["praetor_rules", "praetor_ci"]
 # 🔴 HAND-KEPT, AND IT HAS ALREADY FAILED ONCE. `chains` and `capability`
 # shipped in two commits without being added here. Nothing in the test suite
 # noticed, because every test imports from the source tree -- the break only
@@ -66,11 +66,13 @@ py-modules = [
 ]
 
 # The bundled offline Semgrep rules, as a package of data files beside the modules.
+# The only-new script ships the same way, as praetor_ci.
 #
 # Not data-files: where those land depends on the way of the install, and four ways were
 # missed. engine_sast.bundled_rules_folder() names the one place.
 [tool.setuptools.package-data]
 praetor_rules = ["semgrep-praetor.yaml", "aisec-flag-allowlist.json"]
+praetor_ci = ["only-new.sh"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

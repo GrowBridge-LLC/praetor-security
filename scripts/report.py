@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import json
 import unicodedata
+from dataclasses import dataclass
 
 import capability
 import core
@@ -70,7 +71,10 @@ from core import (Severity, engine_blind_spots, ENGINE_OK, ENGINE_NOT_APPLICABLE
 #: the gate catches this: `test_the_schema_version_is_major_minor` checks the
 #: SHAPE of the number, and no test relates a new report key to a bump.
 #: ⇒ **Adding a key to the report means editing this line in the same commit.**
-SCHEMA_VERSION = "5.2"
+#: 5.3 adds `Finding.baseline_state` and `meta.compare`. Additive; a 5.2
+#: consumer ignores both. Without --new-since the first is "" and the second
+#: is null.
+SCHEMA_VERSION = "5.3"
 
 _SEV_ORDER = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO]
 
@@ -155,7 +159,172 @@ def printable(entry: str) -> str:
     return shown.replace("\n", "\n              | ")
 
 
-def render_text(result: dict, meta: dict, redacted: bool = True) -> str:
+@dataclass
+class Comparison:
+    """One compare of a target against its bases. Built once per run."""
+
+    equal_counts: dict
+    gone: int
+    new_gaps: dict
+    old_gaps: dict
+    new_skipped: list
+    old_skipped: list
+    new_unread: list
+    old_unread: list
+    blind_in_base: list
+    fail_on: str = ""
+    hidden: int = 0
+    new_unexamined: list = None
+    old_unexamined: list = None
+    new_partial: list = None
+
+
+def _gap_shown(engine, path, kind):
+    if path is None:
+        return f"{engine} {kind} no file named"
+    return f"{engine} {kind} {path}"
+
+
+def _not_scanned_lines(comparison):
+    """New lines, then old lines. Each kind-and-path pair once; a gap hides the unread copy."""
+    fresh, old = [], []
+    seen_pair = set()
+    seen_path = set()
+
+    def take(bucket, pair, path, line):
+        if pair in seen_pair:
+            return
+        if path is not None and path in seen_path:
+            return
+        seen_pair.add(pair)
+        if path is not None:
+            seen_path.add(path)
+        bucket.append(line)
+
+    for engine in sorted(comparison.new_gaps):
+        for path, kind in comparison.new_gaps[engine]:
+            take(fresh, (kind, path), path, _gap_shown(engine, path, kind))
+    for path, kind in comparison.new_skipped:
+        take(fresh, (kind, path), path, f"{kind} {path}")
+    for path in comparison.new_unread:
+        take(fresh, ("unreadable", path), path, f"unreadable {path}")
+    for path, rule in comparison.new_unexamined or ():
+        take(fresh, (rule, path), path, f"{rule} {path}")
+    for engine in sorted(comparison.old_gaps):
+        for path, kind in comparison.old_gaps[engine]:
+            take(old, (kind, path), path, _gap_shown(engine, path, kind))
+    for path, kind in comparison.old_skipped:
+        take(old, (kind, path), path, f"{kind} {path}")
+    for path in comparison.old_unread:
+        take(old, ("unreadable", path), path, f"unreadable {path}")
+    for path, rule in comparison.old_unexamined or ():
+        take(old, (rule, path), path, f"{rule} {path}")
+    return fresh, old
+
+
+def _full_finding_lines(idx, f, extra=None):
+    loc = f"{f.file}:{f.line}" + (f"-{f.end_line}" if f.end_line and f.end_line != f.line else "")
+    lines = [
+        "",
+        f"[{idx}] {f.severity.label}/{f.confidence.label}  ({f.engine})  {f.title}",
+        f"     rule    : {f.rule_id}   category: {f.category}",
+        f"     location: {loc}",
+    ]
+    if f.cwe:
+        lines.append(f"     cwe     : {f.cwe}")
+    if f.owasp:
+        lines.append(f"     owasp   : {f.owasp}")
+    if f.corroborated_by:
+        lines.append(f"     corroborated by: {', '.join(f.corroborated_by)}")
+    if f.description:
+        lines.append(f"     detail  : {f.description}")
+    if f.snippet:
+        lines.append(f"     code    : {f.snippet}")
+    if f.fix:
+        lines.append(f"     fix     : {f.fix}")
+    if f.references:
+        lines.append(f"     refs    : {f.references[0]}")
+    if extra:
+        equal_n, new_n = extra
+        lines.append(
+            f"     equal   : {new_n} of {equal_n} equal findings in this file is new")
+    return lines
+
+
+def _changed_floor(fail_on):
+    high = Severity.HIGH
+    if not fail_on:
+        return high
+    level = Severity.parse(fail_on)
+    return level if level < high else high
+
+
+def _compare_findings_block(result, meta, comparison):
+    compare = meta.get("compare") or {}
+    active = result["active"]
+    floor = _changed_floor(comparison.fail_on)
+    extras = comparison.equal_counts
+    new = [f for f in active if f.baseline_state == "new"]
+    changed = [f for f in active
+               if f.baseline_state == "known-file-changed" and f.severity >= floor]
+    known = [f for f in active
+             if f.baseline_state == "known"
+             or (f.baseline_state == "known-file-changed" and f.severity < floor)]
+    out = []
+    hidden = int(comparison.hidden or 0)
+    if hidden:
+        out.append(f"{hidden} finding(s) hidden by --min-severity.")
+        out.append("")
+    out.append("-" * 74)
+    out.append("  FINDINGS  (most dangerous first)")
+    out.append("-" * 74)
+    out.append("")
+    out.append(f"NEW ({len(new)})")
+    if not new:
+        out.append("none")
+    else:
+        for idx, f in enumerate(new, 1):
+            out.extend(_full_finding_lines(idx, f, extras.get(id(f))))
+    out.append("")
+    out.append(f"KNOWN, BUT THIS FILE CHANGED ({len(changed)})")
+    if not changed:
+        out.append("none")
+    else:
+        for idx, f in enumerate(changed, 1):
+            out.extend(_full_finding_lines(idx, f, extras.get(id(f))))
+    out.append("")
+    out.append("NOT SCANNED")
+    fresh, old = _not_scanned_lines(comparison)
+    if not fresh and not old:
+        out.append("none")
+    else:
+        for line in fresh:
+            out.append(f"  {line}")
+        for line in old:
+            out.append(f"  {line} (unchanged since the base)")
+    out.append("")
+    out.append(f"KNOWN ({len(known)})")
+    if not known:
+        out.append("none")
+    else:
+        for f in known:
+            out.append(
+                f"  {f.severity.label}  {f.rule_id}  {f.file}:{f.line}  {f.title}")
+    out.append("")
+    gone = int(comparison.gone or 0)
+    out.append(
+        f"GONE: {gone}  not in this state any more; this does not say that they are fixed")
+    known_n = int(compare.get("known") or 0)
+    line = (
+        "Exit 0 with --new-since means: no new finding. It does not mean: safe. "
+        f"Known findings: {known_n}.")
+    if hidden:
+        line += " New and known counts include findings hidden by --min-severity."
+    out.append(line)
+    return out
+
+
+def render_text(result: dict, meta: dict, redacted: bool = True, comparison=None) -> str:
     active = result["active"]
     filtered = result["filtered"]
     summary = result["summary"]
@@ -209,7 +378,10 @@ def render_text(result: dict, meta: dict, redacted: bool = True) -> str:
         )
         for _u in (_scope.get("unreadable_sample") or [])[:3]:
             out.append(f"              {_u.get('file')}: {_u.get('error')}")
-    if _scope.get("default_skips_disabled"):
+    if comparison is not None:
+        out.append(
+            "Scope       : --new-since reads the folders that are left out by default")
+    elif _scope.get("default_skips_disabled"):
         out.append("Scope       : --no-default-skips ACTIVE -- build/dependency dirs were read")
     out.append("")
     out.extend(_engine_status_block(meta))
@@ -231,7 +403,9 @@ def render_text(result: dict, meta: dict, redacted: bool = True) -> str:
             )
     out.append("")
 
-    if not active:
+    if comparison is not None:
+        out.extend(_compare_findings_block(result, meta, comparison))
+    elif not active:
         out.append("No active findings at or above the reporting threshold.")
         out.append("(Read the LIMITS section below -- 'nothing matched' is not 'proven safe'.)")
         blind = engine_blind_spots(meta.get("engines", {}))
@@ -248,25 +422,7 @@ def render_text(result: dict, meta: dict, redacted: bool = True) -> str:
         out.append("  FINDINGS  (most dangerous first)")
         out.append("-" * 74)
         for idx, f in enumerate(active, 1):
-            loc = f"{f.file}:{f.line}" + (f"-{f.end_line}" if f.end_line and f.end_line != f.line else "")
-            out.append("")
-            out.append(f"[{idx}] {f.severity.label}/{f.confidence.label}  ({f.engine})  {f.title}")
-            out.append(f"     rule    : {f.rule_id}   category: {f.category}")
-            out.append(f"     location: {loc}")
-            if f.cwe:
-                out.append(f"     cwe     : {f.cwe}")
-            if f.owasp:
-                out.append(f"     owasp   : {f.owasp}")
-            if f.corroborated_by:
-                out.append(f"     corroborated by: {', '.join(f.corroborated_by)}")
-            if f.description:
-                out.append(f"     detail  : {f.description}")
-            if f.snippet:
-                out.append(f"     code    : {f.snippet}")
-            if f.fix:
-                out.append(f"     fix     : {f.fix}")
-            if f.references:
-                out.append(f"     refs    : {f.references[0]}")
+            out.extend(_full_finding_lines(idx, f))
 
     if filtered:
         out.append("")

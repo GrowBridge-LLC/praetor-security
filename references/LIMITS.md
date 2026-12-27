@@ -73,6 +73,80 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   the target's `sitecustomize.py` runs. `PYTHONPATH=/opt/x:` has an empty entry.
   Unset PYTHONPATH, or start with `python -I scripts/praetor.py`, which ignores it.
 
+## Only new findings
+
+`--new-since` fails a gate only on a finding that the older folder does not
+already hold. These limits still apply.
+
+- **New and known.** A renamed or moved file is new. A changed line is new. A
+  line is also changed when only its line end or the spaces at its end change,
+  for example a change from LF to CRLF. A higher severity is new. Moved lines
+  stay known. A higher confidence alone stays known.
+- **A backslash in a name.** A file or folder with a backslash in its name
+  gives exit 3 with `--fail-on`, also when it is old. Rename it.
+- **A file that was not examined.** A manifest of MCP servers that is not
+  strict JSON, and a model file that no parser knows or whose examination
+  stopped early: new or changed, exit 3.
+- **A file that is read only in part does not block.** More than 200 encoded
+  texts in one file (normal in a lock file), a line over 6000 characters
+  (over 4000 for some secret rules), more files than the cross-file step
+  reads (20000), an HDF5 file. Text behind such a limit is not seen. stderr
+  names the file.
+- **A folder that cannot be listed** gives exit 3.
+- **Some findings use the whole file.** Then each edit in that file makes the
+  old finding new. This is so for a git hook, for a constant used from another
+  file, for a settings file in which a hook has `args`, and for a file with a
+  NUL byte. It is also so when the last line of the finding is not sure, so
+  `end_line` is 0. A manifest with two servers on one line is not in this list:
+  those findings are identified by that one line. A change to that line makes
+  them new. A change on another line does not.
+- **Worse data that reaches an unchanged line is not new.** A changed variable
+  above an old `curl` line is one example. The report shows such findings in
+  "KNOWN, BUT THIS FILE CHANGED". They do not change the exit code.
+- **A newly published weakness is known when the package did not change.**
+  One run scans the target and each base, one after the other, with the same
+  advisory databases. A weakness published today for a package that did not
+  change is found in both, so it is known and does not block. A scan at
+  regular times without `--new-since` finds it. An advisory that appears or
+  changes between the two scans of one run can make a finding new.
+- **`--new-since` reads all folders except `.git`.** The package engine keeps
+  its own list of skipped folders for manifests: `.git`, `node_modules`,
+  `venv`, `.venv`, `__pycache__`, `dist`, `build`, and `vendor`.
+- **A file that no engine could read.** Old, unchanged and with the same kind
+  of error, it does not block, and the report names it. The compare uses the
+  file bytes and the kind of the error. New or changed: exit 3. An engine
+  reason without a file: exit 3.
+- **A file that cannot be opened.** No permission: exit 3 also when the file
+  is old, because the content cannot be compared.
+- **The time is that of all scans together.** A large tree can need
+  `PRAETOR_SEMGREP_TIMEOUT`. Each scan has its own Semgrep budget. A large
+  lockfile can need `--max-file-size`.
+- **"Gone" does not mean fixed.** A finding that is merged into the base is
+  known from then on.
+- **A known line that moves to a worse place in the same file is known.**
+- **A new use of an old file that PRAETOR cannot read is not seen.**
+- **A code file over 3 MB is not read by the code engine.** Old and unchanged,
+  it does not block. New or changed, it does.
+- **A minified bundle can give a partial parse.** Old and unchanged, it does
+  not block. A rebuild that changes the file gives exit 3.
+- **Files of a type that PRAETOR does not know, submodules and links are not
+  read,** in the same way as without the option. A file without a suffix, or
+  with a name that PRAETOR does not know, such as `kubeconfig` or `config.bak`,
+  is not opened, so a secret in it is not seen.
+- **The caller chooses the base.** A wrong base gives a wrong answer. Rules
+  from the registry and advisories are asked for each scan and can change
+  between them.
+- **SARIF has no field for new or known in this version.**
+- **Used as a gate before a push, the script trusts that a stored object has
+  the content that its name says.** A server refuses a push with such a false
+  object, unless it already holds the true one. The check on the server is the
+  one that decides.
+- **Joined findings.** PRAETOR joins findings of one place that mean the same.
+  When a lower one of them is new, the joined finding counts as new with its
+  highest severity: exit 1 for a change next to an old HIGH finding is possible.
+- **No readable file left.** A change that leaves no file that PRAETOR can
+  read gives exit 3.
+
 ## Per-engine limits
 
 ### secrets

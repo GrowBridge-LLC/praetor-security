@@ -148,6 +148,7 @@ import re                  # noqa: E402
 import tempfile            # noqa: E402
 import time                # noqa: E402
 import traceback           # noqa: E402
+from dataclasses import dataclass  # noqa: E402
 from types import MappingProxyType  # noqa: E402
 
 import core                      # noqa: E402
@@ -251,7 +252,7 @@ def _atomic_write_text(path: str, content: str) -> None:
             pass
         raise
 
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 def _find_bundled_rules():
     """
     Locate the bundled offline Semgrep rules: PRAETOR_RULES_DIR when it holds them, else
@@ -268,6 +269,12 @@ def _find_bundled_rules():
 
 
 RULES_DIR, BUNDLED_SEMGREP = _find_bundled_rules()
+
+
+def only_new_script_path() -> str:
+    return os.path.join(
+        engine_sast.bundled_rules_folder(HERE, "praetor_ci", "ci"), "only-new.sh")
+
 
 #: Engines that find their own files instead of consuming a walk list. They
 #: ignore --max-file-size and --exclude, so an empty walk says nothing about
@@ -356,6 +363,12 @@ def parse_args(argv):
     p.add_argument("--honor-inline-ignores", action="store_true",
                    help="The scanned tree's own `nosec` / `nosemgrep` / `praetor:ignore` comments "
                         "filter findings only when this flag is given; use it only on a tree you own.")
+    p.add_argument("--new-since", action="append", default=[], metavar="DIR",
+                   help="Folder of the older state (repeatable). Marks findings new or known. "
+                        "With --fail-on, exit 1 only for a new finding. If the compare cannot "
+                        "tell whether a finding is new, the scan exits 3.")
+    p.add_argument("--only-new-script", action="store_true",
+                   help="Print the full path of the installed only-new script and exit.")
     p.add_argument("--version", action="version", version=f"praetor {VERSION}")
     return p.parse_args(argv)
 
@@ -1487,60 +1500,38 @@ def _apply_lexical_context(findings, target, read_text):
             f.filter_reason = reason
 
 
-def main(argv=None):
-    args = parse_args(argv if argv is not None else sys.argv[1:])
+@dataclass
+class TreeScan:
+    result: dict
+    raw_findings: list
+    meta: dict
+    engine_meta: dict
+    scope_stats: dict
+    walked_nothing: bool
+    file_count: int
+    unreadable: list
+    unreadable_binary: list
+    refused: dict
+    gaps: dict
+    identities: list | None = None
 
-    target = os.path.abspath(args.target)
-    if not os.path.exists(target):
-        sys.stderr.write(f"praetor: target not found: {target}\n")
-        return 2
 
-    engines = ALL_ENGINES if args.engines.strip().lower() == "all" else \
-        [e.strip().lower() for e in args.engines.split(",") if e.strip()]
-    for e in engines:
-        if e not in ALL_ENGINES:
-            sys.stderr.write(f"praetor: unknown engine '{e}' (valid: {', '.join(ALL_ENGINES)})\n")
-            return 2
-    # An empty selection is not a scan. `--engines ""` used to parse to [], leave
-    # every engine `disabled` -- a gate-TRUSTED status -- and exit 0 on a tree
-    # containing a live credential. A typo was rejected here; the empty string
-    # sailed through, so `--engines "$ENGINES"` with the variable unset was a
-    # silent false clean. This is the diagnostic; the guarantee is the
-    # measured-engine floor in the exit-code block below.
-    if not engines:
-        sys.stderr.write(
-            f"praetor: --engines selected nothing (valid: {', '.join(ALL_ENGINES)}, or 'all').\n"
-            "  An empty selection scans nothing and is never a clean result. If a CI "
-            "variable expanded to empty here, that is the bug.\n"
-        )
-        return 2
-
-    # The SAME shape as `--engines ""`, one flag over, and it survived the fix
-    # that was written to close the class. `--exclude ""` compiles to
-    # `re.compile("")`, which matches every path, so the walker returns zero
-    # files, every engine is handed an empty list, every engine returns without
-    # raising, and every engine reports `ok` -- a MEASURED status. Measured
-    # 2026-08-13 on a tree holding a live-shaped key: control `Files (text): 1`
-    # / exit 1; with `--exclude ""` `Files (text): 0` / exit 0.
-    # ⇒ Found by an independent reader AFTER this file's author had written a
-    # comment claiming the class was closed. See the file-count floor below,
-    # which is the guarantee; this is only the diagnostic.
-    if any(pattern == "" for pattern in (args.exclude or [])):
-        sys.stderr.write(
-            "praetor: --exclude was given an empty pattern, which matches every path.\n"
-            "  That excludes the entire tree and scans nothing, which is never a clean "
-            "result. If a CI variable expanded to empty here, that is the bug.\n"
-        )
-        return 2
+def _scan_tree(target, args, engines, identities=False):
     _scan_started = time.monotonic()
-    _log(args.quiet, f"praetor {VERSION}: scanning {target}")
 
     # Enumerate scannable text files exactly once (shared by secrets + aisec).
     # `scope_stats` records what the walker REFUSED, so a scan that read almost
     # nothing cannot report itself as clean in silence. See the scope floor below
     # and core.walk_files' docstring for the measurement that produced it.
-    scope_stats = {}
-    scan_skip_dirs = set() if args.no_default_skips else None
+    scope_stats = {"refused": {}}
+    # A pull request can hide code in a folder the default list skips.
+    compare_walk = bool(getattr(args, "new_since", None))
+    if compare_walk:
+        scan_skip_dirs = {".git"}
+        wide_skip_dirs = {".git"}
+    else:
+        scan_skip_dirs = set() if args.no_default_skips else None
+        wide_skip_dirs = core.SECRETS_SKIP_DIRS
     scan_files = core.walk_files(target, skip_dirs=scan_skip_dirs,
                                  max_bytes=args.max_file_size,
                                  extra_excludes=args.exclude, stats=scope_stats)
@@ -1602,20 +1593,20 @@ def main(argv=None):
     # report rather than deduplicated: an over-count of "what I did not read"
     # errs toward disclosure, and dropping it to look tidy is how the first
     # version came to report zero.
-    secrets_walk_stats: dict = {}
+    secrets_walk_stats: dict = {"refused": {}}
     secret_files = (
-        core.walk_files(target, skip_dirs=core.SECRETS_SKIP_DIRS,
+        core.walk_files(target, skip_dirs=wide_skip_dirs,
                         max_bytes=args.max_file_size, extra_excludes=args.exclude,
                         stats=secrets_walk_stats)
         if "secrets" in engines else []
     )
     _merge_drop_counters(scope_stats, secrets_walk_stats)
-    aisec_walk_stats: dict = {}
+    aisec_walk_stats: dict = {"refused": {}}
     if "aisec" in engines:
         already = {sf.abspath for sf in scan_files}
         aisec_files = scan_files + [
             sf for sf in core.walk_files(
-                target, skip_dirs=core.SECRETS_SKIP_DIRS,
+                target, skip_dirs=wide_skip_dirs,
                 max_bytes=args.max_file_size, extra_excludes=args.exclude,
                 admit=engine_aisec.is_agent_config_path, stats=aisec_walk_stats)
             if sf.abspath not in already
@@ -1638,7 +1629,7 @@ def main(argv=None):
     # from candidacy -- see design §1.2. The engine's OWN internal per-format
     # bounds (engine_model.py's MAX_RAW_PICKLE_BYTES_SCANNED etc.) are the
     # real scanning-cost controls, not this admission ceiling.
-    model_walk_stats: dict = {}
+    model_walk_stats: dict = {"refused": {}}
     model_files = (
         core.walk_files(target, skip_dirs=scan_skip_dirs,
                         max_bytes=core.DEFAULT_MODEL_MAX_ADMIT_BYTES,
@@ -1646,6 +1637,9 @@ def main(argv=None):
         if "model" in engines else []
     )
     _merge_drop_counters(scope_stats, model_walk_stats)
+    refused = {}
+    for walk_stats in (scope_stats, secrets_walk_stats, aisec_walk_stats, model_walk_stats):
+        refused.update(walk_stats.get("refused") or {})
 
     # 🔴 THE WHOLE-SCAN MEASUREMENT, COMPUTED ONCE AND RECORDED.
     # `core.engines_that_measured`'s docstring states in capitals that a
@@ -1706,12 +1700,29 @@ def main(argv=None):
     # Returning "" without that record would be precisely the reverted fallback
     # wearing a different hat: engines reporting `ok` over files they never read.
     unreadable: list = []
+    decode_gaps = {"secrets": [], "aisec": []}
+    decode_seen = {"secrets": set(), "aisec": set()}
+    open_gaps = []
+    open_seen = set()
+    reading_for = None
+
+    def _rel_of(path):
+        root = target if os.path.isdir(target) else (os.path.dirname(target) or target)
+        try:
+            return os.path.relpath(path, root).replace("\\", "/")
+        except ValueError:
+            return os.path.basename(path).replace("\\", "/")
 
     def read_text(path):
         try:
             return core.read_text(path, args.max_file_size)
         except Exception as exc:  # noqa -- the reason is recorded, not swallowed
             unreadable.append((path, f"{type(exc).__name__}: {exc}"[:160]))
+            if reading_for in decode_gaps:
+                entry = (_rel_of(path), type(exc).__name__)
+                if entry not in decode_seen[reading_for]:
+                    decode_seen[reading_for].add(entry)
+                    decode_gaps[reading_for].append(entry)
             return ""
 
     # A SECOND, BINARY-FLAVORED accumulator for the model engine -- see
@@ -1729,6 +1740,10 @@ def main(argv=None):
             return core.read_bytes(path, max_bytes)
         except Exception as exc:  # noqa -- the reason is recorded, not swallowed
             unreadable_binary.append((path, f"{type(exc).__name__}: {exc}"[:160]))
+            entry = (_rel_of(path), type(exc).__name__)
+            if entry not in open_seen:
+                open_seen.add(entry)
+                open_gaps.append(entry)
             return b""
 
     def _status_after_reading(name, before, ok_detail, unreadable_list=None, verb="decoded"):
@@ -1762,9 +1777,11 @@ def main(argv=None):
     semgrep_version = None
 
     # -- secrets --------------------------------------------------------------
+    secrets_raised = False
     if "secrets" in engines:
         _log(args.quiet, "  [secrets] scanning...")
         try:
+            reading_for = "secrets"
             _unread_before = len(unreadable)
             fs = engine_secrets.scan(secret_files, read_text)
             all_findings.extend(fs)
@@ -1772,14 +1789,19 @@ def main(argv=None):
                 "secrets", _unread_before,
                 f"{len(fs)} raw finding(s); provider patterns + entropy + base64-unwrap")
         except Exception as e:  # noqa
+            secrets_raised = True
             engine_meta["secrets"] = {"status": "error", "detail": f"{e}"}
+        finally:
+            reading_for = None
     else:
         engine_meta["secrets"] = {"status": "disabled", "detail": "not selected"}
 
     # -- aisec ----------------------------------------------------------------
+    aisec_raised = False
     if "aisec" in engines:
         _log(args.quiet, "  [aisec] scanning...")
         try:
+            reading_for = "aisec"
             _unread_before = len(unreadable)
             trusted_allowlist_root = os.path.dirname(os.path.abspath(RULES_DIR))
             flag_allowlist_path = (
@@ -1798,11 +1820,16 @@ def main(argv=None):
                 "aisec", _unread_before,
                 f"{len(fs)} raw finding(s); injection/unicode/exfil/hooks/bypass")
         except Exception as e:  # noqa
+            aisec_raised = True
             engine_meta["aisec"] = {"status": "error", "detail": f"{e}"}
+        finally:
+            reading_for = None
     else:
         engine_meta["aisec"] = {"status": "disabled", "detail": "not selected"}
 
     # -- sast (semgrep) -------------------------------------------------------
+    sast_run_gaps = None
+    coverage = None
     if "sast" in engines:
         sast_timeout = (
             args.semgrep_timeout
@@ -1873,6 +1900,8 @@ def main(argv=None):
                     deadline=sast_deadline,
                 )
                 all_findings.extend(res["findings"])
+                if "gaps" in res:
+                    sast_run_gaps = list(res["gaps"])
                 semgrep_version = res.get("version") or semgrep_version
                 detail = f"{res['detail']} ({len(res['findings'])} finding(s)) via {res['runtime']}"
                 if coverage_evidence:
@@ -1893,6 +1922,7 @@ def main(argv=None):
                 if coverage["eligible_files"] and "scanned_file_count" in res:
                     engine_meta["sast"]["scanned_file_count"] = res["scanned_file_count"]
             except Exception as e:  # noqa
+                sast_run_gaps = None
                 detail = f"{e}"
                 if coverage_evidence:
                     detail = f"{detail}; {coverage_evidence}"
@@ -1924,6 +1954,7 @@ def main(argv=None):
     # see references/DESIGN-model-scanning.md §5.2, confirmed against
     # report.py's _STATUS_MARKS (ENGINE_NOT_APPLICABLE renders "[n/a]" and sits in
     # both GATE_TRUSTED_STATUSES and NON_MALFUNCTION_STATUSES).
+    model_raised = False
     if "model" in engines:
         if not model_files:
             engine_meta["model"] = {"status": "not-applicable",
@@ -1942,6 +1973,7 @@ def main(argv=None):
                     "(never pickle.load)",
                     unreadable_list=unreadable_binary, verb="opened")
             except Exception as e:  # noqa
+                model_raised = True
                 engine_meta["model"] = {"status": "error", "detail": f"{e}"}
     else:
         engine_meta["model"] = {"status": "disabled", "detail": "not selected"}
@@ -2028,8 +2060,10 @@ def main(argv=None):
                     return f"matches `{rule_id}` ({title.lower()})"
             return None
 
+        reading_for = "aisec"
         _cf_findings, _cf_note = crossfile.analyse(
             aisec_files, read_text, _payload_reason)
+        reading_for = None
         all_findings.extend(_cf_findings)
         if _cf_note:
             all_findings.append(core.Finding(
@@ -2050,38 +2084,49 @@ def main(argv=None):
     _apply_prohibition(all_findings, target, read_text)
     _apply_reachability(all_findings, target, read_text)
 
+    # Identities must be taken before the merge: interpret rewrites the survivor.
+    ids = None
+    if identities:
+        cache = {}
+
+        def read_raw(path):
+            try:
+                with core.open_regular(path) as fh:
+                    return fh.read()
+            except OSError:
+                return None
+
+        ids = [interpret.finding_identity(f, target, read_raw, cache)
+               for f in all_findings]
+
     # -- interpretation -------------------------------------------------------
     _log(args.quiet, "  interpreting (dedup + rank + FP filter)...")
     result = interpret.interpret(all_findings)
 
-    # 🔴 What the GATE judges, captured BEFORE --min-severity edits the list.
-    # --min-severity is a DISPLAY filter and --fail-on is a GATE, and they were
-    # reading the same mutated list, so the display filter silently narrowed the
-    # gate: `--min-severity CRITICAL --fail-on HIGH` removed every HIGH finding
-    # from result["active"] and then found nothing at/above HIGH -- exit 0 on a
-    # target with a live HIGH-severity leaked credential, with both flags doing
-    # exactly what their help text says. Reproduced before this line existed.
-    #
-    # `--fail-on HIGH` means "fail if a HIGH exists", not "fail if a HIGH
-    # survived the reporting threshold". Only findings the interpreter FILTERED
-    # (false positives, suppressed with a stated reason) stay out of the gate --
-    # that exclusion is auditable; this one was invisible.
-    gate_findings = list(result["active"])
-
-    # min-severity filtering (moves below-threshold active findings out of the active list)
-    min_sev = core.Severity.parse(args.min_severity)
-    if min_sev > core.Severity.INFO:
-        keep, dropped = [], 0
-        for f in result["active"]:
-            if f.severity >= min_sev:
-                keep.append(f)
+    gaps = {}
+    for name, status, _detail in core.engine_blind_spots(engine_meta):
+        state = status or "?"
+        named = []
+        if name in ("secrets", "aisec"):
+            if (name == "secrets" and secrets_raised) or (name == "aisec" and aisec_raised):
+                named = [(None, "error")]
             else:
-                dropped += 1
-        result["active"] = keep
-        result["total_active"] = len(keep)
-        result["summary"] = {s.label: 0 for s in core.Severity}
-        for f in keep:
-            result["summary"][f.severity.label] += 1
+                named = list(decode_gaps.get(name) or [])
+        elif name == "model":
+            named = [(None, "error")] if model_raised else list(open_gaps)
+        elif name == "sast":
+            # No run, a raise after the scan, and no-coverage with an empty
+            # run list, all become (None, state) from the None or empty path.
+            if ((coverage and coverage.get("metadata_error"))
+                    or sast_run_gaps is None):
+                named = [(None, state)]
+            else:
+                named = list(sast_run_gaps)
+        elif name == "sca":
+            named = [(None, state)]
+        if not named:
+            named = [(None, state)]
+        gaps[name] = named
 
     # Provenance: the caller's word first, then the target's own files, then
     # nothing. Absent keys mean "not known", never "not applicable".
@@ -2139,7 +2184,7 @@ def main(argv=None):
             "max_file_size": args.max_file_size,
             # Read by the SARIF emitter so it cannot disagree with the gate.
             "walked_nothing": _walked_nothing,
-            "default_skips_disabled": bool(args.no_default_skips),
+            "default_skips_disabled": bool(args.no_default_skips) or compare_walk,
             # Files an engine asked for and could not decode. Reported so the
             # skip is never silent; see the unreadable floor below.
             "unreadable_files": len(unreadable),
@@ -2173,10 +2218,661 @@ def main(argv=None):
             "honored": bool(args.honor_inline_ignores),
             "marker_findings": marker_findings,
         },
+        "compare": None,
     }
 
+    return TreeScan(
+        result=result,
+        raw_findings=all_findings,
+        meta=meta,
+        engine_meta=engine_meta,
+        scope_stats=scope_stats,
+        walked_nothing=_walked_nothing,
+        file_count=len(scan_files),
+        unreadable=unreadable,
+        unreadable_binary=unreadable_binary,
+        refused=refused,
+        gaps=gaps,
+        identities=ids,
+    )
+
+
+def _file_in_scan(scan, rel):
+    target = os.path.abspath(scan.meta["target"])
+    if os.path.isdir(target):
+        return os.path.join(target, rel.replace("/", os.sep))
+    return target
+
+
+class _SameFiles:
+    """Compare each pair of paths at most once in a run."""
+
+    def __init__(self):
+        self._seen = {}
+
+    def __call__(self, left, right):
+        key = (left, right)
+        hit = self._seen.get(key)
+        if hit is None:
+            hit = core.same_regular_file(left, right)
+            self._seen[key] = hit
+        return hit
+
+
+def _walk_refusals(target):
+    """Relative paths the compare walk could not treat as ordinary entries.
+
+    Links are not followed. Only `.git` is left out, at the top and below.
+    A folder with a backslash in its name is listed and not entered. The
+    test is on the name: a joined path holds `\\` on Windows even when no
+    name does. A folder that cannot be listed is recorded too.
+    """
+    target = os.path.abspath(target)
+    found = []
+    if os.path.islink(target) or not os.path.isdir(target):
+        return found
+
+    def onerror(err):
+        name = getattr(err, "filename", None) or ""
+        if not name:
+            return
+        try:
+            rel = os.path.relpath(name, target)
+        except ValueError:
+            rel = name
+        shown = rel.replace("\\", "/")
+        if shown == ".git" or shown.startswith(".git/"):
+            return
+        found.append((rel, "folder-not-listed"))
+
+    for root, dirs, files in os.walk(target, followlinks=False, onerror=onerror):
+        dirs[:] = [name for name in dirs if name != ".git"]
+        kept = []
+        for name in dirs:
+            if "\\" in name:
+                found.append((os.path.relpath(os.path.join(root, name), target),
+                              "backslash-in-name"))
+            else:
+                kept.append(name)
+        dirs[:] = kept
+        for name in files:
+            if "\\" in name:
+                found.append((os.path.relpath(os.path.join(root, name), target),
+                              "backslash-in-name"))
+    return sorted(set(found))
+
+
+def _new_refused(head, bases, same=None):
+    """Sorted (path, kind) of head refusals that no base still holds unchanged."""
+    same = same or core.same_regular_file
+    found = []
+    for path, kind in head.refused.items():
+        old = False
+        for base in bases or ():
+            if base.refused.get(path) == kind:
+                if same(_file_in_scan(head, path), _file_in_scan(base, path)):
+                    old = True
+                    break
+        if not old:
+            found.append((path, kind))
+    return sorted(found)
+
+
+def _named(paths):
+    items = [str(p) for p in list(paths)]
+    shown = items[:20]
+    extra = len(items) - len(shown)
+    text = ", ".join(shown)
+    if extra > 0:
+        text += f" and {extra} more"
+    return text
+
+
+def _folder_or_link(path):
+    if path == "":
+        return "empty"
+    # A trailing slash makes islink follow the target, so strip it first.
+    trimmed = path.rstrip("/\\") or path
+    if (os.path.islink(path) or os.path.islink(trimmed)
+            or os.path.islink(os.path.abspath(trimmed))):
+        return "link"
+    if not os.path.isdir(path):
+        return "missing"
+    return ""
+
+
+def _lies_inside(inner, outer):
+    inner, outer = os.path.realpath(inner), os.path.realpath(outer)
+    if inner == outer:
+        return True
+    try:
+        return os.path.commonpath([inner, outer]) == outer
+    except ValueError:
+        return False
+
+
+def _new_since_usage_error(args, target):
+    if args.exclude:
+        return "praetor: --new-since cannot be used with --exclude\n"
+    if args.allow_degraded:
+        return "praetor: --new-since cannot be used with --allow-degraded\n"
+    if args.honor_inline_ignores:
+        return "praetor: --new-since cannot be used with --honor-inline-ignores\n"
+    why = _folder_or_link(args.target if args.target else target)
+    if why == "link":
+        return "praetor: --new-since needs a real folder as the target, not a link\n"
+    if why:
+        return "praetor: --new-since needs an existing folder as the target\n"
+    for base in args.new_since:
+        if base == "":
+            return "praetor: --new-since was given an empty folder name\n"
+        why = _folder_or_link(base)
+        if why == "link":
+            return f"praetor: --new-since base is a link: {base}\n"
+        if why:
+            return f"praetor: --new-since base is not an existing folder: {base}\n"
+        if _lies_inside(base, target) or _lies_inside(target, base):
+            return ("praetor: --new-since base and target must be separate folders; "
+                    "one must not be the other or lie inside it\n")
+    return ""
+
+
+def _rel_unread(scan):
+    target = scan.meta["target"]
+    found = []
+    seen = set()
+    for path, _why in list(scan.unreadable) + list(scan.unreadable_binary):
+        try:
+            rel = os.path.relpath(path, target).replace("\\", "/")
+        except ValueError:
+            rel = os.path.basename(path).replace("\\", "/")
+        if rel in seen:
+            continue
+        seen.add(rel)
+        found.append(rel)
+    return found
+
+
+def _unread_is_old(head, bases, rel, unread_in_base, same):
+    head_path = _file_in_scan(head, rel)
+    for base, held in zip(bases, unread_in_base):
+        if rel not in held:
+            continue
+        if same(head_path, _file_in_scan(base, rel)):
+            return True
+    return False
+
+
+def _engine_blind_in_a_base(bases, name):
+    for base in bases:
+        blind = {n for n, _s, _d in core.engine_blind_spots(base.engine_meta)}
+        if name not in blind:
+            continue
+        if any(path is None for path, _kind in (base.gaps.get(name) or ())):
+            return True
+    return False
+
+
+def _file_changed_against_a_base(head, bases, rel, same):
+    if not rel or rel == ".":
+        return False
+    head_path = _file_in_scan(head, rel)
+    for base in bases:
+        if not same(head_path, _file_in_scan(base, rel)):
+            return True
+    return False
+
+
+def _gap_is_old(head, bases, path, kind, held, same):
+    if path is None:
+        return False
+    for base, pairs in zip(bases, held):
+        if (path, kind) in pairs and same(
+                _file_in_scan(head, path), _file_in_scan(base, path)):
+            return True
+    return False
+
+
+# These say that a file was not examined or that its examination stopped early.
+_UNEXAMINED_RULES = (
+    "mcp-manifest-unparsed",
+    "model-scan-unrecognized-format",
+    "model-scan-opcode-budget-exceeded",
+    "model-scan-zip-bomb-guard-triggered",
+)
+# These are normal in lock files, data files and minified files.
+_PARTIAL_READ_RULES = (
+    "aisec-decode-budget-exceeded",
+    "aisec-long-line-skip",
+    "secrets-long-line-skip",
+    "crossfile-cap-reached",
+    "model-unknown-global-import-cap-exceeded",
+    "model-scan-hdf5-heuristic-only",
+)
+
+
+def _notes_for_rules(scan, rules):
+    """(file, rule_id) from raw findings, so a filter cannot hide the note."""
+    found = []
+    seen = set()
+    for finding in scan.raw_findings or ():
+        rule = getattr(finding, "rule_id", "")
+        if rule not in rules:
+            continue
+        path = finding.file or ""
+        pair = (path, rule)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        found.append(pair)
+    return found
+
+
+def _note_is_old(head, bases, path, rule, held, same):
+    if not path or path == ".":
+        for pairs in held:
+            if (path, rule) in pairs:
+                return True
+        return False
+    head_path = _file_in_scan(head, path)
+    for base, pairs in zip(bases or (), held):
+        if (path, rule) not in pairs:
+            continue
+        if same(head_path, _file_in_scan(base, path)):
+            return True
+    return False
+
+
+def _split_notes(head, bases, rules, same):
+    held = [set(_notes_for_rules(base, rules)) for base in (bases or ())]
+    fresh, aged = [], []
+    for path, rule in _notes_for_rules(head, rules):
+        if _note_is_old(head, bases, path, rule, held, same):
+            aged.append((path, rule))
+        else:
+            fresh.append((path, rule))
+    return fresh, aged
+
+
+def _split_gaps(head, bases, same):
+    new_gaps, old_gaps = {}, {}
+    for name in sorted(head.gaps):
+        held = []
+        for base in bases or ():
+            held.append({(item[0], item[1]) for item in (base.gaps.get(name) or ())})
+        fresh, aged = [], []
+        seen = set()
+        for path, kind in head.gaps.get(name) or ():
+            pair = (path, kind)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            if _gap_is_old(head, bases, path, kind, held, same):
+                aged.append(pair)
+            else:
+                fresh.append(pair)
+        if fresh:
+            new_gaps[name] = fresh
+        if aged:
+            old_gaps[name] = aged
+    return new_gaps, old_gaps
+
+
+def _apply_new_since(head, bases, fail_on):
+    same = _SameFiles()
+    marks, extras, gone = interpret.mark_new(head, bases)
+    active = head.result["active"]
+    equal_counts = {}
+    for finding, mark, extra in zip(active, marks, extras):
+        if mark == "new":
+            finding.baseline_state = "new"
+        elif _file_changed_against_a_base(head, bases, finding.file, same):
+            finding.baseline_state = "known-file-changed"
+        else:
+            finding.baseline_state = "known"
+        if extra:
+            equal_counts[id(finding)] = extra
+    new_skipped = _new_refused(head, bases, same)
+    # Reports turn `\` into `/`, so these names cannot be compared with a base.
+    # A folder that cannot be listed is also never treated as old.
+    seen_skip = set(new_skipped)
+    for path, kind in _walk_refusals(head.meta["target"]):
+        pair = (path, kind)
+        if pair not in seen_skip:
+            seen_skip.add(pair)
+            new_skipped.append(pair)
+    new_skipped = sorted(new_skipped)
+    skipped_new = [{"file": path, "kind": kind} for path, kind in new_skipped]
+    new_n = sum(1 for f in active if f.baseline_state == "new")
+    known_n = sum(1 for f in active if f.baseline_state in ("known", "known-file-changed"))
+    new_refused = {(item["file"], item["kind"]) for item in skipped_new}
+    old_skipped = sorted(
+        (path, kind) for path, kind in head.refused.items()
+        if (path, kind) not in new_refused)
+    unread_in_base = [set(_rel_unread(base)) for base in bases]
+    head_unread = _rel_unread(head)
+    new_unread = [rel for rel in head_unread
+                  if not _unread_is_old(head, bases, rel, unread_in_base, same)]
+    old_unread_files = [rel for rel in head_unread
+                        if _unread_is_old(head, bases, rel, unread_in_base, same)]
+    new_gaps, old_gaps = _split_gaps(head, bases, same)
+    new_unexamined, old_unexamined = _split_notes(
+        head, bases, _UNEXAMINED_RULES, same)
+    # JSON skipped_new also names a new file that was not examined.
+    seen_skip = {(item["file"], item["kind"]) for item in skipped_new}
+    for path, rule in new_unexamined:
+        pair = (path, rule)
+        if pair not in seen_skip:
+            seen_skip.add(pair)
+            skipped_new.append({"file": path, "kind": rule})
+    skipped_new = sorted(skipped_new, key=lambda item: (item["file"], item["kind"]))
+    new_partial, _old_partial = _split_notes(
+        head, bases, _PARTIAL_READ_RULES, same)
+    names = set()
+    for base in bases:
+        for name, _s, _d in core.engine_blind_spots(base.engine_meta):
+            names.add(name)
+    blind_in_base = [name for name in sorted(names)
+                     if _engine_blind_in_a_base(bases, name)]
+    comparison = report.Comparison(
+        equal_counts=equal_counts,
+        gone=gone,
+        new_gaps=new_gaps,
+        old_gaps=old_gaps,
+        new_skipped=list(new_skipped),
+        old_skipped=old_skipped,
+        new_unread=new_unread,
+        old_unread=old_unread_files,
+        blind_in_base=blind_in_base,
+        fail_on=fail_on or "",
+        new_unexamined=new_unexamined,
+        old_unexamined=old_unexamined,
+        new_partial=new_partial,
+    )
+    old_unread = []
+    for name in sorted(head.gaps):
+        if _engine_excused(comparison, name):
+            old_unread.extend(
+                path for path, _kind in (comparison.old_gaps.get(name) or ())
+                if path is not None)
+    head.meta["compare"] = {
+        "new": new_n,
+        "known": known_n,
+        "gone": gone,
+        "old_unread_files": sorted(set(old_unread)),
+        "skipped_new": skipped_new,
+        "hidden": 0,
+        "could_not_tell": False,
+        "base_engines": [
+            {name: {"status": (info or {}).get("status"),
+                    "detail": (info or {}).get("detail")}
+             for name, info in (base.engine_meta or {}).items()}
+            for base in bases
+        ],
+    }
+    return comparison
+
+
+def _engine_excused(comparison, name):
+    return bool(comparison.old_gaps.get(name)) and not comparison.new_gaps.get(name)
+
+
+def _compare_exit3_reasons(scan, comparison, gate_findings, fail_on):
+    """Facts that make --new-since exit 3 with --fail-on. Built once for the gate and SARIF."""
+    reasons = []
+    named_pairs = set()
+    named_paths = set()
+
+    for name, status, detail in core.engine_blind_spots(scan.engine_meta):
+        if not _engine_excused(comparison, name):
+            old_gaps = comparison.old_gaps.get(name) or ()
+            new_gaps = comparison.new_gaps.get(name) or ()
+            # The detail names the first unread file of os.walk. That order
+            # changes with the file system, so an old file can appear as the
+            # cause when this engine also has a new unread file.
+            name_new_files = (
+                any(path is not None for path, _kind in old_gaps)
+                and bool(new_gaps)
+                and all(path is not None for path, _kind in new_gaps)
+            )
+            if name_new_files:
+                n = len({path for path, _kind in new_gaps})
+                line = (f"praetor: ENGINE BLIND -- {name} [{status}] did not measure "
+                        f"the target, and the gap is not old: {n} new or changed "
+                        f"file(s) were not read by this engine.")
+            else:
+                line = (f"praetor: ENGINE BLIND -- {name} [{status}] did not measure "
+                        f"the target, and the gap is not old: {detail}")
+            kinds = {kind for _path, kind in (scan.gaps.get(name) or ())}
+            if name == "sast" and ("Timeout" in kinds or "timeout" in str(detail).lower()):
+                line += " Raise PRAETOR_SEMGREP_TIMEOUT if the tree needs more time."
+            fresh = []
+            for path, kind in new_gaps:
+                pair = (kind, path)
+                if pair in named_pairs:
+                    continue
+                named_pairs.add(pair)
+                if path is not None:
+                    named_paths.add(path)
+                fresh.append((path, kind))
+            if fresh:
+                line += " " + _named(report._gap_shown(name, path, kind)
+                                     for path, kind in fresh)
+            elif name_new_files:
+                line += " They are named above."
+            reasons.append(line)
+
+    skipped = comparison.new_skipped
+    if skipped:
+        line = ("praetor: NEW OR CHANGED FILE WAS SKIPPED -- "
+                + _named(f"{kind} {path}" for path, kind in skipped))
+        if any(kind == "oversize" for _path, kind in skipped):
+            line += " Raise --max-file-size to read a file skipped for size."
+        if any(kind == "backslash-in-name" for _path, kind in skipped):
+            line += (" The name cannot be compared; the file must be renamed.")
+        reasons.append(line)
+
+    unexamined = comparison.new_unexamined or []
+    if unexamined:
+        line = ("praetor: NEW FILE WAS NOT EXAMINED -- "
+                + _named(dict.fromkeys(path for path, _rule in unexamined)))
+        if any(rule == "mcp-manifest-unparsed" for _path, rule in unexamined):
+            line += " Comments and last commas must go."
+        reasons.append(line)
+
+    if fail_on:
+        threshold = core.Severity.parse(fail_on)
+        new_at_level = [
+            f for f in gate_findings
+            if f.baseline_state == "new" and f.severity >= threshold
+        ]
+        sure_new = [f for f in new_at_level if f.engine not in comparison.blind_in_base]
+        if new_at_level and not sure_new:
+            reasons.append(
+                "praetor: CANNOT TELL IF THEY ARE NEW -- every new finding at or "
+                f"above {fail_on} is from an engine that was blind in a base.")
+    else:
+        new_at_level = []
+        sure_new = []
+
+    if (scan.scope_stats.get("skipped_code_files", 0) > 0
+            and scan.scope_stats.get("kept_code_files", 0) == 0):
+        reasons.append(
+            "praetor: NO CODE WAS EXAMINED -- every source file in this target "
+            "is inside a skipped directory, so --fail-on has no basis to pass.")
+
+    new_unread = [path for path in comparison.new_unread if path not in named_paths]
+    if new_unread:
+        reasons.append(
+            "praetor: NEW UNREADABLE FILE -- " + _named(new_unread))
+
+    excused = any(_engine_excused(comparison, name)
+                  for name, _s, _d in core.engine_blind_spots(scan.engine_meta))
+    if not core.engines_that_measured(scan.engine_meta) and not excused:
+        reasons.append(
+            "praetor: NOTHING WAS MEASURED -- no engine examined this target, so "
+            "--fail-on has no basis to pass.")
+
+    return reasons, sure_new
+
+
+def _exit_new_since(args, target, scan, comparison, gate_findings, nothing_examined,
+                    reasons=None, sure_new=None):
+    """Exit code for --new-since with --fail-on. First matching row wins."""
+    if nothing_examined:
+        _emit_nothing_examined(target, args)
+        return 3
+
+    if reasons is None or sure_new is None:
+        reasons, sure_new = _compare_exit3_reasons(
+            scan, comparison, gate_findings, args.fail_on)
+
+    for line in reasons:
+        sys.stderr.write(report.printable(line) + "\n")
+
+    partial = comparison.new_partial or []
+    if partial:
+        sys.stderr.write(report.printable(
+            "praetor: READ ONLY IN PART -- "
+            + _named(dict.fromkeys(path for path, _rule in partial))) + "\n")
+
+    if sure_new:
+        sys.stderr.write(report.printable(
+            "praetor: NEW FINDING -- " + _named(f.file for f in sure_new)) + "\n")
+        return 1
+    if reasons:
+        return 3
+    return 0
+
+
+def main(argv=None):
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    if args.only_new_script:
+        path = os.path.abspath(only_new_script_path())
+        if not os.path.isfile(path):
+            sys.stderr.write("praetor: this install does not hold the only-new script\n")
+            return 2
+        sys.stdout.write(path + "\n")
+        return 0
+    run_started = time.monotonic()
+
+    target = os.path.abspath(args.target)
+    if args.new_since:
+        usage = _new_since_usage_error(args, target)
+        if usage:
+            sys.stderr.write(usage)
+            return 2
+    elif not os.path.exists(target):
+        sys.stderr.write(f"praetor: target not found: {target}\n")
+        return 2
+
+    engines = ALL_ENGINES if args.engines.strip().lower() == "all" else \
+        [e.strip().lower() for e in args.engines.split(",") if e.strip()]
+    for e in engines:
+        if e not in ALL_ENGINES:
+            sys.stderr.write(f"praetor: unknown engine '{e}' (valid: {', '.join(ALL_ENGINES)})\n")
+            return 2
+    # An empty selection is not a scan. `--engines ""` used to parse to [], leave
+    # every engine `disabled` -- a gate-TRUSTED status -- and exit 0 on a tree
+    # containing a live credential. A typo was rejected here; the empty string
+    # sailed through, so `--engines "$ENGINES"` with the variable unset was a
+    # silent false clean. This is the diagnostic; the guarantee is the
+    # measured-engine floor in the exit-code block below.
+    if not engines:
+        sys.stderr.write(
+            f"praetor: --engines selected nothing (valid: {', '.join(ALL_ENGINES)}, or 'all').\n"
+            "  An empty selection scans nothing and is never a clean result. If a CI "
+            "variable expanded to empty here, that is the bug.\n"
+        )
+        return 2
+
+    # The SAME shape as `--engines ""`, one flag over, and it survived the fix
+    # that was written to close the class. `--exclude ""` compiles to
+    # `re.compile("")`, which matches every path, so the walker returns zero
+    # files, every engine is handed an empty list, every engine returns without
+    # raising, and every engine reports `ok` -- a MEASURED status. Measured
+    # 2026-08-13 on a tree holding a live-shaped key: control `Files (text): 1`
+    # / exit 1; with `--exclude ""` `Files (text): 0` / exit 0.
+    # ⇒ Found by an independent reader AFTER this file's author had written a
+    # comment claiming the class was closed. See the file-count floor below,
+    # which is the guarantee; this is only the diagnostic.
+    if any(pattern == "" for pattern in (args.exclude or [])):
+        sys.stderr.write(
+            "praetor: --exclude was given an empty pattern, which matches every path.\n"
+            "  That excludes the entire tree and scans nothing, which is never a clean "
+            "result. If a CI variable expanded to empty here, that is the bug.\n"
+        )
+        return 2
+    _log(args.quiet, f"praetor {VERSION}: scanning {target}")
+
+    base_scans = []
+    comparison = None
+    if args.new_since:
+        for base in args.new_since:
+            base_scans.append(_scan_tree(
+                os.path.abspath(base), args, engines, identities=True))
+        scan = _scan_tree(target, args, engines, identities=True)
+        comparison = _apply_new_since(scan, base_scans, args.fail_on)
+        scan.meta["duration_seconds"] = round(time.monotonic() - run_started, 3)
+    else:
+        scan = _scan_tree(target, args, engines)
+    result = scan.result
+    meta = scan.meta
+    engine_meta = scan.engine_meta
+    scope_stats = scan.scope_stats
+    _walked_nothing = scan.walked_nothing
+    file_count = scan.file_count
+    unreadable = scan.unreadable
+    unreadable_binary = scan.unreadable_binary
+
+    # 🔴 What the GATE judges, captured BEFORE --min-severity edits the list.
+    # --min-severity is a DISPLAY filter and --fail-on is a GATE, and they were
+    # reading the same mutated list, so the display filter silently narrowed the
+    # gate: `--min-severity CRITICAL --fail-on HIGH` removed every HIGH finding
+    # from result["active"] and then found nothing at/above HIGH -- exit 0 on a
+    # target with a live HIGH-severity leaked credential, with both flags doing
+    # exactly what their help text says. Reproduced before this line existed.
+    #
+    # `--fail-on HIGH` means "fail if a HIGH exists", not "fail if a HIGH
+    # survived the reporting threshold". Only findings the interpreter FILTERED
+    # (false positives, suppressed with a stated reason) stay out of the gate --
+    # that exclusion is auditable; this one was invisible.
+    gate_findings = list(result["active"])
+
+    # min-severity filtering (moves below-threshold active findings out of the active list)
+    min_sev = core.Severity.parse(args.min_severity)
+    hidden = 0
+    if min_sev > core.Severity.INFO:
+        keep, dropped = [], 0
+        for f in result["active"]:
+            if f.severity >= min_sev:
+                keep.append(f)
+            else:
+                dropped += 1
+        hidden = dropped
+        result["active"] = keep
+        result["total_active"] = len(keep)
+        result["summary"] = {s.label: 0 for s in core.Severity}
+        for f in keep:
+            result["summary"][f.severity.label] += 1
+    compare_reasons = None
+    compare_sure_new = None
+    if comparison is not None:
+        comparison.hidden = hidden
+        meta["compare"]["hidden"] = hidden
+        # SARIF is written before the exit code, so the compare facts are
+        # recorded here and read by both.
+        self_discovered = any(
+            getattr(f, "engine", "") in _SELF_DISCOVERING_ENGINES for f in gate_findings
+        )
+        nothing_for_compare = scan.walked_nothing and not self_discovered
+        compare_reasons, compare_sure_new = _compare_exit3_reasons(
+            scan, comparison, gate_findings, args.fail_on or "")
+        meta["compare"]["could_not_tell"] = bool(
+            nothing_for_compare or compare_reasons)
+
     # -- output ---------------------------------------------------------------
-    text = report.render_text(result, meta)
+    text = report.render_text(result, meta, comparison=comparison)
     js = report.render_json(result, meta)
     # `meta` is what render_json embeds; SARIF needs the same facts plus the
     # schema version, so it is read back out of the rendered document rather
@@ -2267,6 +2963,11 @@ def main(argv=None):
     # byte-identical to a fully-measured clean run. The information already
     # existed in engine_meta and reached the report; it never reached the
     # decision. Found by an independent reader of this file, not by its author.
+    if args.new_since and args.fail_on:
+        return _exit_new_since(
+            args, target, scan, comparison, gate_findings, nothing_examined,
+            reasons=compare_reasons, sure_new=compare_sure_new)
+
     if args.fail_on:
         threshold = core.Severity.parse(args.fail_on)
         has_findings = any(f.severity >= threshold for f in gate_findings)
@@ -2390,7 +3091,7 @@ def main(argv=None):
             )
             sys.stderr.write(
                 f"  target: {target}\n"
-                f"  files read: {len(scan_files)}, of which code: 0\n"
+                f"  files read: {file_count}, of which code: 0\n"
                 f"  code files skipped: {scope_stats.get('skipped_code_files', 0)}\n"
                 f"  skipped directories: {worst or '(none)'}\n"
             )

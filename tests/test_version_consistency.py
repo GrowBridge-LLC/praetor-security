@@ -182,10 +182,12 @@ def test_a_tag_that_is_not_the_version_is_not_published(tag, good):
 
 
 #: Stands in for `python -m venv`, both pips and the installed program, by its own name and
-#: arguments. An install puts the rules of the case beside the modules. The program writes
-#: the report of the case and names the rules of its own install, or those of the case.
+#: arguments. An install puts the rules of the case and the only-new script beside the
+#: modules. The program writes the report of the case and names the rules of its own
+#: install, or those of the case. `--only-new-script` prints the script of its own install,
+#: or that of the case.
 _FAKE_INSTALL = r"""#!/bin/sh
-modules() { mkdir -p "$1"; cp -r "$WHEEL_RULES" "$1/praetor_rules"; }
+modules() { mkdir -p "$1"; cp -r "$WHEEL_RULES" "$1/praetor_rules"; cp -r "$WHEEL_CI" "$1/praetor_ci"; }
 case "${0##*/} $*" in
   "python -m venv "*)
     mkdir -p "$3/bin"
@@ -196,6 +198,9 @@ case "${0##*/} $*" in
     modules "$5/usr/local/lib/python3.12/dist-packages"; exit ;;
   "python -c "*) exec "$REAL_PYTHON" "$@" ;;
   *"--version") exit ;;
+  *"--only-new-script")
+    echo "${OTHER_SCRIPT:-${PYTHONPATH:-$PWD/lib/python3.12/site-packages}}/praetor_ci/only-new.sh"
+    exit ;;
 esac
 way="${0##*/}"; [ "$way" = python ] && way=folder
 used="${OTHER_RULES:-${PYTHONPATH:-$PWD/lib/python3.12/site-packages}}/praetor_rules"
@@ -212,13 +217,17 @@ exit "$RC"
 @pytest.mark.skipif(os.name == "nt", reason="the step runs on a Linux runner only")
 @pytest.mark.parametrize("case,good", [
     ("complete", True), ("no rules", False), ("one rule file missing", False),
-    ("another rule file", False), ("one file too many", False), ("error", False), ("error with exit 0", False),
+    ("another rule file", False), ("one file too many", False), ("no script", False),
+    ("another script", False), ("one file too many in praetor_ci", False),
+    ("error", False), ("error with exit 0", False),
     ("unavailable", False), ("no finding", False), ("rules of another install", False),
+    ("script of another install", False),
     ("broken: packs", False), ("broken: system", False), ("broken: folder", False)])
 def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good):
     """`error` passed here once: the check refused only the word `unavailable`."""
-    rules, fake = tmp_path / "wheel-rules", tmp_path / "path"
+    rules, ci, fake = tmp_path / "wheel-rules", tmp_path / "wheel-ci", tmp_path / "path"
     shutil.copytree(_ROOT / "rules", rules, ignore=shutil.ignore_patterns("pending"))
+    shutil.copytree(_ROOT / "ci", ci)
     if case == "no rules":
         for path in rules.glob("*.*"):
             path.unlink()
@@ -228,6 +237,12 @@ def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good
         (rules / "semgrep-praetor.yaml").write_text("rules: []\n", encoding="ascii")
     elif case == "one file too many":
         (rules / ".note").write_text("x", encoding="ascii")
+    elif case == "no script":
+        (ci / "only-new.sh").unlink()
+    elif case == "another script":
+        (ci / "only-new.sh").write_text("#!/bin/sh\n", encoding="ascii")
+    elif case == "one file too many in praetor_ci":
+        (ci / ".note").write_text("x", encoding="ascii")
     fake.mkdir()
     for name in ("python", "system-python"):
         (fake / name).write_text(_FAKE_INSTALL, encoding="utf-8")
@@ -238,11 +253,13 @@ def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good
         "status": status, "detail": "configs=['RULES/semgrep-praetor.yaml']"}}}, "findings": found})
     done = _publish_step(
         "Verify the bundled ruleset", _ROOT, RUNNER_TEMP=str(tmp_path), WHEEL_RULES=str(rules),
+        WHEEL_CI=str(ci),
         PATH=f"{fake}{os.pathsep}{os.environ['PATH']}", REAL_PYTHON=sys.executable,
         SYSTEM_PYTHON=str(fake / "system-python"), RC="3" if case == "error" else "0",
         REPORT=report, BROKEN_REPORT=report.replace('"ok"', '"error"'),
         BROKEN=case.partition("broken: ")[2] or "none",
-        OTHER_RULES="/usr/share" if case == "rules of another install" else "")
+        OTHER_RULES="/usr/share" if case == "rules of another install" else "",
+        OTHER_SCRIPT="/usr/share" if case == "script of another install" else "")
     assert (done.returncode == 0) is good, done
 
 

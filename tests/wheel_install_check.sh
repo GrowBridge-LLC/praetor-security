@@ -27,6 +27,8 @@ for modules in "$venv" "$system" "$folder"; do
     cmp "rules/$rule" "$modules/praetor_rules/$rule"
   done
   test "$(ls -A "$modules/praetor_rules" | wc -l)" = 2    # and nothing else
+  cmp "ci/only-new.sh" "$modules/praetor_ci/only-new.sh"
+  test "$(ls -A "$modules/praetor_ci" | wc -l)" = 1
 done
 mkdir "$check/target"
 echo 'eval(input())' > "$check/target/app.py"
@@ -40,6 +42,9 @@ run_both() {
 run_both venv bin/praetor
 run_both system env PYTHONPATH="$system" "$system_python" -m praetor
 run_both folder env PYTHONPATH="$folder" bin/python -m praetor
+test "$(bin/praetor --only-new-script)" = "$(cd "$venv" && pwd)/praetor_ci/only-new.sh"
+test "$(env PYTHONPATH="$system" "$system_python" -m praetor --only-new-script)" = "$(cd "$system" && pwd)/praetor_ci/only-new.sh"
+test "$(env PYTHONPATH="$folder" bin/python -m praetor --only-new-script)" = "$(cd "$folder" && pwd)/praetor_ci/only-new.sh"
 bin/python -c "
 import json, sys
 for way, modules in zip(('venv', 'system', 'folder'), sys.argv[1:]):

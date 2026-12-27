@@ -147,6 +147,8 @@ python scripts/praetor.py /path/to/target --fail-on HIGH --format json
 | `--no-registry` | Bundled Semgrep rules only; no network fetch |
 | `--semgrep-config` | Extra Semgrep `--config` (repeatable) |
 | `--exclude REGEX` | Exclude matching relative paths (repeatable) |
+| `--new-since DIR` | Folder of the older state (repeatable). Marks each finding new or known. With `--fail-on`, fail only on a new finding |
+| `--only-new-script` | Print the full path of the installed `only-new` script and exit |
 | `--max-file-size` | Skip files larger than N bytes (default 3 MB) |
 | `--honor-inline-ignores` | Honour the scanned tree's own `nosec` / `nosemgrep` / `praetor:ignore` comments. Off by default; use only on a tree you own. If Semgrep rejects `--disable-nosem`, a default scan is an engine malfunction: SAST reports `error` and the process exits 3 even with no `--fail-on`, unless `--allow-degraded`, which exits 0 |
 
@@ -159,6 +161,114 @@ with the target being clean, and until that reached the exit code a broken
 semgrep runtime looked exactly like a passing scan. Pass `--allow-degraded` to
 gate on findings alone when you knowingly accept the blind spot. `1` outranks
 `3`, and both are non-zero, so a gate testing `if rc != 0` fails safe either way.
+
+### Fail only on new findings
+
+`--new-since` compares the folder you scan with one or more folders of an older
+state. The caller makes those folders. PRAETOR does not start git.
+
+```bash
+praetor HEAD --new-since BASE --fail-on HIGH
+```
+
+A finding is known when one base still holds the same finding at the same
+severity or higher. The match uses the engine, the rule, the file path, and the
+bytes of the finding. It does not use the line number. A finding that only moved
+down in the same file stays known. A finding that no base holds is new. With
+more than one `--new-since`, a finding is new only when every base lacks it.
+
+With `--fail-on`, the exit code is the first matching row:
+
+| Exit | Meaning |
+|------|---------|
+| `3` | Nothing was examined. No file was opened. |
+| `1` | A new finding at or above `--fail-on` comes from an engine that worked in each base. An engine that could not read a named file in a base still worked in that base. This wins over all rows below. |
+| `3` | The compare could not tell. The reasons are listed below. |
+| `0` | No new finding at or above `--fail-on`, and nothing above applies. |
+
+The second exit 3 has one or more of these reasons:
+
+- An engine did not measure the target, for a reason other than an old unchanged file.
+- A new or changed file was skipped or could not be read.
+- The only new findings at or above `--fail-on` come from an engine that did not work in a base. An engine that could not read a named file in a base still worked there.
+- All code of the target is in skipped folders.
+- No engine measured the target.
+- A file or folder has a backslash in its name.
+- A new file was not examined, or a folder could not be listed.
+
+A file that is read only in part does not give exit 3. Text behind such a
+limit is not seen, so a change can hide a finding there. stderr names the
+file under READ ONLY IN PART. The limits are in references/LIMITS.md.
+
+Exit 0 means: no new finding. It never means: safe. Known findings can still be
+in the report.
+
+Wrong use exits 2 before any scan. That includes `--exclude`,
+`--allow-degraded`, and `--honor-inline-ignores` with this option. It also
+includes a target or a base that is missing, is a link, is not a folder, is an
+empty name, or is the same folder as the other or lies inside it.
+
+Without `--fail-on`, `--new-since` still marks findings. A new finding does not
+then choose the exit code.
+
+An export of a commit needs care. The `.gitattributes` of the change can leave
+out a file (`export-ignore`) or change a file (`working-tree-encoding`). Export
+with an empty attribute source. Git 2.41 or later is needed:
+
+```bash
+git read-tree "$SHA" && git --attr-source="$(git hash-object -t tree /dev/null)" checkout-index -a --prefix="$TMP/head/"
+```
+
+Set `GIT_INDEX_FILE` to a file outside the project. Submodules are empty folders
+in such an export.
+
+For a required check, the folder that is scanned must be the state that lands.
+Two changes that are each checked against the same old main can both be green
+and together be a problem.
+
+### only-new
+
+`ci/only-new.sh MAIN_COMMIT HEAD_COMMIT OUT_DIR` decides whether a change may
+land. It needs Git 2.41 or later and GNU tools. Both commits are full hashes.
+The caller must get the commit of main from the server, not from a name in the
+local project that somebody can move. A gate starts the script of the installed
+PRAETOR, never the copy in the project. The Action input `only-new` (default
+`"false"`) runs this script on a pull request or merge group against the tip of
+the default branch. `praetor --only-new-script` prints the path of the installed
+script.
+
+The script exports the trees, then starts PRAETOR. PRAETOR itself never starts
+git. A finding that is already on the default branch is known. A secret that
+one commit adds and a later commit removes still fails. Exit 0 means no new
+finding. It never means safe.
+
+A required check uses this workflow. `pull_request_target` takes the workflow
+file from the default branch, so the change cannot edit its own check. The
+change is never checked out. Nothing of the change is run. Branches must be
+up to date before a merge. A skipped job counts as passed, so the job has no
+`if:`. The script exits 1 when it finds a new finding. It exits 2 when it
+cannot decide. It exits 3 when a scan was not measured. A real secret must be
+replaced at its provider. A new branch with one clean commit is the way out.
+Submodules and links are named. They are not read.
+
+```yaml
+name: only-new
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+permissions:
+  contents: read
+jobs:
+  only-new:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: GrowBridge-LLC/praetor-security@0000000000000000000000000000000000000000
+        with:
+          only-new: "true"
+```
+
+Replace the placeholder hash with the full commit of the Action you pin.
 
 ## Output
 
@@ -191,6 +301,32 @@ some findings or none. If your integration reads the report and decides anything
 `meta["engines"][name]["status"]` for every engine you care about — do not infer engine health from
 the exit code or the finding count alone. (`--fail-on` closes this specific gap for you automatically,
 by turning any blind spot into exit `3` — but only if you pass it.)
+
+### schema_version 5.3 — new and known findings, and the compare block
+
+Every finding gains **`baseline_state`**. `meta.compare` is always present.
+
+Without `--new-since`, `baseline_state` is `""` and `meta.compare` is `null`.
+With `--new-since`, `baseline_state` is one of `new`, `known`, or
+`known-file-changed`. A filtered finding keeps `""`.
+
+`known-file-changed` means the finding is known, and the file is not the same
+bytes as in every base. The text report shows those findings at or above HIGH
+(or at `--fail-on` when that level is lower) under
+`KNOWN, BUT THIS FILE CHANGED`. They do not change the exit code.
+
+`meta.compare` holds:
+
+- `new` — count of active findings marked `new`, including findings that `--min-severity` hides
+- `known` — count of active findings marked `known` or `known-file-changed`, including findings that `--min-severity` hides
+- `hidden` — number of active findings that `--min-severity` hid; `0` without that option
+- `gone` — count of active findings of the first base that this state no longer holds
+- `old_unread_files` — files that an engine still could not read, unchanged since a base
+- `skipped_new` — new or changed files that the walker skipped, and new files that were not examined, each with `file` and `kind` (the skip kind, or the rule)
+- `could_not_tell` — `true` when the compare has a fact that gives exit 3 with `--fail-on`
+- `base_engines` — for each base, each engine's `status` and `detail`
+
+A 5.2 consumer that ignores unknown keys keeps working.
 
 ### schema_version 5.2 — inline ignore markers are reported, and opt-in
 
@@ -293,11 +429,15 @@ interchangeable.**
 | `dedup_key` | are these the same finding **in this scan**? | **yes**, deliberately |
 | `fingerprint` | is this the same finding as one in a **previous scan**? | **no**, deliberately |
 
-If you are building anything that compares two scans — a dashboard, a CI job
-that gates only on newly-introduced findings, a triage record that must stay
-attached to its finding — **key on `fingerprint`.** Keying on `dedup_key`, or on
-`file:line`, reports a wall of false "new findings" on any commit that adds an
-import above them.
+If you are building a dashboard or a triage record that must stay attached to
+its finding, **key on `fingerprint`.** Keying on `dedup_key`, or on `file:line`,
+reports a wall of false "new findings" on any commit that adds an import above
+them.
+
+A gate that must fail only on new findings uses `--new-since`. Another secret
+with the same masked text has the same fingerprint. Text far to the right in a
+line is not in the fingerprint. `fingerprint` stays good for tracking and for
+display.
 
 The basis is `(rule_id, file, normalised snippet)`. It deliberately ignores
 severity and confidence, so a rule re-rating does not orphan an existing triage

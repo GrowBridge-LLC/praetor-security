@@ -26,7 +26,8 @@ inputs:
   fail-on:
     description: >-
       Minimum severity that makes the action fail (INFO, LOW, MEDIUM, HIGH,
-      CRITICAL). Leave empty to never fail on findings alone.
+      CRITICAL). Leave empty to never fail on findings alone. With
+      only-new: "true" this input is not used and the level is HIGH.
     required: false
     default: ""
   min-severity:
@@ -57,11 +58,11 @@ inputs:
     default: main
   praetor-version:
     description: >-
-      Version constraint for the praetor-security PyPI package (e.g. "==2.0.1"
-      or ">=2.0.1"). Empty installs from praetor-ref instead. A version before
+      Version constraint for the praetor-security PyPI package (e.g. "==2.1.0"
+      or ">=2.1.0"). Empty installs from praetor-ref instead. A version before
       2.0.0 does not have the SECURITY fix for tools planted in the scanned tree.
     required: false
-    default: "==2.0.1"
+    default: "==2.1.0"
   python-version:
     description: Python version to run PRAETOR under.
     required: false
@@ -76,14 +77,20 @@ inputs:
       setting it to "true" makes the run fail with an unrecognized argument.
     required: false
     default: "false"
+  only-new:
+    description: >-
+      When "true", check only new findings of a pull request or merge group
+      against the default branch. Any value other than "true" or "false" fails.
+    required: false
+    default: "false"
 
 outputs:
   exit-code:
     description: PRAETOR's own process exit code.
-    value: ${{ steps.scan.outputs.exit-code }}
+    value: ${{ steps.scan.outputs.exit-code || steps.only_new_scan.outputs.exit-code || steps.only_new_fetch.outputs.exit-code || steps.only_new_check.outputs.exit-code }}
   report-json:
     description: Path to the JSON report, when format includes json/both.
-    value: ${{ steps.scan.outputs.report-json }}
+    value: ${{ steps.scan.outputs.report-json || steps.only_new_scan.outputs.report-json }}
   report-sarif:
     description: >-
       Path to the SARIF 2.1.0 report, for github/codeql-action/upload-sarif.
@@ -98,15 +105,23 @@ outputs:
         - uses: github/codeql-action/upload-sarif@v3
           if: always()
           with: {sarif_file: '${{ steps.praetor.outputs.report-sarif }}'}
-    value: ${{ steps.scan.outputs.report-sarif }}
+    value: ${{ steps.scan.outputs.report-sarif || steps.only_new_scan.outputs.report-sarif }}
 
 runs:
   using: composite
   steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      if: ${{ inputs.only-new != 'true' }}
       # Only needed if the calling workflow didn't already check out the repo
       # itself. Safe to run twice — actions/checkout no-ops on a clean tree it
       # already produced.
+
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      if: ${{ inputs.only-new == 'true' }}
+      with:
+        persist-credentials: false
+        ref: ${{ github.event.repository.default_branch }}
+        fetch-depth: 1
 
     - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
       with:
@@ -128,8 +143,256 @@ runs:
         fi
         praetor --version
 
+    - name: Check only-new
+      id: only_new_check
+      shell: bash
+      env:
+        ONLY_NEW: ${{ inputs.only-new }}
+        TARGET: ${{ inputs.target }}
+        ENGINES: ${{ inputs.engines }}
+        EXCLUDE: ${{ inputs.exclude }}
+        ALLOW_DEGRADED: ${{ inputs.allow-degraded }}
+        HONOR_INLINE_IGNORES: ${{ inputs.honor-inline-ignores }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        MIN_SEVERITY: ${{ inputs.min-severity }}
+        FORMAT: ${{ inputs.format }}
+        EVENT_NAME: ${{ github.event_name }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        MERGE_BASE_REF: ${{ github.event.merge_group.base_ref }}
+      run: |
+        set -uo pipefail
+        fail() {
+          echo "only-new: $*" >&2
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            echo "exit-code=2" >> "$GITHUB_OUTPUT"
+          fi
+          exit 2
+        }
+        if [ "$ONLY_NEW" != "true" ] && [ "$ONLY_NEW" != "false" ]; then
+          fail "only-new must be true or false"
+        fi
+        if [ "$ONLY_NEW" != "true" ]; then
+          exit 0
+        fi
+        if [ "$TARGET" != "." ]; then
+          fail "input target must keep its default"
+        fi
+        if [ "$ENGINES" != "all" ]; then
+          fail "input engines must keep its default"
+        fi
+        if [ -n "$EXCLUDE" ]; then
+          fail "input exclude must keep its default"
+        fi
+        if [ "$ALLOW_DEGRADED" != "false" ]; then
+          fail "input allow-degraded must keep its default"
+        fi
+        if [ "$HONOR_INLINE_IGNORES" != "false" ]; then
+          fail "input honor-inline-ignores must keep its default"
+        fi
+        if [ -n "$FAIL_ON" ] && [ "$FAIL_ON" != "HIGH" ]; then
+          fail "input fail-on must keep its default or HIGH"
+        fi
+        echo "only-new: min-severity is not used"
+        echo "only-new: format is not used"
+        case "$EVENT_NAME" in
+          pull_request|pull_request_target|merge_group) ;;
+          *)
+            fail "event must be pull_request, pull_request_target or merge_group"
+            ;;
+        esac
+        if [ -z "$DEFAULT_BRANCH" ]; then
+          fail "default branch is missing"
+        fi
+        if [ "$EVENT_NAME" = "merge_group" ]; then
+          target_branch=$MERGE_BASE_REF
+          target_branch=${target_branch#refs/heads/}
+        else
+          target_branch=$PR_BASE_REF
+        fi
+        if [ "$target_branch" != "$DEFAULT_BRANCH" ]; then
+          fail "target branch is not the default branch"
+        fi
+
+    - name: Fetch only-new
+      id: only_new_fetch
+      if: ${{ inputs.only-new == 'true' }}
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        MERGE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        TOKEN: ${{ github.token }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+      run: |
+        set -uo pipefail
+        fail() {
+          echo "only-new: $*" >&2
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            echo "exit-code=2" >> "$GITHUB_OUTPUT"
+          fi
+          exit 2
+        }
+        git_safe() {
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+            -c core.autocrlf=false -c core.eol=lf -c core.attributesFile=/dev/null \
+            -c core.sparseCheckout=false -c index.sparse=false \
+            -c gc.auto=0 -c maintenance.auto=false \
+            "$@"
+        }
+        if [ -n "${TOKEN:-}" ]; then
+          echo "::add-mask::$TOKEN"
+          if [ -z "${GITHUB_SERVER_URL:-}" ]; then
+            fail "server url is missing"
+          fi
+          basic=$(printf '%s' "x-access-token:${TOKEN}" | base64 | tr -d '\n')
+          value="AUTHORIZATION: basic ${basic}"
+          echo "::add-mask::$basic"
+          echo "::add-mask::$value"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader"
+          export GIT_CONFIG_VALUE_0="$value"
+        fi
+        export GIT_ATTR_NOSYSTEM=1
+        if [ "$EVENT_NAME" = "merge_group" ]; then
+          HEAD_SHA=$MERGE_HEAD_SHA
+        else
+          HEAD_SHA=$PR_HEAD_SHA
+        fi
+        if [ -z "$HEAD_SHA" ] || [ -z "$DEFAULT_BRANCH" ]; then
+          fail "event is missing the head commit or the default branch"
+        fi
+        if [ "$(git_safe rev-parse --is-shallow-repository)" = "true" ]; then
+          git_safe fetch --no-tags --no-recurse-submodules --unshallow origin \
+            "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" \
+            || fail "fetch of the default branch failed"
+        else
+          git_safe fetch --no-tags --no-recurse-submodules origin \
+            "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" \
+            || fail "fetch of the default branch failed"
+        fi
+        if [ "$EVENT_NAME" = "merge_group" ]; then
+          git_safe fetch --no-tags --no-recurse-submodules origin "$HEAD_SHA" \
+            || fail "fetch of the head commit failed"
+        else
+          if [ -z "$PR_NUMBER" ]; then
+            fail "pull request number is missing"
+          fi
+          git_safe fetch --no-tags --no-recurse-submodules origin \
+            "refs/pull/${PR_NUMBER}/head" \
+            || fail "fetch of the head commit failed"
+          fetched=$(git_safe rev-parse FETCH_HEAD) || fail "fetched commit is not the head of the event"
+          if [ "$fetched" != "$HEAD_SHA" ]; then
+            fail "fetched commit is not the head of the event"
+          fi
+        fi
+        fetched_head=$(git_safe rev-parse --verify "${HEAD_SHA}^{commit}") || {
+          fail "head commit of the event is missing"
+        }
+        if [ "$fetched_head" != "$HEAD_SHA" ]; then
+          fail "fetched commit is not the head of the event"
+        fi
+        MAIN_SHA=$(git_safe rev-parse --verify "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}") || {
+          fail "tip of the default branch is missing"
+        }
+        if ! git_safe merge-base --is-ancestor "$MAIN_SHA" "$HEAD_SHA"; then
+          fail "update the branch"
+        fi
+        echo "main-sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
+        echo "head-sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+    - name: Run only-new
+      id: only_new_scan
+      if: ${{ inputs.only-new == 'true' }}
+      shell: bash
+      env:
+        MAIN_SHA: ${{ steps.only_new_fetch.outputs.main-sha }}
+        HEAD_SHA: ${{ steps.only_new_fetch.outputs.head-sha }}
+      run: |
+        set -uo pipefail
+        fail() {
+          echo "only-new: $*" >&2
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            echo "exit-code=2" >> "$GITHUB_OUTPUT"
+          fi
+          exit 2
+        }
+        if [ -z "${MAIN_SHA:-}" ] || [ -z "${HEAD_SHA:-}" ]; then
+          fail "fetch did not give both commits"
+        fi
+        OUT=$(mktemp -d "$RUNNER_TEMP/praetor-only-new.XXXXXX") || fail "cannot create work folder"
+        script=$(praetor --only-new-script) || fail "only-new needs PRAETOR 2.1.0 or later"
+        word=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+        [ -n "$word" ] || fail "cannot make a stop-commands word"
+        echo "::stop-commands::$word"
+        set +e
+        bash "$script" "$MAIN_SHA" "$HEAD_SHA" "$OUT"
+        code=$?
+        set -e
+        echo "::$word::"
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ -f "$OUT/tree/praetor-report.json" ]; then
+          echo "report-json=$OUT/tree/praetor-report.json" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -f "$OUT/tree/praetor-report.sarif" ]; then
+          echo "report-sarif=$OUT/tree/praetor-report.sarif" >> "$GITHUB_OUTPUT"
+        fi
+        append_report() {
+          title=$1
+          file=$2
+          [ -f "$file" ] || return 0
+          shown=$(mktemp "$RUNNER_TEMP/praetor-only-new-shown.XXXXXX") || return 1
+          if ! head -c 300000 -- "$file" > "$shown"; then
+            rm -f -- "$shown"
+            return 1
+          fi
+          size=$(wc -c < "$file")
+          size=${size// /}
+          longest=2
+          tick=$(printf '\140')
+          while IFS= read -r line || [ -n "$line" ]; do
+            stripped=${line//$tick/}
+            n=$((${#line} - ${#stripped}))
+            if [ "$n" -gt "$longest" ]; then
+              longest=$n
+            fi
+          done < "$shown"
+          fence=""
+          i=0
+          need=$((longest + 1))
+          while [ "$i" -lt "$need" ]; do
+            fence="${fence}${tick}"
+            i=$((i + 1))
+          done
+          wrote=0
+          {
+            echo "## $title"
+            echo "$fence"
+            cat "$shown"
+            echo
+            if [ "$size" -gt 300000 ]; then
+              echo cut
+            fi
+            echo "$fence"
+          } >> "$GITHUB_STEP_SUMMARY" && wrote=1
+          rm -f -- "$shown"
+          [ "$wrote" -eq 1 ] || return 1
+          return 0
+        }
+        summary_failed=0
+        append_report "PRAETOR only-new tree" "$OUT/tree/praetor-report.txt" || summary_failed=1
+        append_report "PRAETOR only-new range 1" "$OUT/range-1/praetor-report.txt" || summary_failed=1
+        append_report "PRAETOR only-new range 2" "$OUT/range-2/praetor-report.txt" || summary_failed=1
+        if [ "$summary_failed" -ne 0 ]; then
+          echo "only-new: the summary was not written" >&2
+        fi
+        exit "$code"
+
     - name: Run PRAETOR
       id: scan
+      if: ${{ inputs.only-new != 'true' }}
       shell: bash
       run: |
         set -uo pipefail  # not -e: PRAETOR's own exit code is the signal, not a shell failure

@@ -333,6 +333,7 @@ def render_sarif(result: dict, meta: dict) -> str:
             "praetorSchemaVersion": meta.get("schema_version"),
             "engines": _scrub_structure(meta.get("engines")),
             "scope": _scrub_structure(meta.get("scope")),
+            "compare": _scrub_structure(meta.get("compare")),
             "provenance": _scrub_structure(meta.get("provenance")),
         },
     }
@@ -379,7 +380,9 @@ def _scan_was_degraded(meta: dict) -> bool:
 
     ⇒ The whole-scan half is now READ FROM `meta`, not re-derived here. The CLI
     already computes it for the exit code; a second consumer computing its own
-    version of a safety question is how these two came to disagree.
+    version of a safety question is how these two came to disagree. The compare
+    facts that give exit 3 with `--fail-on` are recorded the same way, in
+    `meta.compare.could_not_tell`.
 
     ⚠️ `GATE_TRUSTED_STATUSES` is imported rather than copied, for the same
     reason. The hardcoded set here claimed to "mirror" it, and nothing asserted
@@ -415,6 +418,10 @@ def _scan_was_degraded(meta: dict) -> bool:
     # authority and then did not call it. Quoting the right source is not the
     # same as consulting it.
     if not core.engines_that_measured(engines):
+        return True
+
+    compare = meta.get("compare") or {}
+    if compare.get("could_not_tell"):
         return True
 
     return bool(core.engine_blind_spots(engines))

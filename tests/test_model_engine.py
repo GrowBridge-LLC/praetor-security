@@ -26,6 +26,7 @@ import io
 import json
 import os
 import pickle
+import random
 import pickletools
 import struct
 import zipfile
@@ -529,13 +530,20 @@ def test_random_binary_bin_file_discloses_unrecognized_format(tmp_path):
     """`.bin` is the least specific admitted extension by design -- a raw
     tensor dump with no pickle content must be disclosed, never silently
     treated as clean."""
-    findings = _scan_bytes(tmp_path, "weights.bin", os.urandom(512))
-    # Not guaranteed to fail on the FIRST opcode for every random draw, but
+    # Not guaranteed to fail on the FIRST opcode for every seeded draw, but
     # must never produce a spurious CRITICAL/HIGH/MEDIUM finding, and must
     # disclose SOMETHING rather than silently pass.
-    assert findings, "a random binary .bin file produced no finding of any kind (silent pass)"
-    assert not any(f.category == "SUPPLY_CHAIN" and f.severity >= core.Severity.MEDIUM
-                   for f in findings), "random bytes should never coincidentally match the denylist"
+    for seed in range(20):
+        findings = _scan_bytes(
+            tmp_path, f"weights_{seed}.bin", random.Random(seed).randbytes(512)
+        )
+        assert findings, (
+            f"seed {seed}: a seeded binary .bin file produced no finding of any kind (silent pass)"
+        )
+        assert not any(f.category == "SUPPLY_CHAIN" and f.severity >= core.Severity.MEDIUM
+                       for f in findings), (
+            f"seed {seed}: seeded bytes should never coincidentally match the denylist"
+        )
 
 
 def test_truncated_stream_reports_budget_not_a_fabricated_unrecognized_claim(tmp_path):
