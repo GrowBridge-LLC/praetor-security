@@ -12,7 +12,7 @@
 # in pyproject.toml ([project.scripts]) -- the same mechanism detect-secrets
 # uses, not a wrapper script.
 #
-# A bare install pulls only PRAETOR's stdlib-only engines (secrets, aisec) --
+# A bare install pulls only PRAETOR's stdlib-only engines (secrets, aisec, model) --
 # it has zero required runtime dependencies by design. SAST and SCA need
 # their optional extras, which a caller opts into explicitly:
 #
@@ -45,7 +45,7 @@
 - id: praetor-full
   name: PRAETOR (all engines)
   description: >-
-    Full PRAETOR scan across all four engines. Needs semgrep/pip-audit
+    Full PRAETOR scan across all five engines. Needs semgrep/pip-audit
     installed via additional_dependencies to actually run sast/sca -- without
     them those two engines report "unavailable" honestly rather than silently
     passing. Sized for a pre-push stage, not every commit.

@@ -76,8 +76,8 @@ as a pass.** That rule is in `core.py` beside the status constants and it is the
 reason a new status word is a MAJOR bump: silence from a word you do not know is
 not evidence of anything.
 
-Every schema change gets a section in `README.md` naming what moved and what a
-consumer must do.
+Every schema change gets a section in `references/SCHEMA.md` naming what moved
+and what a consumer must do.
 
 ---
 

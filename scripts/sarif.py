@@ -125,7 +125,7 @@ def _safe_uri(path: str) -> str:
     strips control characters, which are invalid in a SARIF URI and are a
     terminal-spoofing vector in any consumer that echoes the value.
     """
-    uri = (path or "").replace("\\", "/")
+    uri = core.report_path(path or "")
     uri = core.redact_finding_snippet(uri)
     return _UNSAFE_URI_CHARS.sub("", uri)
 

@@ -32,6 +32,7 @@ for modules in "$venv" "$system" "$folder"; do
 done
 mkdir "$check/target"
 echo 'eval(input())' > "$check/target/app.py"
+echo 'key = "AKIA'"R4T7WQ2M"'X9KD3VZB"' >> "$check/target/app.py"
 cd "$check"
 run_both() {
   way="$1"; shift
@@ -39,9 +40,16 @@ run_both() {
   "$@" target --no-registry --engines sast --format json --out "$way-offline"
   "$@" target --engines sast --format json --out "$way-default"
 }
+run_jobs() {
+  way="$1"; shift
+  "$@" target --jobs 2 --engines secrets,aisec --format json --out "$way-jobs"
+}
 run_both venv bin/praetor
 run_both system env PYTHONPATH="$system" "$system_python" -m praetor
 run_both folder env PYTHONPATH="$folder" bin/python -m praetor
+run_jobs venv bin/praetor
+run_jobs system env PYTHONPATH="$system" "$system_python" -m praetor
+run_jobs folder env PYTHONPATH="$folder" bin/python -m praetor
 test "$(bin/praetor --only-new-script)" = "$(cd "$venv" && pwd)/praetor_ci/only-new.sh"
 test "$(env PYTHONPATH="$system" "$system_python" -m praetor --only-new-script)" = "$(cd "$system" && pwd)/praetor_ci/only-new.sh"
 test "$(env PYTHONPATH="$folder" bin/python -m praetor --only-new-script)" = "$(cd "$folder" && pwd)/praetor_ci/only-new.sh"
@@ -60,4 +68,13 @@ for way, modules in zip(('venv', 'system', 'folder'), sys.argv[1:]):
             # A pack changes without us. It still runs, so this is no reason to stop.
             print('::warning::a registry pack grants no coverage:', detail)
         print(run + ': bundled rules work from the installed wheel:', sast)
+    report = json.load(open(way + '-jobs/praetor-report.json', encoding='utf-8'))
+    secrets = report['meta']['engines']['secrets']
+    aisec = report['meta']['engines']['aisec']
+    found = [f['rule_id'] for f in report['findings']]
+    engines = {f['engine'] for f in report['findings']}
+    if (secrets['status'] != 'ok' or aisec['status'] != 'ok'
+            or not ({'secrets', 'aisec'} & engines)):
+        sys.exit(f'{way}-jobs: workers did not report a finding: {found} {secrets} {aisec}')
+    print(way + '-jobs: workers found a secrets or aisec finding')
 " "$venv" "$system" "$folder"

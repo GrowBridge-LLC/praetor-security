@@ -207,11 +207,8 @@ fi
 # ⚠️ NOT SUPPRESSED, DELIBERATELY, AND THIS IS THE UNCOMFORTABLE PART. Every one
 # is PRAETOR's own defensive documentation -- the canonical false positive this
 # repo already documents ("a scanner's rules mention the very phrases it hunts").
-# The principled remedy is to widen the injection-exemplar guard, which today
-# covers PROMPT_INJECTION only, to SAFETY_BYPASS and the imperative rules. That
-# is a SUPPRESSION widening, and every suppression widening in this repository's
-# history has needed its own adversarial audit before it was safe. It is named
-# here as owed work rather than done in the same change that created the noise.
+# A later change removed the quoted-exemplar filter. The words of the target
+# no longer hide a prompt-injection finding.
 #
 # ⚠️ Do NOT read the filtered count falling as an improvement. It fell because
 # those findings became ACTIVE. If filtered ever falls while active also falls,
@@ -303,7 +300,7 @@ fi
 # its text, and a file that reads its docstring can pass that text to a shell.
 # That is what moved these two findings. Unproven means KEEP.
 #
-# Known limits of that read check: `_docstring_start_lines`.
+# That read check is gone: a docstring is CODE.
 #
 # THE TWO are `remote-code-pipe` findings in scripts/lexctx.py, lines 7 and 25.
 # They sit in that file's own module docstring. The file contains both trigger
@@ -349,7 +346,31 @@ fi
 #
 # The active count FELL, and the item by item comparison is the control for that.
 # references/SELF-SCAN-BASELINE.json was NOT regenerated.
-EXPECT_ACTIVE=56
+# 2026-12-27: 56 -> 58 active, 14 -> 3 filtered. NOT a pure re-bucketing.
+# EIGHT findings moved from `filtered` to `active`, because the filters that
+# read the words of the target are gone. After that: 64 active, 6 filtered.
+# Then OUR OWN TEXT changed. Compared item by item (bucket, rule, file): SIX
+# active findings went: the example command in CLAUDE.md, the knowledge record
+# that quoted it, the same record in references/kb/records.jsonl, which a tool
+# writes from the claims, two in the module docstring of scripts/lexctx.py, and
+# one in tests/test_lexical_context_scope.py. THREE filtered findings went: one
+# comment in scripts/praetor.py and two in scripts/engine_sca.py, now in other
+# words. No finding is new, and no detector changed. The end state is 58
+# active and 3 filtered.
+#
+# The active count FELL against 64, which is the direction that can hide a
+# loss. The item by item comparison is the control.
+# references/SELF-SCAN-BASELINE.json was NOT regenerated.
+# 2026-12-28: 58 active stays, 3 -> 8 filtered. NOT a re-bucketing: 61 -> 66.
+# The connection-string rule (`db-connection-string-password`) no longer drops
+# a value in silence. Compared finding by finding, FIVE findings are new and
+# none went.
+#
+# THE FIVE filtered findings are whole placeholders, listed beside
+# EXPECT_FILTERED below. No other finding came or went. The finding by finding
+# comparison is the control.
+# references/SELF-SCAN-BASELINE.json was NOT regenerated.
+EXPECT_ACTIVE=58
 # 2026-08-12: 45 -> 53, deliberately, and NOT because false positives improved.
 # The two causes were measured separately by reverting each change on its own:
 #   +3  the dedup fix stopped DISCARDING findings. A filtered finding could win
@@ -363,12 +384,20 @@ EXPECT_ACTIVE=56
 # measure -- the tree differs. ACTIVE staying at 12 is the control that matters:
 # if filtered rose while active FELL, suppression would be eating real findings.
 # 2026-08-18 Task C: 12/53 -> 13/52 deliberately. The global `#` rule had
-# classified the remote-code-pipe example at CLAUDE.md:42 as a Markdown code
+# classified the remote-code-pipe example in CLAUDE.md as a Markdown code
 # comment. Reintroducing only that unsafe Markdown mapping returned exactly
 # 12 active / 53 filtered (one finding moved back); file-type-aware syntax keeps
 # the agent-facing heading active. The regression baseline was NOT regenerated.
 # 2026-12-21: 12 -> 14, the same cause as the 67 -> 59 above.
-EXPECT_FILTERED=14
+# 2026-12-27: 14 -> 3, the same cause as the 56 -> 58 above.
+# 2026-12-28: 3 -> 8, the same cause as the 2026-12-28 entry above. The
+# connection-string rule no longer drops a value in silence: a whole known
+# placeholder is now a `filtered` row. FIVE such rows are new: one in
+# references/test-corpus/_generate_corpus.py, one in
+# tests/test_connection_strings_are_masked_in_every_engine.py, two in
+# tests/test_f29_f33_path_and_multisecret.py, and the example URL in the first
+# comment of scripts/engine_secrets.py. No other filtered finding came or went.
+EXPECT_FILTERED=8
 # 🔴 SCOPE DECISION, stated next to the code because it is one.
 # The self-scan pin must measure what PRAETOR SHIPS. Gate 5 already defines the
 # shipping set as tracked + untracked-but-not-ignored; this scan walks the tree

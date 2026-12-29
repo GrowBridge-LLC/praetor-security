@@ -16,6 +16,9 @@ finding as a lead to verify, and every clean result as an incomplete negative.
 - **Static analysis only.** PRAETOR never runs the target. It cannot find
   runtime-only bugs, logic errors, broken business-authorization, race
   conditions, or anything that only manifests during execution.
+- **Scan workers use more memory for each worker.** A scan of `secrets` or
+  `aisec` with worker processes needs about 40 MB more memory for each worker.
+- **When the target is the source folder of PRAETOR, aisec uses one process, whatever `--jobs` says.** An installed copy does not do this.
 - **No inter-file dataflow / taint tracking** in the built-in engines. They work
   line- and file-locally. Semgrep adds intra-file dataflow for its rules, but
   whole-program taint analysis is out of scope.
@@ -26,7 +29,12 @@ finding as a lead to verify, and every clean result as an incomplete negative.
   The exclusion list is not exhaustive and may change as formats are measured;
   a clean result is not evidence that an unlisted format was read. A secret or
   payload inside a binary blob will not be seen (except the specific base64-unwrap
-  case).
+  case). Files that the walk refuses as binary are not in the count of files not read in full; they have their own count. A model file that cannot be opened is counted.
+  The text walk opens `.pyw` files as Python. Semgrep 1.177.0 names `.py` and `.pyi` for Python. The folder scan of Semgrep does not open a `.pyw` file. A `.pyw` file whose first line starts with `#!` is a script. Semgrep can then scan a copy of that file. A `.pyw` file without `#!` stays unread by Semgrep.
+- **A file without read permission.** PRAETOR names it as not read. A scan with `--fail-on` exits 3.
+- **A symbolic link to a file is not read.** Links are not followed and not named. A link that names a script whose real file has an unlisted suffix is not seen.
+- **Model files.** Without `--new-since`, the model walk skips `.git`, `.hg` and `.svn` and scans model files in every other folder. With `--new-since`, it skips only `.git`. A model file that cannot be opened is named as not read, and a scan with `--fail-on` exits 3.
+- **A shell can join a word over two lines, and the hook rule reads line by line.**
 - **Files above the size cap** (default 3 MB) are skipped; large minified bundles
   or data files may hide issues.
 - **External tools inside the target are not used.** Semgrep, osv-scanner,
@@ -103,15 +111,18 @@ already hold. These limits still apply.
 - **Worse data that reaches an unchanged line is not new.** A changed variable
   above an old `curl` line is one example. The report shows such findings in
   "KNOWN, BUT THIS FILE CHANGED". They do not change the exit code.
+- **`--new-since` compares the text of the flagged line, not the lines around it.**
+  When an old line gets another meaning because the lines around it changed,
+  the finding counts as known.
 - **A newly published weakness is known when the package did not change.**
   One run scans the target and each base, one after the other, with the same
   advisory databases. A weakness published today for a package that did not
   change is found in both, so it is known and does not block. A scan at
   regular times without `--new-since` finds it. An advisory that appears or
   changes between the two scans of one run can make a finding new.
-- **`--new-since` reads all folders except `.git`.** The package engine keeps
-  its own list of skipped folders for manifests: `.git`, `node_modules`,
-  `venv`, `.venv`, `__pycache__`, `dist`, `build`, and `vendor`.
+- **`--new-since` reads all folders except `.git`.** osv-scanner skips only
+  `.git`, `.hg` and `.svn`. pip-audit and npm skip `.git`, `node_modules`,
+  `venv`, `.venv`, `__pycache__`, `dist`, `build` and `vendor`.
 - **A file that no engine could read.** Old, unchanged and with the same kind
   of error, it does not block, and the report names it. The compare uses the
   file bytes and the kind of the error. New or changed: exit 3. An engine
@@ -158,6 +169,20 @@ already hold. These limits still apply.
   hash/ID formats) may still surface as LOW-confidence findings.
 - It flags a secret's **presence in text**; it does not verify the credential is
   live, nor that it has not already been rotated.
+- **A secret-like name with a value.** The rule for that stays silent when the
+  name holds one of the words `public`, `example`, `sample`, `test`, `mock`,
+  `fixture` or `dummy`. The report does not show it. The rules for known token
+  shapes do not look at the name.
+- **Placeholders.** PRAETOR makes no MEDIUM or LOW secret finding when the
+  value holds a word such as "example" or "test_". For provider tokens and
+  connection strings, PRAETOR filters only a whole value that is a known
+  placeholder or has the shape of a reference to a variable, and shows it as
+  FILTERED. The limit holds for every form, not only for `$` and capital
+  letters. The forms are `$NAME`, `%NAME%`, `{NAME}`, `${NAME}`, `$(NAME)`,
+  `%(NAME)s`, `#{NAME}`, `{{NAME}}`, `${{NAME}}` and `<%=NAME%>`. A real
+  password that has one of these shapes is a FILTERED row and does not fail
+  a gate. Read these rows. When such a value stands inside base64
+  text, the report shows no finding and no row.
 
 ### sast (Semgrep)
 - **Coverage equals the active ruleset.** The bundled rules plus the default
@@ -182,6 +207,7 @@ already hold. These limits still apply.
   A shell script that starts Python on its own text (`exec python3 "$0"`) is shell only,
   and an interpreter that PRAETOR does not know (`deno`, `uv`) names no language. A
   symbolic link in the target is not followed, so a script outside it is not scanned.
+  A link that names a script whose real file has an unlisted suffix is not seen.
   A file in `.git/hooks` is scanned, but no `*.sample` file there is: git never runs one.
 - **A script that semgrep reports as not parsed blocks a gate.** The status is
   `partial-parse` or `error`, and `--fail-on` gives exit 3. A Python zipapp (a `#!` line
@@ -211,6 +237,44 @@ already hold. These limits still apply.
 - Severity for advisories lacking both a label and a CVSS vector defaults to
   MEDIUM - a reasonable placeholder, not a judgment of true impact. (pip-audit's
   default output carries no severity, so its findings default to MEDIUM.)
+- **osv-scanner skips only `.git`, `.hg` and `.svn`.** Manifests in `vendor`,
+  `build`, `node_modules`, `.github` and other folders count. Settings files and ignore
+  files of the scanned project have no effect on osv-scanner. pip-audit and npm
+  keep the longer skip list. When pip-audit or npm runs, a manifest in a skipped
+  folder and a manifest of another kind are named, not checked.
+- **osv-scanner 2.7.1 reads these names, and the names are case sensitive:**
+  `Cargo.lock`, `Gemfile.lock`, `gems.locked`, `Package.resolved`, `Pipfile.lock`,
+  `buildscript-gradle.lockfile`, `gradle.lockfile`, `bun.lock`, `cabal.project.freeze`,
+  `stack.yaml.lock`, `composer.lock`, `conan.lock`, `go.mod`, `mix.lock`,
+  `npm-shrinkwrap.json`, `package-lock.json`, `packages.config`, `packages.lock.json`,
+  `pdm.lock`, `pnpm-lock.yaml`, `poetry.lock`, `pom.xml`, `pubspec.lock`, `renv.lock`,
+  `uv.lock`, `yarn.lock`, `verification-metadata.xml` in a folder `gradle`, `bom.json`,
+  `*.spdx.json`, `*.csproj`, `*.deps.json`, `pylock.toml`, `pylock.<word>.toml`, and
+  each name that matches `*requirements*.txt`.
+- **These files are named, not checked:** `requirements.in`, `requirements/*.in`,
+  `requirements/*.txt` when the name is not one that osv-scanner reads, `bun.lockb`,
+  `deno.lock`, `conda-lock.yml`, `Podfile.lock`, `go.sum`, `build.gradle`,
+  `build.gradle.kts`, and `pyproject.toml` when it has a dependency table or cannot
+  be read. `setup.py`, `setup.cfg`, `Pipfile`, `package.json`, `environment.yml`,
+  `Cargo.toml`, `Gemfile`, `composer.json`, `Directory.Packages.props`,
+  `libs.versions.toml` and `constraints.txt` are named only when no file that
+  osv-scanner reads stands in the same folder or in a parent folder. With Python
+  3.10 PRAETOR names each `Cargo.toml` and `pyproject.toml` whatever its content,
+  because that version has no TOML reader. A `package.json`, `pyproject.toml` or
+  `Cargo.toml` without a dependency table is not named. A name
+  in another letter case of a file that osv-scanner would read is named too. This
+  line does not change the exit code.
+- **Other project files of those kinds are not known as manifests.** With backend
+  `auto` or `osv` and osv-scanner present, osv-scanner still starts. Exit 128 with
+  no known readable manifest is not-applicable. The detail says that osv-scanner
+  found no dependency files, plus the named files.
+- **Packages that osv-scanner finds are looked up over the network.** A failed
+  look-up, for example with no network, is an engine error and exits 3.
+- **A private package is not known and counts as clean.**
+- **Indirect packages can stay unresolved.**
+- **A manifest that osv-scanner can read and did not read is named, and the
+  scan exits 3.** With `--new-since`, an old equal manifest that was not read
+  in the base either does not block.
 
 #### SCA dependency-tool boundary (what the backends do to the target)
 - The SCA engine is the only one that invokes an **external tool** as a
@@ -293,6 +357,48 @@ already hold. These limits still apply.
   keep a finding whose line is longer than the aisec 6000-character cap,
   without examining that line. Unproven means keep. Length is not a reason
   to suppress. The filter for LOW-confidence phrasing in documentation stays.
+- **A file with a hidden line end.** In a file that holds a line end our line
+  count does not know (a lone carriage return that is not the last character,
+  U+2028, U+2029, U+0085), with `--honor-inline-ignores` no ignore marker of that file filters a finding.
+- **By default no comment filters a finding.** A finding in a comment stays
+  active. That can be a false alarm.
+- **Text that only talks about an attack stays active.** A docstring, a quoted
+  example, a prohibition and an unused string can give false alarms.
+- **A Python file with an odd source encoding.** A coding cookie that names
+  an encoding other than the accepted spellings means Python runs other text
+  than PRAETOR reads. aisec reports `python-source-encoding-hides-code`.
+  With `--honor-inline-ignores`, no ignore marker of that file filters a finding. The accepted spellings are
+  `utf-8`, `utf8`, `utf-8-sig`, `ascii`, `us-ascii`, `latin-1`, `latin1`,
+  `iso-8859-1`, `utf-8-unix`, `utf-8-dos`, `utf-8-mac`, `iso-latin-1`,
+  `iso-latin-1-unix`, `latin-1-unix` and `iso-8859-1-unix`. PRAETOR compares
+  them in lower case and treats `_` as `-`. Other spellings of the same
+  encodings, for example `latin`, `cp819`, `646` or `utf`, give a false alarm.
+  The encoding rule reads `.py`, `.pyi` and `.pyw`. A script without a suffix,
+  `.pth`, `.wsgi` or `.cgi` is not read by this rule.
+- **Two files with the same Python module name.** When two files can have the
+  same Python module name, the cross-file rule stays silent for that name.
+- **A Python file whose `#!` line does not name Python.** A `#!` line counts
+  as Python only when the program stands in `/usr/bin/`, `/bin/`,
+  `/usr/local/bin/` or `/opt/homebrew/bin/`, or when the line uses
+  `/usr/bin/env` or `/bin/env`. After `env`, only `-S`, `--split-string` or
+  `-i` may stand before the program. The program name must be `python`,
+  `python3`, `python3.N`, `pypy`, `pypy3` or `pypy3.N`. After the program,
+  each word must start with one `-` and then hold only the letters `b`, `B`,
+  `d`, `E`, `i`, `I`, `O`, `q`, `s`, `S`, `u` and `v`. With
+  `--honor-inline-ignores`, each other form lets no ignore marker of that
+  file filter a finding. A Python file that somebody starts with a shell by hand
+  (`sh tool.py`) is read as Python. A shell may start an executable `.py` file
+  without a `#!` line as a shell script; PRAETOR reads it as Python.
+- **The heuristic for LOW confidence in documentation uses the path together
+  with the rule and the confidence.** A rename can move such a finding of
+  MEDIUM or less to FILTERED. A HIGH finding stays, even when its confidence
+  is LOW.
+- **NUL bytes.** The secrets and aisec engines read a file with zero bytes
+  also without those bytes. Semgrep reads only the bytes of the file as they
+  are.
+- **JSON escapes.** PRAETOR decodes the JSON escapes of agent hooks, npm
+  lifecycle scripts, the MCP key `mcpServers` and permission flags in a JSON
+  file. Other rules read the raw text.
 
 ## Attack chains (the `chains` report section)
 
@@ -372,7 +478,13 @@ Gating on reduced coverage is the operator's decision; `--allow-degraded` and
   versions read from the target's manifests to their advisory services
   (osv-scanner to the OSV API, pip-audit to its vulnerability service, npm audit
   to the pinned registry). There is no air-gapped SCA backend today. For a run
-  that sends nothing, use `--no-registry` and leave `sca` out of `--engines`. What
+  that sends nothing, use `--no-registry`, name no `--semgrep-config` except the absolute path of a file or folder that exists, and leave `sca` out of `--engines`.
+  With the docker runtime, the first run also downloads the Semgrep image; get
+  it before with `docker pull semgrep/semgrep:1.177.0`.
+  PRAETOR switches off the metrics and the version check of Semgrep in every call.
+  Semgrep must be able to write to its settings folder; in a read-only home, set
+  HOME, or SEMGREP_SETTINGS_FILE, SEMGREP_LOG_FILE and SEMGREP_VERSION_CACHE_PATH,
+  to a place that can be written to. PRAETOR does not set them itself. What
   the operator's own environment can still bring in is listed under "The operator's
   own settings are trusted" above.
 - PRAETOR does not replace a human security review, a penetration test, or a

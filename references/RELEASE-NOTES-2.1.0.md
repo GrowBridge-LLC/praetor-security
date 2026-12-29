@@ -1,5 +1,7 @@
 # PRAETOR 2.1.0 — what changes for you
 
+2.1.0 was not published. Its changes come with 2.2.0.
+
 2.1.0 adds `--new-since`. A gate can fail only on a finding that the older folder does not hold.
 Without that option, findings, exit codes and masking are those of 2.0.1. The report uses
 `schema_version` 5.3. More findings of `secrets` and `aisec` name their last line.
@@ -20,6 +22,9 @@ A required check can use the Action. Pin it to a full commit. README, part "only
 
 You do nothing, unless you want the option.
 
+- Earlier versions let Semgrep ask semgrep.dev for a newer Semgrep version at the start of a scan, also with `--no-registry`. PRAETOR gave Semgrep no code and no file name in that call. Now the check is off in every call.
+- When the Semgrep version probe fails, the report names the last line of the error, so a permission fault on the settings folder is visible.
+
 With `--new-since` and `--fail-on`, the exit code is the first matching row:
 
 | Exit | Meaning |
@@ -35,3 +40,5 @@ are not opened. The caller chooses the base. A file that is read only in part do
 Text behind that limit is not seen.
 
 `README.md` and `references/LIMITS.md` say more.
+
+Walkthroughs: [docs/WALKTHROUGHS.md](../docs/WALKTHROUGHS.md).

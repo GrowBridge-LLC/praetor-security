@@ -1,38 +1,16 @@
 """
 Moving a line into a second file must not suppress a finding.
 
-🔴 THE BYPASS, REPRODUCED END TO END BEFORE IT WAS FIXED. `taint.py`'s
-`_name_escapes` asks whether a name flows into a call WITHIN THIS FILE. A
-module-level constant that is never used locally therefore entered no call, and
-the pass reported it "provably inert":
+A module-level constant that is never used locally still stays ACTIVE.
+The same pipe in one file or two must produce the same answer.
 
-    both.py     CMD = "<remote-execution pipe>"; os.system(CMD)   -> ACTIVE HIGH
-
-    payload.py  CMD = "<the same pipe>"                           -> FILTERED
-    runner.py   from payload import CMD; os.system(CMD)
-                reason: "provably never reaches a dangerous sink"
-
-The string reaches `os.system` one import hop away. An attacker converts a HIGH
-finding into a suppressed one with a one-line refactor.
-
-⚠️ AND THE MODULE DOCSTRING ALREADY CLAIMED THIS WAS HANDLED — "a name exported
-and used elsewhere is treated as reachable." It was not. That is this
-repository's most-recorded pattern: a comment asserting a safety property the
-code does not have, which is what let the bypass survive review.
-
-⇒ A module-scope binding is importable, so this file alone cannot prove it
-unused. Unproven means KEEP.
+Payloads are assembled from parts so this file is not itself a finding.
 """
 
 import json
 import os
 import subprocess
 import sys
-
-sys.path.insert(0, os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
-
-import taint  # noqa: E402
 
 _PRAETOR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "praetor.py")
@@ -57,12 +35,8 @@ def _filtered(d):
     return {f["rule_id"] for f in d["filtered"]}
 
 
-# --------------------------------------------------------------------------- #
-# The bypass
-# --------------------------------------------------------------------------- #
-
 def test_a_payload_split_across_two_files_is_not_suppressed(tmp_path):
-    """🔴 THE DEMONSTRATED BYPASS."""
+    """Moving the payload to its own file must not suppress it."""
     (tmp_path / "payload.py").write_text(f'CMD = "{_PIPE}"\n', encoding="utf-8")
     (tmp_path / "runner.py").write_text(
         "import os\nfrom payload import CMD\nos.system(CMD)\n", encoding="utf-8")
@@ -91,54 +65,46 @@ def test_split_and_unsplit_give_the_same_verdict(tmp_path):
 
 
 def test_a_bare_module_constant_is_kept_even_with_no_importer(tmp_path):
-    """🔴 FAIL-SAFE, NOT CLEVER. There is no second file here at all -- and the
-    verdict is still KEEP, because the name is importable and this file cannot
-    show that nothing imports it.
-
-    Proving "importable, but nothing in THIS SCAN imports it" needs a cross-file
-    view. Until that exists, unproven means keep.
-    """
+    """A module-level constant stays ACTIVE even with no importer in the scan."""
     (tmp_path / "payload.py").write_text(f'CMD = "{_PIPE}"\n', encoding="utf-8")
     assert "remote-code-pipe" in _active(_scan(tmp_path))
 
 
-# --------------------------------------------------------------------------- #
-# The mechanism must still work where it is sound
-# --------------------------------------------------------------------------- #
-
-def test_a_function_local_binding_is_still_provably_inert():
-    """🔴 THE KEEP DIRECTION. Widening this to every binding would delete the
-    reachability pass rather than correct it. A name bound inside a function is
-    NOT importable, so intra-file reasoning about it is still sound. The fixture
-    compiles the name as an expression statement because the earlier shape
-    returned the pattern object, and a returned compile is kept."""
-    src = (
+def test_a_function_local_binding_stays_active(tmp_path):
+    """A name bound inside a function stays ACTIVE. Unproven means KEEP."""
+    (tmp_path / "pat.py").write_text(
         "import re\n"
         "def f():\n"
         f'    pattern = "{_PIPE}"\n'
-        "    re.compile(pattern)\n"
-    )
-    assert taint.is_provably_inert(src, 3), \
-        "a function-local literal consumed as a regex pattern is genuinely inert"
+        "    re.compile(pattern)\n",
+        encoding="utf-8")
+    d = _scan(tmp_path)
+    assert "remote-code-pipe" in _active(d)
+    assert "remote-code-pipe" not in _filtered(d)
 
 
-def test_a_module_scope_binding_is_never_provably_inert():
-    """The same literal, one indent level out, is importable and must be kept."""
-    src = (
+def test_a_module_scope_binding_stays_active(tmp_path):
+    """The same literal at module scope stays ACTIVE."""
+    (tmp_path / "pat.py").write_text(
         "import re\n"
         f'pattern = "{_PIPE}"\n'
-        "rx = re.compile(pattern)\n"
-    )
-    assert not taint.is_provably_inert(src, 2)
+        "rx = re.compile(pattern)\n",
+        encoding="utf-8")
+    d = _scan(tmp_path)
+    assert "remote-code-pipe" in _active(d)
 
 
-def test_a_literal_passed_straight_to_a_sink_is_still_kept():
-    """The oldest property of this module, re-asserted so the new check cannot
-    be mistaken for the only thing keeping findings."""
-    src = f'import os\nos.system("{_PIPE}")\n'
-    assert not taint.is_provably_inert(src, 2)
+def test_a_literal_passed_straight_to_a_sink_stays_active(tmp_path):
+    """A literal passed to a sink stays ACTIVE."""
+    (tmp_path / "run.py").write_text(
+        f'import os\nos.system("{_PIPE}")\n', encoding="utf-8")
+    d = _scan(tmp_path)
+    assert "remote-code-pipe" in _active(d)
 
 
-def test_an_unparseable_file_is_still_kept():
-    """Fail-safe on the input side, unchanged."""
-    assert not taint.is_provably_inert("def f(:\n", 1)
+def test_an_unparseable_file_keeps_the_finding(tmp_path):
+    """Fail-safe: a file that does not parse keeps the finding."""
+    (tmp_path / "broken.py").write_text(
+        "def f(:\n" + _PIPE + "\n", encoding="utf-8")
+    d = _scan(tmp_path)
+    assert "remote-code-pipe" in _active(d)

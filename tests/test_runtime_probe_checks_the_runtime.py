@@ -57,6 +57,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 
 import pytest
 
@@ -361,24 +362,43 @@ def test_wsl_without_semgrep_installed_is_not_available(monkeypatch):
 # A finding's path must point INTO the scanned tree, whatever runtime found it
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.parametrize("mode,raw,expected", [
+_PATH_CASES = [
     # WSL reports under the /mnt translation of the target...
     ("wsl", "/mnt/c/projects/P/.github/workflows/ci.yml", ".github/workflows/ci.yml"),
     # ...Docker under the mount point...
     ("docker", "/src/scripts/app.py", "scripts/app.py"),
-    # ...native under the host path.
-    ("native", "C:\\projects\\P\\scripts\\app.py", "scripts/app.py"),
-])
+]
+if os.name == "nt":
+    # native under the host path.
+    _PATH_CASES.append(
+        ("native", "C:\\projects\\P\\scripts\\app.py", "scripts/app.py"))
+else:
+    _PATH_CASES.append(
+        ("native", "/home/projects/P/scripts/app.py", "scripts/app.py"))
+    if sys.platform.startswith("linux"):
+        # A backslash is part of a Linux file name and must stay.
+        _PATH_CASES.append((
+            "native",
+            "/home/projects/P/scripts/app\\name.py",
+            "scripts/app\\name.py",
+        ))
+
+
+@pytest.mark.parametrize("mode,raw,expected", _PATH_CASES)
 def test_finding_paths_are_relative_to_the_scanned_tree(mode, raw, expected):
     """MEASURED: every WSL finding came back as
     `../../mnt/c/projects/PRAETOR/.github/workflows/invariants.yml`.
 
-    `f.file` is the key inline-ignore suppression, lexical context, taint
-    reachability and the baseline classifier all use to REOPEN the file. A path
+    `f.file` is the key inline-ignore suppression
+    and the baseline classifier all use to REOPEN the file. A path
     resolving to nothing degrades each of them, and because "cannot open ⇒ keep
     the finding" is the fail-safe direction, the breakage hides as noise.
     """
-    root = engine_sast._report_root(mode, "C:\\projects\\P")
+    if mode == "native" and os.name != "nt":
+        target = "/home/projects/P"
+    else:
+        target = "C:\\projects\\P"
+    root = engine_sast._report_root(mode, target)
     got = engine_sast._relative_to_report_root(raw, root)
     assert got == expected, (
         f"{mode}: path {raw!r} mapped to {got!r}, expected {expected!r} -- a finding "
@@ -435,7 +455,7 @@ def test_a_wsl_finding_reaches_the_report_with_a_usable_path(monkeypatch, tmp_pa
     got = res["findings"][0].file
     assert got == ".github/workflows/ci.yml", (
         f"a WSL finding reached the report as {got!r}. Every later pass -- inline "
-        "ignore markers, lexical context, taint reachability, the baseline "
+        "ignore markers, the baseline "
         "classifier -- reopens the file by this path."
     )
     assert not got.startswith("..") and "/mnt/" not in got, (

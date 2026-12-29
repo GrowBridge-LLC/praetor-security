@@ -1982,8 +1982,11 @@ def test_filename_metadata_uses_selected_runtime_without_target(mode, monkeypatc
     assert calls[0][-2:] == ["scan", "--dump-engine-path"]
     assert calls[1][-2:] == ["/trusted/semgrep-core", "-dump_extensions"]
     if mode == "docker":
-        assert all(command[:6] == ["docker", "run", "--rm", "--network", "none",
-                                  engine_sast._SEMGREP_DOCKER_IMAGE] for command in calls)
+        assert all(command[:10] == [
+            "docker", "run", "--rm", "--network", "none",
+            "-e", "SEMGREP_SEND_METRICS=off",
+            "-e", "SEMGREP_ENABLE_VERSION_CHECK=0",
+            engine_sast._SEMGREP_DOCKER_IMAGE] for command in calls)
         assert all("-v" not in command for command in calls)
     elif mode == "wsl":
         assert all(command[:3] == prefix[:-1] for command in calls)

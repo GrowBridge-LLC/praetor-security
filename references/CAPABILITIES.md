@@ -19,9 +19,9 @@ is given where the number could drift.
 ## 0. The two rules that constrain everything else
 
 **1. PRAETOR never executes, imports, installs or builds the code it scans.**
-This has been false once — the SCA path let `pip` resolve a target's
-requirements, which builds source distributions and runs `setup.py` from an
-attacker-controlled tree. The fix is `--disable-pip`, and
+This has been false twice: pip-audit resolving the requirements of a target,
+and `python -m praetor .` inside a target, which ran the target's `core.py`.
+The fix for the first case is `--disable-pip`, and
 `tests/test_invariant_never_executes_target.py` asserts it *behaviourally*, by
 capturing the argv PRAETOR would hand to the subprocess.
 
@@ -44,14 +44,17 @@ capability reads `present` or `none`; an engine that could not run reports
   token and fine-grained PAT, Slack token and webhook, Stripe secret key, OpenAI,
   Anthropic, Twilio auth token, SendGrid, npm token, JWT.
   Re-derive: `python -c "import sys;sys.path.insert(0,'scripts');import engine_secrets as s;print(len(s.PROVIDERS))"`
-- **Connection strings** with embedded passwords across 14 schemes.
+- **Connection strings** with embedded passwords. The schemes are the ones
+  named in `CONNSTR` in `scripts/engine_secrets.py`.
 - **Generic keyword-and-entropy detection** for anything no provider rule covers,
   in two branches: a quoted value, and an unquoted one that must look like a
   credential (16+ characters of credential alphabet, no whitespace).
 - **Base64 unwrapping** that asks the *provider table itself* rather than a
   hand-written marker list, so a provider added tomorrow is covered in wrapped
   form on the same commit. One decode level.
-- **Placeholder rejection** before a finding is created, and a **confidence
+- **Placeholder filtering** that shows a provider token or connection string
+  as FILTERED when its whole value is a known placeholder, and drops generic
+  and entropy matches that hold a placeholder word, and a **confidence
   downgrade** for test/example paths — never a suppression.
 - **Central redaction at the `Finding` boundary**, before the snippet and the
   fingerprint are used. `LIMITS.md` says what a report can still show.
@@ -61,17 +64,19 @@ at 4000 characters and the coverage note says which of the two ran.
 
 ### ✅ `aisec` — the agent attack surface
 
-**29 rules across six families.** Re-derive with
-`grep -oE 'rule_id="[a-z0-9-]+"' scripts/engine_aisec.py | sort -u`.
+Detection rules sit in six families. Coverage notes (`mcp-manifest-unparsed`,
+`aisec-decode-budget-exceeded`, `aisec-long-line-skip`,
+`aisec-stale-flag-allowlist`) are separate. Re-derive the detection ids from
+`scripts/engine_aisec.py`.
 
 | Family | Rules | What it catches |
 |---|---|---|
 | **Prompt injection** | 6 | instruction-override phrasing (9 languages), role/authority hijack, system-role forgery, agent-directed imperatives, new-instruction framing |
-| **Hidden content** | 5 | zero-width and invisible Unicode, Unicode-Tags ASCII smuggling (U+E0000–E007F), bidirectional Trojan Source controls, raw ANSI/CSI terminal escapes, instruction-bearing HTML comments, mixed-script homoglyph domains |
+| **Hidden content** | 7 | zero-width and invisible Unicode, Unicode-Tags ASCII smuggling (U+E0000–E007F), bidirectional Trojan Source controls, raw ANSI/CSI terminal escapes, instruction-bearing HTML comments, mixed-script homoglyph domains, a Python source encoding that can hide code |
 | **Exfiltration** | 7 | remote-execution pipes, PowerShell download-and-exec, environment dumps, DNS exfiltration, base64 exfiltration, sensitive-file reads, markdown-image beacons |
 | **Dangerous hooks** | 4 | agent hooks that auto-run (Claude Code, Cursor, Windsurf, Cline/Roo, Codeium, Gemini), git hooks (24 names), npm lifecycle scripts, network-executing git hooks |
 | **Safety bypass** | 3 | text telling an agent to turn off its guardrails, approve without review, or raise its own privileges; dangerous permission flags |
-| **MCP** | 2 | servers that auto-start from an unpinned source, credentials handed to a server — across 5 manifest names *and* any file whose content declares `mcpServers` |
+| **MCP** | 3 | servers that auto-start, servers that auto-start from a remote source, credentials handed to a server — across 5 manifest names *and* any file whose content declares `mcpServers` |
 | **Encoded payloads** | — | base64, hex and URL-encoded payloads decoded **one level** and rescanned against the tables above |
 
 **Vendor-neutral by design.** A hostile `.cursorrules` is the same attack as a
@@ -94,7 +99,8 @@ exit 0. Scope disagreement between PRAETOR and Semgrep is now itself a finding.
 
 ### ✅ `sca` — known-vulnerable dependencies
 
-`osv-scanner` preferred (a purely static lockfile read), falling back to
+`osv-scanner` preferred (it reads lockfiles, then sends package names and
+versions to the OSV API), falling back to
 `pip-audit --disable-pip --no-deps` and `npm audit` with the registry pinned on
 the command line, so a target-controlled npm config file cannot redirect the
 audit request to an attacker host. Each backend still sends the package names
@@ -105,8 +111,9 @@ and the upgrade path.
 
 ### ✅ `model` — serialized models and pickles
 
-**15 file extensions**: `.pt` `.pth` `.ckpt` `.pkl` `.pickle` `.npy` `.npz` `.h5`
-`.hdf5` `.keras` `.bin` `.joblib` `.dill` and zip-wrapped containers.
+**15 file extensions** in `core.MODEL_EXTS`: `.pkl` `.pickle` `.pt` `.pth`
+`.ckpt` `.bin` `.joblib` `.dill` `.npy` `.npz` `.h5` `.hdf5` `.keras` `.model`
+`.safetensors`. Zip-wrapped containers use the same admission path.
 
 Disassembles the pickle opcode stream with `pickletools.genops()` and never calls
 `pickle.load`. Reports **dangerous globals** — `os.system`, `subprocess.*`,
@@ -125,16 +132,16 @@ one line from a bundled rule and a registry rule merges and records both.
 
 ### ✅ False-positive filtering that is auditable
 Filtered findings move to a separate bucket **carrying a written reason**. Nothing
-is deleted. Four suppression passes, each narrowly scoped:
+is deleted. By default no comment filters a finding. Three suppression passes
+stay, each narrowly scoped:
 
 | Pass | Suppresses | Cannot touch |
 |---|---|---|
-| lexical context | a **behaviour** in a comment or docstring | instructions, hidden content, secrets |
-| reachability | a string that provably never reaches a sink *in that file* | secrets, model findings |
-| injection exemplar | a **quoted** injection specimen inside text that tells the reader to treat it as data | anything unquoted or unframed |
-| prohibition | a safety-bypass phrase **governed by an adjacent prohibition** in the author's own prose | live code, trailing prohibitions, any ungoverned occurrence on the line |
+| inline ignore | a finding whose flagged line carries `praetor:ignore`, `nosec` or `nosemgrep`, and only when the user sets `--honor-inline-ignores` | a default scan |
+| heuristics | integrity hashes in real lockfiles and minified or generated assets; LOW-confidence AI-security phrasing of MEDIUM or less in documentation; low-confidence low-entropy secret-named assignments | a HIGH finding, even when its confidence is LOW |
+| reviewed flag allowlist | a `dangerous-permission-flag` finding on a reviewed exact line | any other rule |
 
-Every one of these fails **safe**: unproven means KEEP.
+Unproven means KEEP. The heuristics are reviewed exceptions.
 
 ### ✅ Attack chains
 Findings that COMPOSE, reported as a separate add-only section. Each states its
@@ -156,33 +163,41 @@ and production evidence split from test/example evidence.
 Engine status first, then the capability profile, the chains, the ranked
 findings, the filtered bucket with reasons, the coverage notes, and the limits.
 
-### ✅ JSON, `schema_version` 4.2
-Versioned and additive. The version history is in `README.md`; the rule is that a
-MINOR bump only adds keys.
+### ✅ JSON, `schema_version` 5.4
+Versioned and additive. The version history is in `references/SCHEMA.md`;
+the rule is that a MINOR bump only adds keys.
 
 **For anything consuming PRAETOR programmatically — a dashboard, a CI gate, a
 triage store — these are the fields that matter:**
 
 | Field | Use it for |
 |---|---|
-| `fingerprint` | **cross-scan identity.** Survives the finding moving within its file. Key trend views and "new since last scan" on this. |
+| `fingerprint` | **cross-scan identity.** Survives the finding moving within its file. A gate that must fail only on new findings uses `--new-since`, not the fingerprint alone. |
 | `dedup_key` | within-scan identity. Includes the line, deliberately. Do **not** use it across scans. |
 | `meta.engines[name].status` | whether an engine actually ran. Only `ok` means its zero means something. |
-| `meta.scope.*` | what the walker refused: skipped dirs, oversize, binary, unstattable, excluded-by-pattern. |
+| `meta.scope.*` | what the walker refused: skipped dirs, oversize, binary, unstattable, excluded-by-pattern. `not_read_in_full` holds the count of selected files that were not read in full, and the first 20 of those names. |
 | `chains` / `capability_profile` | the two interpretation sections. Always present; empty is not "safe". |
 | exit code | `0` no findings at/above the gate · `1` findings · `2` usage error · `3` **the scan was not measured enough to pass** |
 
 🔴 A consumer that reads only the exit code cannot tell "clean" from "half the
 engines never ran". Read `meta.engines`.
 
-### 🔨 SARIF output
-The interchange format GitHub code scanning, Azure DevOps and most enterprise
-tooling consume. PRAETOR's `fingerprint` already matches SARIF's
-`partialFingerprints` concept, which is the hard part.
+### ✅ SARIF output
+`--format sarif` writes SARIF 2.1.0. `--out` writes `praetor-report.sarif`.
+The GitHub Action returns that path. Findings carry `partialFingerprints`.
 
-### 🔨 Scan provenance in `meta`
-Target repository, commit SHA, scan duration, and per-engine timings — so a
-dashboard can show a trend line against commits rather than against wall-clock.
+### ✅ Scan provenance in `meta`
+`meta.provenance` holds repository, commit, and branch when they are known,
+plus `provenance_source` (`caller`, `target-git-files`, or `none`).
+`meta.duration_seconds` is the whole-scan duration. Per-engine timings are
+not in the report.
+
+### ✅ Fail only on new findings
+`--new-since DIR` marks each active finding `new`, `known`, or
+`known-file-changed`. With `--fail-on`, exit 1 is only for a new finding.
+`praetor --only-new-script` prints the path of `ci/only-new.sh`. The Action
+input `only-new` runs that script. Exit 0 means no new finding. It does not
+mean safe.
 
 ---
 
@@ -193,7 +208,7 @@ dashboard can show a trend line against commits rather than against wall-clock.
 | GitHub Action (`action.yml`, composite) | ✅ |
 | pre-commit hook (`.pre-commit-hooks.yaml`) | ✅ |
 | Publish workflow (`publish.yml`, OIDC trusted publishing, no stored token) | ✅ |
-| **PyPI release** | ✅ `praetor-security` 1.1.0 published via OIDC trusted publishing |
+| **PyPI release** | ✅ `praetor-security` published via OIDC trusted publishing |
 | Editor/IDE integration | 🔬 |
 
 ---
@@ -215,13 +230,12 @@ dashboard can show a trend line against commits rather than against wall-clock.
 
 ## 6. Committed direction
 
-### 🔨 Cross-file analysis — "spatial awareness"
-Today every built-in engine is per-file, and reachability is per-file too. An
-attacker who spreads a payload across a long call chain — a string assembled in
-fragments, a dangerous call reached through three layers of indirection — is
-invisible to a per-file view. This is the largest single capability gap and is
-being designed against real technique research, staged so each stage is
-shippable.
+### ✅ Cross-file analysis — first stage
+`scripts/crossfile.py` reports `crossfile-payload-reaches-sink` when a
+module-level literal string in one Python file is passed to a sink in another.
+The pass is add-only. It does not see a payload passed as a function parameter,
+a string assembled from fragments, a relative import, or a language other than
+Python. Those later stages are not built.
 
 ### 🔨 Self-authored rule packs
 Semgrep's registry packs are proprietary-licensed since December 2024 and cannot
@@ -242,7 +256,7 @@ subsumes several regex-level heuristics and does not depend on wording at all.
 | Claim | Command |
 |---|---|
 | 17 provider patterns | `python -c "import sys;sys.path.insert(0,'scripts');import engine_secrets as s;print(len(s.PROVIDERS))"` |
-| 29 aisec rules | `grep -oE 'rule_id="[a-z0-9-]+"' scripts/engine_aisec.py \| sort -u \| wc -l` |
+| aisec detection rule ids | read the rule tables and `rule_id=` strings in `scripts/engine_aisec.py` |
 | 15 bundled Semgrep rules | `grep -c '  - id:' rules/semgrep-praetor.yaml` |
 | 24 git hook names | `python -c "import sys;sys.path.insert(0,'scripts');import core;print(len(core.GIT_HOOK_NAMES))"` |
 | test count, gate state | `bash tests/precommit.sh; echo $?` |

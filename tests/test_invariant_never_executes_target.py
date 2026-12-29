@@ -551,8 +551,8 @@ def _sys_executable():
 def test_running_as_a_module_does_not_import_the_targets_code(tmp_path):
     """🔴 THE INVARIANT, BROKEN THROUGH `python -m praetor`.
 
-    PRAETOR installs as FIFTEEN FLAT TOP-LEVEL MODULES -- `core`, `interpret`,
-    `taint`, every `engine_*`. `python -m <name>` puts the working directory
+    PRAETOR installs as FOURTEEN FLAT TOP-LEVEL MODULES -- `core`, `interpret`,
+    every `engine_*`. `python -m <name>` puts the working directory
     first on `sys.path`. So:
 
         cd <a repository you were asked to vet>

@@ -1,9 +1,8 @@
 """
 PRAETOR cross-file analysis -- seeing a payload that no single file reveals.
 
-Every other built-in engine is per-file, and the reachability check is per-file
-too. An attacker who splits a payload across a call chain is invisible to that
-view:
+Every other built-in engine is per-file. An attacker who splits a payload
+across a call chain is invisible to that view:
 
     payload.py   CMD = "<a remote-execution pipe>"     # looks like a constant
     runner.py    from payload import CMD               # looks like an import
@@ -75,12 +74,10 @@ from __future__ import annotations
 import ast
 import os
 
-from core import Finding, Severity, Confidence
+from core import Finding, Severity, Confidence, ast_line_map, has_lone_cr, report_path
 
-#: Calls whose arguments become behaviour rather than data. Kept deliberately
-#: separate from `taint._SINK_NAMES`: that set answers "could this be inert?" and
-#: is tuned to fail toward KEEP, while this one answers "is this dangerous?" and
-#: is tuned to fail toward SILENCE. Merging them would make one of the two wrong.
+#: Calls whose arguments become behaviour rather than data. This set answers
+#: "is this dangerous?" and is tuned to fail toward SILENCE.
 _SINKS = {
     "system", "popen", "spawn", "spawnl", "spawnv", "execv", "execve", "execl",
     "run", "call", "check_call", "check_output", "Popen",
@@ -135,7 +132,7 @@ class _ModuleFacts:
     def __init__(self, module, path):
         self.module = module
         self.path = path
-        #: name -> (lineno, str value) for module-level string constants
+        #: name -> (split_lines lineno, str value) for module-level string constants
         self.constants: dict = {}
         #: local name -> (origin module, original name)   [from X import Y as Z]
         self.imports: dict = {}
@@ -180,8 +177,10 @@ def _module_name(relpath: str) -> str:
     -- it ignores `sys.path` roots and namespace packages -- and it is the right
     trade here: the alternative consults the import system, which executes code.
     """
-    p = relpath.replace("\\", "/")
-    if p.endswith(".py"):
+    p = report_path(relpath)
+    if p.endswith(".pyw"):
+        p = p[:-4]
+    elif p.endswith(".py"):
         p = p[:-3]
     if p.endswith("/__init__"):
         p = p[: -len("/__init__")]
@@ -200,7 +199,15 @@ def _call_name(node: ast.Call) -> str:
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
-def _walk_once(tree, counts: dict, facts) -> None:
+def _our_line(line_map, ast_lineno):
+    if line_map is None:
+        return ast_lineno
+    if 1 <= ast_lineno <= len(line_map):
+        return line_map[ast_lineno - 1]
+    return ast_lineno
+
+
+def _walk_once(tree, counts: dict, facts, line_map) -> None:
     """ONE traversal that counts bindings AND collects sink calls.
 
     ⚠️ ONE WALK, NOT TWO, AND THIS ONE WAS MEASURED. Counting bindings in its own
@@ -284,10 +291,12 @@ def _walk_once(tree, counts: dict, facts) -> None:
             if called in _SINKS:
                 for arg in list(node.args) + [k.value for k in node.keywords]:
                     if isinstance(arg, ast.Name):
-                        facts.sink_args.append((node.lineno, called, arg.id))
+                        facts.sink_args.append(
+                            (_our_line(line_map, node.lineno), called, arg.id))
                     elif isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name):
                         facts.sink_attrs.append(
-                            (node.lineno, called, arg.value.id, arg.attr))
+                            (_our_line(line_map, node.lineno), called,
+                             arg.value.id, arg.attr))
 
 
 
@@ -301,7 +310,8 @@ def extract_facts(relpath: str, source: str):
         return None
 
     facts = _ModuleFacts(_module_name(relpath), relpath)
-    _walk_once(tree, facts.binding_counts, facts)
+    line_map = ast_line_map(source) if has_lone_cr(source) else None
+    _walk_once(tree, facts.binding_counts, facts, line_map)
 
     for node in tree.body:  # module level only -- see the module docstring
         # ⚠️ `Assign` AND `AnnAssign`. `CMD: str = "..."` is an AnnAssign, which
@@ -319,7 +329,8 @@ def extract_facts(relpath: str, source: str):
                 if len(text) <= MAX_CONSTANT_LEN:
                     for target in target_nodes:
                         if isinstance(target, ast.Name):
-                            facts.constants[target.id] = (node.lineno, text)
+                            facts.constants[target.id] = (
+                                _our_line(line_map, node.lineno), text)
             continue
 
         if isinstance(node, ast.ImportFrom):
@@ -360,7 +371,7 @@ def analyse(files, read_text, payload_predicate):
 
     for sf in considered:
         rel = getattr(sf, "relpath", None) or getattr(sf, "file", "")
-        if not rel.endswith(".py"):
+        if not (rel.endswith(".py") or rel.endswith(".pyw")):
             continue
         try:
             source = read_text(getattr(sf, "abspath", rel)) or ""

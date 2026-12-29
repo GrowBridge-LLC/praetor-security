@@ -137,10 +137,13 @@ def test_osv_receives_excludes_before_scanning_the_target(tmp_path, monkeypatch)
     argv = calls[0]
     values = [argv[i + 1] for i, arg in enumerate(argv[:-1])
               if arg == "--experimental-exclude"]
-    assert values == [r"r:.*\.codex[\\/]" + nested_checkout + r".*"], (
+    assert values[0] == r"r:.*\.codex[\\/]" + nested_checkout + r".*", (
         "F34: OSV must receive PRAETOR's exclusion as a runtime regex before its "
         f"recursive walk; argv={argv!r}"
     )
+    assert r"r:[\\/]\.git([\\/]|$)" in values
+    assert r"r:[\\/]\.hg([\\/]|$)" in values
+    assert r"r:[\\/]\.svn([\\/]|$)" in values
 
 
 def test_osv_exclude_translation_preserves_exact_file_patterns():
@@ -160,9 +163,54 @@ def test_osv_without_excludes_keeps_its_unconstrained_scan(tmp_path, monkeypatch
 
     assert res["status"] == "ok", f"fixture did not reach the OSV success path: {res}"
     assert len(calls) == 1, f"expected one OSV invocation, got {calls!r}"
-    assert "--experimental-exclude" not in calls[0], (
-        f"an absent --exclude must leave OSV unrestricted; argv={calls[0]!r}"
+    values = [calls[0][i + 1] for i, arg in enumerate(calls[0][:-1])
+              if arg == "--experimental-exclude"]
+    assert values == [
+        r"r:[\\/]\.git([\\/]|$)",
+        r"r:[\\/]\.hg([\\/]|$)",
+        r"r:[\\/]\.svn([\\/]|$)",
+    ], (
+        f"without --exclude OSV still skips the VCS folders; argv={calls[0]!r}"
     )
+
+
+def _osv_on_path():
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = os.path.join(folder, "osv-scanner")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+@pytest.mark.skipif(_osv_on_path() is None, reason="osv-scanner is not in PATH")
+def test_real_osv_skips_only_the_vcs_folders(tmp_path, monkeypatch):
+    """Guard: real osv-scanner reads .github, .gitlab and my.gitrepo and skips .git."""
+    tree = tmp_path / "tree"
+    kept = (".github", ".gitlab", "my.gitrepo", "sub/.hgx")
+    dropped = (".git", ".hg", ".svn", "sub/.git")
+    for folder in kept + dropped:
+        (tree / folder).mkdir(parents=True)
+        (tree / folder / "requirements.txt").write_text("# empty\n", encoding="utf-8")
+    real = core.run_tool
+    seen = []
+
+    def spy(cmd, **kwargs):
+        done = real(cmd, **kwargs)
+        seen.append(done)
+        return done
+
+    monkeypatch.setattr(core, "run_tool", spy)
+    res = engine_sca.run(str(tree), backend="osv")
+    assert len(seen) == 1, seen
+    lines = set(core.split_lines(seen[0].stderr or ""))
+    for folder in kept:
+        path = os.path.join(str(tree), *folder.split("/"), "requirements.txt")
+        assert engine_sca._osv_zero_package_line(path) in lines, seen[0].stderr
+    for folder in dropped:
+        path = os.path.join(str(tree), *folder.split("/"), "requirements.txt")
+        assert path not in (seen[0].stderr or ""), seen[0].stderr
+    assert res["status"] == core.ENGINE_NOT_APPLICABLE, res
+    assert res["unread"] == [], res
 
 
 # --------------------------------------------------------------------------- #

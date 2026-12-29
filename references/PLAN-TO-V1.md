@@ -1,5 +1,9 @@
 # PRAETOR — the plan to finished
 
+This file is a historical record of the way to v1.
+The current roadmap is `references/ROADMAP.md`.
+Do not treat the plan below as the current plan.
+
 Every item is sized, ordered, and says what "done" means as something you can
 run. Written after two research passes that measured the competitive position
 rather than assuming it.

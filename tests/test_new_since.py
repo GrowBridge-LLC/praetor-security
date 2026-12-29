@@ -318,8 +318,8 @@ def test_reason_d_scope_floor(tmp_path, monkeypatch, capsys):
     base, head = _pair(tmp_path)
     real = praetor._scan_tree
 
-    def wrapped(target, args, engines, identities=False):
-        scan = real(target, args, engines, identities=identities)
+    def wrapped(target, args, engines, identities=False, **kwargs):
+        scan = real(target, args, engines, identities=identities, **kwargs)
         if os.path.abspath(target) == os.path.abspath(head):
             scan.scope_stats["skipped_code_files"] = 3
             scan.scope_stats["kept_code_files"] = 0
@@ -349,8 +349,8 @@ def test_reason_f_nothing_measured(tmp_path, monkeypatch, capsys):
     base, head = _pair(tmp_path)
     real = praetor._scan_tree
 
-    def wrapped(target, args, engines, identities=False):
-        scan = real(target, args, engines, identities=identities)
+    def wrapped(target, args, engines, identities=False, **kwargs):
+        scan = real(target, args, engines, identities=identities, **kwargs)
         for name in list(scan.engine_meta):
             scan.engine_meta[name] = {
                 "status": "not-applicable", "detail": "held out"}
@@ -498,7 +498,11 @@ def test_one_old_and_one_new_unreadable_names_only_the_new(
     err = capsys.readouterr().err
     assert rc == 3
     assert "UnicodeDecodeError newbad.py" in err
-    assert "oldbad.py" not in err
+    other = "\n".join(
+        line for line in err.splitlines() if "NOT READ IN FULL" not in line)
+    assert "oldbad.py" not in other
+    assert "NOT READ IN FULL" in err
+    assert "oldbad.py" in err
 
 
 def test_only_a_new_unreadable_keeps_the_detail_text(tmp_path, capsys):
@@ -534,9 +538,14 @@ def test_old_and_new_unreadable_count_is_the_new_files_only(tmp_path, capsys):
     assert blind
     assert all("1 new or changed file(s) were not read by this engine" in line
                for line in blind)
-    assert "olda.py" not in err
-    assert "oldb.py" not in err
+    other = "\n".join(
+        line for line in err.splitlines() if "NOT READ IN FULL" not in line)
+    assert "olda.py" not in other
+    assert "oldb.py" not in other
     assert "newbad.py" in err
+    assert "NOT READ IN FULL" in err
+    assert "olda.py" in err
+    assert "oldb.py" in err
 
 
 def test_new_finding_and_new_unreadable_exit_1_and_name_both(tmp_path):
@@ -663,6 +672,21 @@ def test_hostile_name_cannot_forge_a_line_in_not_scanned(tmp_path):
     _no_hash(proc)
 
 
+def test_changed_line_says_a_comment_or_marker_still_counts_as_new(tmp_path):
+    """Guard: a finding that is new because its line changed names that rule."""
+    base, head = _pair(tmp_path)
+    _write(base, "keys.py", 'KEY = "' + _KEY_A + '"\n')
+    _write(head, "keys.py", 'KEY = "' + _KEY_A + '"  # praetor:ignore\n')
+    proc = _run(head, "--new-since", base)
+    assert proc.returncode == 0, proc.stderr
+    assert "NEW (1)" in proc.stdout
+    assert (
+        "A changed line counts as new, also when only a comment or a marker was added."
+        in proc.stdout
+    )
+    _no_hash(proc)
+
+
 def test_equal_findings_line(tmp_path):
     """Guard: a third equal finding prints that 1 of 3 equal findings is new."""
     base, head = _pair(tmp_path)
@@ -776,8 +800,8 @@ def test_changed_unread_byte_exits_3_when_engine_is_not_blind(
     _write(head, "bad.py", bytes(changed))
     real = praetor._scan_tree
 
-    def wrapped(target, args, engines, identities=False):
-        scan = real(target, args, engines, identities=identities)
+    def wrapped(target, args, engines, identities=False, **kwargs):
+        scan = real(target, args, engines, identities=identities, **kwargs)
         for name in list(scan.engine_meta):
             scan.engine_meta[name] = {"status": "ok", "detail": "held"}
         scan.meta["engines"] = scan.engine_meta
@@ -801,8 +825,8 @@ def test_same_unread_bytes_at_a_path_the_base_could_read_exit_3(
     base, head = _pair(tmp_path)
     real = praetor._scan_tree
 
-    def wrapped(target, args, engines, identities=False):
-        scan = real(target, args, engines, identities=identities)
+    def wrapped(target, args, engines, identities=False, **kwargs):
+        scan = real(target, args, engines, identities=identities, **kwargs)
         if os.path.abspath(target) == os.path.abspath(head):
             path = os.path.join(head, "ok.py")
             scan.unreadable.append((path, "held"))
@@ -959,9 +983,9 @@ def test_duration_covers_every_scan(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(praetor.time, "monotonic", lambda: clock["t"])
     real = praetor._scan_tree
 
-    def wrapped(target, args, engines, identities=False):
+    def wrapped(target, args, engines, identities=False, **kwargs):
         clock["t"] += 7.0
-        scan = real(target, args, engines, identities=identities)
+        scan = real(target, args, engines, identities=identities, **kwargs)
         clock["t"] += 7.0
         return scan
 
@@ -1737,4 +1761,62 @@ def test_old_file_without_permission_exits_3(tmp_path):
         os.chmod(held_head, 0o644)
     assert proc.returncode == 3
     assert "held.py" in proc.stderr
+
+
+def test_encoding_finding_is_new_when_the_file_changes(tmp_path):
+    """Guard: the encoding finding holds the hash of the whole file."""
+    base = str(tmp_path / "base")
+    head = str(tmp_path / "head")
+    os.makedirs(base)
+    os.makedirs(head)
+    cookie = "# coding: utf-7\n"
+    _write(base, "old.py", cookie + "x = 1\n")
+    hidden = "+" + "ACI-"
+    _write(head, "old.py", cookie + "s = \"" + hidden + "\"\n")
+    proc = _run(head, "--new-since", base, "--fail-on", "HIGH",
+                "--format", "json", engines="aisec")
+    doc = _json(proc)
+    found = [f for f in doc.get("findings") or []
+             if f.get("rule_id") == "python-source-encoding-hides-code"]
+    assert found, doc
+    assert found[0]["baseline_state"] == "new", doc
+    assert proc.returncode == 1, (proc.returncode, proc.stderr, doc)
+
+
+def test_encoding_finding_stays_known_when_the_file_is_equal(tmp_path):
+    """Control: the same file in both folders stays known."""
+    base = str(tmp_path / "base")
+    head = str(tmp_path / "head")
+    os.makedirs(base)
+    os.makedirs(head)
+    body = "# coding: utf-7\nx = 1\n"
+    _write(base, "old.py", body)
+    _write(head, "old.py", body)
+    proc = _run(head, "--new-since", base, "--fail-on", "HIGH",
+                "--format", "json", engines="aisec")
+    doc = _json(proc)
+    found = [f for f in doc.get("findings") or []
+             if f.get("rule_id") == "python-source-encoding-hides-code"]
+    assert found, doc
+    assert found[0]["baseline_state"] == "known", doc
+    assert proc.returncode == 0, (proc.returncode, proc.stderr, doc)
+
+
+def test_encoding_finding_with_another_path_is_new_as_other_rules(tmp_path):
+    """The same bytes under another path are new, as other rules do."""
+    base = str(tmp_path / "base")
+    head = str(tmp_path / "head")
+    os.makedirs(base)
+    os.makedirs(head)
+    body = "# coding: utf-7\nx = 1\n"
+    _write(base, "old.py", body)
+    _write(head, "moved.py", body)
+    proc = _run(head, "--new-since", base, "--fail-on", "HIGH",
+                "--format", "json", engines="aisec")
+    doc = _json(proc)
+    found = [f for f in doc.get("findings") or []
+             if f.get("rule_id") == "python-source-encoding-hides-code"]
+    assert found, doc
+    assert found[0]["baseline_state"] == "new", doc
+    assert proc.returncode == 1, (proc.returncode, proc.stderr, doc)
 

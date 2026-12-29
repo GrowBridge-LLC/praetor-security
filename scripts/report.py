@@ -41,8 +41,7 @@ from core import (Severity, engine_blind_spots, ENGINE_OK, ENGINE_NOT_APPLICABLE
 #: 🔴 Bump on ANY change to the set of possible `status` words, same precedent
 #: as the 2.0 rule_id rename and the 3.0 unavailable/not-applicable split — a
 #: consumer doing exhaustive status matching breaks silently otherwise. 4.0
-#: adds `partial-parse` (core.ENGINE_PARTIAL_PARSE); see README.md's
-#: "schema_version 4.0" section.
+#: adds `partial-parse` (core.ENGINE_PARTIAL_PARSE); see references/SCHEMA.md.
 #: 4.1 adds the top-level `chains` array (attack-chain correlation, see
 #: scripts/chains.py). MINOR, not major, and the distinction is the point: it is
 #: purely additive, no existing key changed meaning, and a consumer reading only
@@ -74,7 +73,9 @@ from core import (Severity, engine_blind_spots, ENGINE_OK, ENGINE_NOT_APPLICABLE
 #: 5.3 adds `Finding.baseline_state` and `meta.compare`. Additive; a 5.2
 #: consumer ignores both. Without --new-since the first is "" and the second
 #: is null.
-SCHEMA_VERSION = "5.3"
+#: 5.4 adds `meta.scope.not_read_in_full` (`count`, `files`). Additive; a 5.3
+#: consumer ignores it. Always present, also when the count is 0.
+SCHEMA_VERSION = "5.4"
 
 _SEV_ORDER = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO]
 
@@ -159,6 +160,18 @@ def printable(entry: str) -> str:
     return shown.replace("\n", "\n              | ")
 
 
+def named(paths, limit=20, count=None):
+    """Join file names the way stderr names them, with the same limit and remainder."""
+    items = [str(p) for p in list(paths)]
+    shown = items[:limit]
+    total = len(items) if count is None else count
+    extra = total - len(shown)
+    text = ", ".join(shown)
+    if extra > 0:
+        text += f" and {extra} more"
+    return text
+
+
 @dataclass
 class Comparison:
     """One compare of a target against its bases. Built once per run."""
@@ -177,6 +190,8 @@ class Comparison:
     new_unexamined: list = None
     old_unexamined: list = None
     new_partial: list = None
+    line_changed_new: bool = False
+    packages_no_longer_checked: list = None
 
 
 def _gap_shown(engine, path, kind):
@@ -285,6 +300,9 @@ def _compare_findings_block(result, meta, comparison):
     else:
         for idx, f in enumerate(new, 1):
             out.extend(_full_finding_lines(idx, f, extras.get(id(f))))
+        if comparison.line_changed_new:
+            out.append(
+                "A changed line counts as new, also when only a comment or a marker was added.")
     out.append("")
     out.append(f"KNOWN, BUT THIS FILE CHANGED ({len(changed)})")
     if not changed:
@@ -314,6 +332,11 @@ def _compare_findings_block(result, meta, comparison):
     gone = int(comparison.gone or 0)
     out.append(
         f"GONE: {gone}  not in this state any more; this does not say that they are fixed")
+    leftover = list(comparison.packages_no_longer_checked or [])
+    if leftover:
+        out.append(
+            "These packages are no longer checked: "
+            + named(leftover, limit=5, count=len(leftover)) + ".")
     known_n = int(compare.get("known") or 0)
     line = (
         "Exit 0 with --new-since means: no new finding. It does not mean: safe. "
@@ -324,7 +347,19 @@ def _compare_findings_block(result, meta, comparison):
     return out
 
 
-def render_text(result: dict, meta: dict, redacted: bool = True, comparison=None) -> str:
+def _not_read_in_full_line(meta, unnamed_gap=False):
+    block = ((meta.get("scope") or {}).get("not_read_in_full") or {})
+    count = int(block.get("count") or 0)
+    line = "Not read in full: %d file(s)" % count
+    if count > 0:
+        line += ": " + named(block.get("files") or [], limit=3, count=count)
+    if unnamed_gap:
+        line += " and at least one gap without a file name"
+    return line
+
+
+def render_text(result: dict, meta: dict, redacted: bool = True, comparison=None,
+                unnamed_gap=False) -> str:
     active = result["active"]
     filtered = result["filtered"]
     summary = result["summary"]
@@ -347,6 +382,7 @@ def render_text(result: dict, meta: dict, redacted: bool = True, comparison=None
         out.append(f"Files (text): {_fc}  (secrets scanned {_sfc}, incl. vendored/build dirs)")
     else:
         out.append(f"Files (text): {_fc}")
+    out.append(_not_read_in_full_line(meta, unnamed_gap=unnamed_gap))
     _nfc = meta.get("nul_text_file_count")
     if _nfc:
         out.append(f"NUL-bearing text files: {_nfc} (retained for text scanning)")

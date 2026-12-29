@@ -117,6 +117,16 @@ _CONTRACT["5.3"] = {
     for name, values in _CONTRACT["5.2"].items()
 }
 
+# 5.4 adds `meta.scope.not_read_in_full`. 5.3 is published without that key,
+# and an entry of a published version does not change.
+_CONTRACT["5.4"] = {
+    name: (
+        set(values) | ({"not_read_in_full"} if name == "scope" else set())
+    )
+    if isinstance(values, set) else values
+    for name, values in _CONTRACT["5.3"].items()
+}
+
 _BUMP = (
     "\n\nThe report's keys no longer match what schema_version {v!r} promises.\n"
     "Per references/VERSIONING.md: keys added is a MINOR schema bump.\n"

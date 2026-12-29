@@ -120,9 +120,13 @@ def test_no_install_text_names_another_version():
     """README and SKILL state no version today. One that is added must be this one."""
     pin = re.compile(r"praetor-security(?:\[[^]]*\])?(?:[=~>]=|@v)(\d+\.\d+\.\d+)"
                      r"|(?i:\bcurrent (?:version|release)\W+(\d+\.\d+\.\d+))")
-    for name in ("README.md", "SKILL.md", "AGENTS.md", "action.yml", ".pre-commit-hooks.yaml",
-                 "references/ARCHITECTURE.md", "references/CAPABILITIES.md",
-                 "references/LIMITS.md", "references/VERSIONING.md"):
+    names = ["README.md", "SKILL.md", "AGENTS.md", "action.yml", ".pre-commit-hooks.yaml",
+             "references/ARCHITECTURE.md", "references/CAPABILITIES.md",
+             "references/LIMITS.md", "references/VERSIONING.md"]
+    for extra in ("docs/WALKTHROUGHS.md", "docs/INSTALL-WITH-AN-AGENT.md", "llms.txt"):
+        if (_ROOT / extra).is_file():
+            names.append(extra)
+    for name in names:
         for match in pin.finditer((_ROOT / name).read_text(encoding="utf-8")):
             assert (match[1] or match[2]) == praetor.VERSION, f"{name}: {match[0]}"
     action = (_ROOT / "action.yml").read_text(encoding="utf-8")
@@ -208,6 +212,7 @@ packs=packs
 for out; do [ "$out" != --no-registry ] || packs=offline; done
 report="$REPORT"
 case "$way-$packs" in *"$BROKEN"*) report="$BROKEN_REPORT" ;; esac
+case " $* " in *" --jobs "*) report="$WORKER_REPORT" ;; esac
 mkdir "$out"
 echo "$report" | sed "s|RULES|$used|" > "$out/praetor-report.json"
 exit "$RC"
@@ -222,6 +227,7 @@ exit "$RC"
     ("error", False), ("error with exit 0", False),
     ("unavailable", False), ("no finding", False), ("rules of another install", False),
     ("script of another install", False),
+    ("worker secrets error", False), ("worker no finding", False),
     ("broken: packs", False), ("broken: system", False), ("broken: folder", False)])
 def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good):
     """`error` passed here once: the check refused only the word `unavailable`."""
@@ -251,12 +257,19 @@ def test_a_wheel_without_the_bundled_rules_is_not_published(tmp_path, case, good
     found = [{"rule_id": "praetor-py-eval-exec"}] if case != "no finding" and status == "ok" else []
     report = json.dumps({"meta": {"engines": {"sast": {
         "status": status, "detail": "configs=['RULES/semgrep-praetor.yaml']"}}}, "findings": found})
+    worker_secrets = "error" if case == "worker secrets error" else "ok"
+    worker_found = [] if case == "worker no finding" else [
+        {"engine": "aisec", "rule_id": "aisec-fixture"}]
+    worker_report = json.dumps({"meta": {"engines": {
+        "secrets": {"status": worker_secrets}, "aisec": {"status": "ok"}}},
+        "findings": worker_found})
     done = _publish_step(
         "Verify the bundled ruleset", _ROOT, RUNNER_TEMP=str(tmp_path), WHEEL_RULES=str(rules),
         WHEEL_CI=str(ci),
         PATH=f"{fake}{os.pathsep}{os.environ['PATH']}", REAL_PYTHON=sys.executable,
         SYSTEM_PYTHON=str(fake / "system-python"), RC="3" if case == "error" else "0",
-        REPORT=report, BROKEN_REPORT=report.replace('"ok"', '"error"'),
+        REPORT=report, WORKER_REPORT=worker_report,
+        BROKEN_REPORT=report.replace('"ok"', '"error"'),
         BROKEN=case.partition("broken: ")[2] or "none",
         OTHER_RULES="/usr/share" if case == "rules of another install" else "",
         OTHER_SCRIPT="/usr/share" if case == "script of another install" else "")
@@ -299,6 +312,47 @@ def test_the_schema_version_is_major_minor():
     """`schema_version` is MAJOR.MINOR by policy -- it describes a contract, and
     a contract has no patch level."""
     assert re.match(r"^\d+\.\d+$", report.SCHEMA_VERSION), report.SCHEMA_VERSION
+
+
+def test_capabilities_and_schema_docs_name_the_code_schema_version():
+    """A document that names another schema number describes another report."""
+    schema = report.SCHEMA_VERSION
+    for relpath in ("references/CAPABILITIES.md", "references/SCHEMA.md"):
+        path = _ROOT / relpath
+        assert path.is_file(), f"{relpath} is named here but missing from the tree"
+        text = path.read_text(encoding="utf-8")
+        assert schema in text, (
+            f"{relpath} does not name schema_version {schema}, which the code reports")
+        found = re.findall(r"schema_version[`\s]*\*?\*?(\d+\.\d+)", text)
+        assert found, f"{relpath} no longer states schema_version in a numbered form"
+        assert schema in found, (
+            f"{relpath} names {found}, the code reports {schema}")
+
+
+_FOUR_ENGINES_DOCS = (
+    "README.md", "SKILL.md", "AGENTS.md", "action.yml", ".pre-commit-hooks.yaml",
+    "CONTRIBUTING.md", "references/ARCHITECTURE.md", "references/CAPABILITIES.md",
+    "references/PRD.md", "references/ROADMAP.md", "references/ROADMAP-V1.md",
+    "references/PLAN-TO-V1.md", "references/SCHEMA.md", "references/VERSIONING.md",
+    "references/INTEROP-claude-security.md", "references/LIMITS.md",
+)
+
+
+def test_named_documents_do_not_say_four_engines():
+    """This tree has five engines: sast, secrets, sca, aisec, model."""
+    phrase = re.compile(r"four engines", re.I)
+    for relpath in _FOUR_ENGINES_DOCS:
+        path = _ROOT / relpath
+        assert path.is_file(), f"{relpath} is named here but missing from the tree"
+        text = path.read_text(encoding="utf-8")
+        assert not phrase.search(text), f"{relpath} still says four engines"
+
+
+def test_the_skill_description_is_at_most_1024_characters():
+    skill = yaml.safe_load((_ROOT / "SKILL.md").read_text(encoding="utf-8").split("---", 2)[1])
+    description = skill["description"]
+    assert isinstance(description, str) and description.strip()
+    assert len(description) <= 1024, len(description)
 
 
 def test_the_changelog_has_a_section_for_this_version():

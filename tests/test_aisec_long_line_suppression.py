@@ -93,13 +93,23 @@ def test_inline_ignore_on_a_long_line_leaves_the_finding_active(tmp_path):
     short_dir.mkdir()
     long_dir.mkdir()
     short = "# " + _PIPE + "  # " + _MARK + "\n"
-    d_short = _scan(short_dir, "short.py", short)
+    (short_dir / "short.py").write_text(short, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, _PRAETOR, str(short_dir), "--engines", "aisec",
+         "--no-registry", "--honor-inline-ignores", "--format", "json", "--quiet"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    d_short = json.loads(proc.stdout)
     assert _filtered(d_short, _PIPE_RULE), d_short
     assert not _active(d_short, _PIPE_RULE)
 
     long_line = "# " + _PIPE + " " + ("x" * 7000) + "  # " + _MARK
     assert len(long_line) > engine_aisec._LINE_CAP
-    d_long = _scan(long_dir, "long.py", long_line + "\n")
+    (long_dir / "long.py").write_text(long_line + "\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, _PRAETOR, str(long_dir), "--engines", "aisec",
+         "--no-registry", "--honor-inline-ignores", "--format", "json", "--quiet"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    d_long = json.loads(proc.stdout)
     assert _active(d_long, _PIPE_RULE), d_long
     assert not _filtered(d_long, _PIPE_RULE)
 
@@ -139,18 +149,17 @@ def test_inline_ignore_on_a_long_secrets_line_leaves_the_finding_active(tmp_path
     assert not _filtered(d_long, _AWS_RULE)
 
 
-def test_reachability_on_a_long_line_leaves_the_finding_active(tmp_path):
-    """A behavioural match that reachability would call inert on a short
-    line stays ACTIVE when that line is over the cap. Length is never a
-    reason to suppress, and the pass does not examine that line."""
+def test_an_unused_literal_on_a_short_or_long_line_stays_active(tmp_path):
+    """A behaviour string in live code stays ACTIVE on a short line and on a
+    line over the cap. Length is never a reason to suppress."""
     short_dir = tmp_path / "short_inert"
     long_dir = tmp_path / "long_inert"
     short_dir.mkdir()
     long_dir.mkdir()
     short = "import re\nre.compile(\"" + _PIPE + "\")\n"
     d_short = _scan(short_dir, "short_inert.py", short)
-    assert _filtered(d_short, _PIPE_RULE), d_short
-    assert not _active(d_short, _PIPE_RULE)
+    assert _active(d_short, _PIPE_RULE), d_short
+    assert not _filtered(d_short, _PIPE_RULE)
 
     long_line = "re.compile(\"" + _PIPE + " " + ("x" * 7000) + "\")"
     assert len(long_line) > engine_aisec._LINE_CAP
@@ -159,17 +168,17 @@ def test_reachability_on_a_long_line_leaves_the_finding_active(tmp_path):
     assert not _filtered(d_long, _PIPE_RULE)
 
 
-def test_lexical_context_on_a_long_line_leaves_the_finding_active(tmp_path):
-    """A behavioural match in a comment on a line over the cap is unproven,
-    so it stays ACTIVE. The same comment on a short line is still filtered."""
+def test_comment_on_a_short_or_long_line_stays_active(tmp_path):
+    """A behavioural match in a comment stays ACTIVE on a short line and on a
+    line over the cap."""
     short_dir = tmp_path / "short_comment"
     long_dir = tmp_path / "long_comment"
     short_dir.mkdir()
     long_dir.mkdir()
     short = "# " + _PIPE + "\n"
     d_short = _scan(short_dir, "short_comment.py", short)
-    assert _filtered(d_short, _PIPE_RULE), d_short
-    assert not _active(d_short, _PIPE_RULE)
+    assert _active(d_short, _PIPE_RULE), d_short
+    assert not _filtered(d_short, _PIPE_RULE)
 
     long_line = "# " + _PIPE + " " + ("x" * 7000)
     assert len(long_line) > engine_aisec._LINE_CAP

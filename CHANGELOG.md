@@ -10,7 +10,54 @@ Because PRAETOR is a security scanner, entries say what a change means for
 **detection** — a bug here is not a broken feature, it is a scanner reporting
 "nothing found" while something is there.
 
+## 2.2.0 — faster scans, and findings that were missed before ([release notes](references/RELEASE-NOTES-2.2.0.md))
+
+A MINOR release, because it adds the option `--jobs N` and a report key (`schema_version` 5.4). Findings that were missed before are reported now, so a gate can newly fail.
+
+The speed part changes no finding. Worker processes for `secrets` and
+`aisec` (0, the default, is automatic; 1 is one process); with any value
+but 1 Semgrep runs beside secrets and aisec; with `--new-since` a file
+that is equal in both folders is scanned one time by secrets and aisec.
+Measured on one Linux machine with 4 cores: a whole scan with sast,
+secrets, aisec and model took between 38 and 60 percent less time in
+six measurements. The reports of both ways were equal.
+
+Each worker needs about 40 MB more memory. A worker that stops makes its
+engine `error`. The exit code is then 3, unless `--allow-degraded` is
+given.
+
+**What it means for detection**
+
+- A Python file whose coding line names an encoding other than the accepted spellings now gets the finding `python-source-encoding-hides-code`. The accepted spellings are `utf-8`, `utf8`, `utf-8-sig`, `ascii`, `us-ascii`, `latin-1`, `latin1`, `iso-8859-1`, `utf-8-unix`, `utf-8-dos`, `utf-8-mac`, `iso-latin-1`, `iso-latin-1-unix`, `latin-1-unix` and `iso-8859-1-unix`. PRAETOR compares them in lower case and treats `_` as `-`. Other spellings of the same encodings, for example `latin`, `cp819`, `646` or `utf`, give a false alarm. HIGH when Python can run other text than a reader sees; MEDIUM for one-byte encodings that keep ASCII. Two-byte encodings such as gbk are HIGH. The coding line is read on the first three lines, with a lone carriage return as a line end. With `--new-since`, a changed file makes this finding new. With `--honor-inline-ignores`, no ignore marker of that file filters a finding. A gate can newly fail.
+- A `.py` file whose `#!` line does not name Python or PyPy is run by another program. With `--honor-inline-ignores`, no ignore marker of that file filters a finding. A `.py` file is also treated so when the `#!` line names Python with another word than these: one `-` and then only the letters `b`, `B`, `d`, `E`, `i`, `I`, `O`, `q`, `s`, `S`, `u` and `v`. A gate can newly fail. A Python file that somebody starts with a shell by hand (`sh tool.py`) is still read as Python.
+- `.pyw` files are read as Python. A gate can newly fail.
+- A file without read permission: PRAETOR names it as not read, and a scan with `--fail-on` exits 3.
+- One text in a hook file no longer hides the next command. A gate can newly fail.
+- In a file with a line end that our line count does not know (a lone carriage return that is not the last character, U+2028, U+2029, U+0085), with `--honor-inline-ignores` no ignore marker of that file filters a finding. In a file with a lone carriage return the line number of a cross-file finding changes. A gate can newly fail.
+- No comment filters a finding any more. Some tools run the comments of a Python file as commands. A gate can newly fail. Look at the finding, or use `--honor-inline-ignores` with a marker.
+- Reachability, docstring, quotation and prohibition no longer filter a finding. A scanned file writes its own words, and no list of bad forms is complete. More findings can be active, and a gate can newly fail. Secrets were never filtered by them. Heuristics stay.
+- A git hook with network or opaque execution in a documentation folder is no longer filtered. A gate can newly fail.
+- Settings files and ignore files of the scanned project have no effect on osv-scanner. A manifest that osv-scanner can read and did not read is named, and the scan exits 3. With `--new-since`, an old equal manifest that was not read in the base either does not block. A failed look-up, for example with no network, is an engine error and exits 3. Manifests in `vendor`, `build`, `node_modules` and other folders count too. A gate can newly fail.
+- Model files in all folders except `.git`, `.hg` and `.svn` are scanned. With `--new-since`, the walk also enters `.hg` and `.svn`. A folder that cannot be listed gives exit 3. A file with stray NUL bytes is read without them too. A shell script is one such file. A gate can newly fail.
+- Secrets and aisec read a file with zero bytes in full a second time without those bytes, also when the file looks like UTF-16. A gate can newly fail.
+- On Linux a backslash in a file name stays in the report name. A gate can newly fail.
+- only-new prints the version and the path of the praetor that it uses. It takes the first `praetor` on PATH. `PRAETOR_EXPECT_VERSION` must match that version. The report says when packages are no longer checked (`meta.compare.packages_no_longer_checked`). A gate can newly fail.
+- `meta.scope.not_read_in_full` (count and up to 20 names), a line
+  "Not read in full" in the text report, and with `--new-since` a line on
+  stderr "praetor: NOT READ IN FULL". The exit code does not change through it.
+- When the Semgrep version probe fails, the home folder in the error line is
+  written as "~".
+- osv-scanner reads the lockfile names of version 2.7.1, including `uv.lock` and `*requirements*.txt`. Files it does not read are named. A tree with only those files is no longer called empty.
+- osv-scanner skips the folders `.git`, `.hg` and `.svn`. It still reads `.github`, `.gitlab` and a folder such as `my.gitrepo`.
+- only-new prints a tree line `named, not checked` one time before its last line.
+- only-new treats `PRAETOR_EXPECT_VERSION` that is set but empty as a usage error and exits 2.
+- A model file that cannot be opened is named as not read. `core.read_bytes` lets that error go up.
+- For provider tokens and connection strings, PRAETOR filters only a whole value that is a known placeholder or has the shape of a reference to a variable, and shows it as FILTERED. The forms are `$NAME`, `%NAME%`, `{NAME}`, `${NAME}`, `$(NAME)`, `%(NAME)s`, `#{NAME}`, `{{NAME}}`, `${{NAME}}` and `<%=NAME%>`. A real password that has one of these shapes is a FILTERED row and does not fail a gate. When such a value stands inside base64 text, the report shows no finding and no row. A gate can newly fail.
+- PRAETOR decodes JSON escapes in agent hooks, npm lifecycle scripts, the MCP key and permission flags in JSON files, and judges the `args` of a hook together with its command. A gate can newly fail.
+
 ## 2.1.0 — fail only on new findings ([release notes](references/RELEASE-NOTES-2.1.0.md))
+
+2.1.0 was not published. Its changes come with 2.2.0.
 
 A MINOR release. `--new-since` is a new option. Without it, no finding is new
 and none is gone.
@@ -41,6 +88,9 @@ such as `12-15` for them.
   block. stderr names it. Text behind the limit is not seen.
 - With `--new-since`, the walk reads every folder except `.git`. The package engine still skips its own folders, such as `node_modules`, `vendor`, `dist` and `build`, and `references/LIMITS.md` has the list. PRAETOR does
   not start git. The caller makes the older folders.
+- Earlier versions let Semgrep ask semgrep.dev for a newer Semgrep version at
+  the start of a scan, also with `--no-registry`. PRAETOR gave Semgrep no code
+  and no file name in that call. Now the check is off in every call.
 
 **What a consumer sees**
 
@@ -81,6 +131,12 @@ such as `12-15` for them.
   Action runs that script on a pull request or merge group against the tip of
   the default branch.
 - README, part "only-new", has the detail.
+
+**Documents**
+
+Walkthroughs, an install prompt for an AI coding agent, `llms.txt`, pictures
+of reports, a current roadmap, and a schema page. No scanner behaviour
+changes with them.
 
 ## 2.0.1 — small corrections ([release notes](references/RELEASE-NOTES-2.0.1.md))
 
@@ -1250,7 +1306,7 @@ listing dimensions in a fixed order.
 ### Added — `schema_version` 4.1
 
 Two additive top-level JSON keys, `chains` and `capability_profile`. MINOR: a
-4.0 consumer keeps working and ignores them. See README's schema-version table.
+4.0 consumer keeps working and ignores them. See `references/SCHEMA.md`.
 
 ### Added — `_scan_mcp` Rust port + its differential-testing infrastructure (no detection change)
 
@@ -1380,8 +1436,8 @@ string — never a softer exit code, never a softer mark.
 ⚠️ **`SCHEMA_VERSION` is now `4.0`.** Adding a new possible `status` word is
 the same class of breaking change as the 3.0 `unavailable`/`not-applicable`
 split — a consumer doing exhaustive status matching must add `partial-parse`
-to whatever it treats as a blind spot. See README's `schema_version 4.0`
-section.
+to whatever it treats as a blind spot. See `references/SCHEMA.md`,
+`schema_version 4.0`.
 
 ### Fixed — a real finding next to a blind engine gave no stderr trace of the blind engine
 
@@ -2460,7 +2516,7 @@ target can trigger makes the scanner an oracle for the attacker.
   hook detection vendor-neutral: `claude-hook-autorun` → `agent-hook-autorun` and
   `claude-hook-autorun-dangerous` → `agent-hook-autorun-dangerous`. Anything
   keying on those strings — `--fail-on` filters, JSON consumers, dashboards —
-  needs updating. See the README's `schema_version 2.0` section.
+  needs updating. See `references/SCHEMA.md`, `schema_version 2.0`.
 
 ## 1.0.0
 

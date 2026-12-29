@@ -285,7 +285,7 @@ rejected:
    already the anomaly; a real PyTorch/scikit-learn/joblib artifact has zero
    legitimate call sites for it. This mirrors this repo's own settled
    reasoning for secrets and reachability (`CLAUDE.md`'s suppression
-   section): *"A mechanism's safety is almost never a property of the
+   section; reachability removed in 2.2.0): *"A mechanism's safety is almost never a property of the
    mechanism. It is a scope decision made next to it."* Here the scope
    decision is: for model files specifically, reference IS the signal,
    the same way disclosure IS the signal for a hardcoded secret regardless
@@ -602,9 +602,8 @@ shape exactly (never a silent truncation, per this repo's own memory of the
 
 All four are `category="COVERAGE"`, matching the existing convention exactly
 so `interpret.py` and `report.py` need no new special-casing to route them —
-they already treat `COVERAGE` findings as informational, non-suppressible-
-by-lexctx (see `praetor.py`'s `_apply_lexical_context`/`_apply_reachability`,
-both of which explicitly skip `category == "COVERAGE"` findings).
+they already treat `COVERAGE` findings as informational and do not
+filter them (`_apply_reachability` was removed in 2.2.0).
 
 ---
 
@@ -699,9 +698,7 @@ shape this repo's packaging code already had to fix once for rules.
 
 A pickle byte stream sitting on disk containing `os.system` opcodes cannot
 execute anything on its own — the invariant this whole repo rests on means
-PRAETOR itself will never call `pickle.load()` on it, and a static `.pkl`
-file is inert data by the same logic `CLAUDE.md`'s suppression section
-already applies to a comment ("a comment cannot execute anything"). So
+PRAETOR itself will never call `pickle.load()` on it. So
 committing one would not, strictly, violate PRAETOR's own execution
 invariant. That is not the same question as whether it is good practice for
 a **public security-tool repository** to host a byte-for-byte working RCE
@@ -788,10 +785,10 @@ the design itself.
   fall into the generic `(file, line, cwe-or-rule_id)` dedup basis — I did
   not trace whether a model file's `line` number (an opcode's `pos` — a
   **byte offset** into the pickle stream, not a source line) interacting
-  with that basis, or with `_apply_inline_ignores`'/`_apply_lexical_context`'s
+  with that basis, or with `_apply_inline_ignores`'s
   assumption that `f.line` indexes into `core.split_lines(read_text(...))`,
-  produces a sensible or even safe result. `_apply_inline_ignores` and
-  `_apply_lexical_context` both call `read_text` on the finding's file to
+  produces a sensible or even safe result. `_apply_inline_ignores`
+  calls `read_text` on the finding's file to
   resolve `f.line` against `\n`-split source — calling `core.read_text` on
   binary pickle/ZIP bytes would likely raise (per `core.read_text`'s own
   documented "raises on an invalid start byte, and that is the safe
@@ -799,9 +796,8 @@ the design itself.
   UTF-8-decodable-as-garbage and resolve `f.line` against nonsense. **This
   needs an explicit decision before implementation**: either give model
   findings a `line` value that deliberately means "byte offset, not source
-  line" and exempt `engine="model"` findings from `_apply_inline_ignores`/
-  `_apply_lexical_context`/`_apply_reachability` the same explicit way
-  `secrets` is already exempted from lexctx/reachability (with the same
+  line" and exempt `engine="model"` findings from `_apply_inline_ignores`
+  (`_apply_reachability` removed in 2.2.0; with the same
   kind of stated, tested reason — "a byte offset in a binary stream is not
   a source line a human can annotate with `# nosec`"), or map opcode
   position to something else entirely. I could not find precedent in the
