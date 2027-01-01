@@ -304,20 +304,33 @@ KNOWN_EXAMPLES = {
 # Only a WHOLE value counts. A real password can hold `<`, `%` or a word such
 # as "dummy", so a part of a value never makes it a placeholder.
 # NAME starts with a letter or `_`. PATH may hold `-` only after the first dot.
+# A part after the first dot may be one to three digits. The first part never.
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
-_PATH = _NAME + r"(?:\.[A-Za-z_][A-Za-z0-9_\-]*)*"
+_PATH_PART = r"(?:[A-Za-z_][A-Za-z0-9_\-]*|[0-9]{1,3})"
+_PATH = _NAME + r"(?:\." + _PATH_PART + r")*"
+#: Inside `$(...)` and `{{...}}` the first name may hold `-`.
+_NAME_DASH = r"[A-Za-z_][A-Za-z0-9_\-]*"
+_PATH_DASH = _NAME_DASH + r"(?:\." + _PATH_PART + r")*"
 #: The quoted name of a lookup. It may hold `.` and `-`.
 _QUOTED_NAME = r"(?:'[A-Za-z_][A-Za-z0-9_.\-]*'|\"[A-Za-z_][A-Za-z0-9_.\-]*\")"
 #: PATH, then an optional lookup of one name. A second argument is a default, so it does not match.
 _PATH_LOOKUP = (_PATH + r"(?:\[" + _QUOTED_NAME + r"\]|\(" + _QUOTED_NAME + r"\))?")
+_PATH_DASH_LOOKUP = (_PATH_DASH + r"(?:\[" + _QUOTED_NAME + r"\]|\(" + _QUOTED_NAME + r"\))?")
 _DIGITS12 = r"[0-9]{1,2}"
 _REF_STARTS = "$%{<#"
 
+#: Words that make a `$` name a placeholder. The extra names count only there.
 _PLACEHOLDER_WORDS = frozenset((
     "your", "my", "the", "a", "password", "passwd", "pass", "pwd", "secret", "token",
     "key", "api", "access", "user", "username", "db", "database", "here", "change",
     "changeme", "me", "this", "placeholder", "redacted", "dummy", "example", "sample",
     "insert", "replace", "fill", "in", "todo", "notreal", "fake", "xxx",
+    "mysql", "postgres", "redis", "mongo", "pw",
+))
+#: Words of a whole-value placeholder. The extra `$` names stay out, so they
+#: do not filter more values than before.
+_WORD_VALUE_WORDS = _PLACEHOLDER_WORDS - frozenset((
+    "mysql", "postgres", "redis", "mongo", "pw",
 ))
 #: At least one of these must stand in a placeholder of words.
 _PLACEHOLDER_MARKS = frozenset((
@@ -331,13 +344,13 @@ _WORD = "(?:" + "|".join(sorted(_PLACEHOLDER_WORDS, key=len, reverse=True)) + ")
 _REFERENCE = re.compile(
     r"\$\{\{ *" + _PATH + r" *\}\}"
     r"|\$\{(?:" + _PATH_LOOKUP + r"|" + _DIGITS12 + r")\}"
-    r"|\$\(" + _PATH_LOOKUP + r"\)"
+    r"|\$\(" + _PATH_DASH_LOOKUP + r"\)"
     r"|\$(?:[A-Z_][A-Z0-9_]*|(?i:" + _WORD + r"(?:_?" + _WORD + r"){0,5})|[0-9])"
     r"(?![A-Za-z0-9_])(?:\[" + _QUOTED_NAME + r"\]|\(" + _QUOTED_NAME + r"\))?"
     r"|%\(" + _PATH_LOOKUP + r"\)s"
     r"|%" + _NAME + r"%"
     r"|%[sd]"
-    r"|\{\{ *\.?" + _PATH_LOOKUP + r" *\}\}"
+    r"|\{\{ *(?:\.?" + _PATH_DASH_LOOKUP + r"|" + _DIGITS12 + r") *\}\}"
     r"|\{(?:" + _PATH_LOOKUP + r"|" + _DIGITS12 + r")\}"
     r"|#\{" + _PATH_LOOKUP + r"\}"
     r"|<%= *" + _PATH_LOOKUP + r" *%>",
@@ -347,7 +360,7 @@ _ANGLE_WORDS = re.compile(r"<[A-Za-z _\-]{1,40}>")
 _LETTER = re.compile(r"[A-Za-z]")
 
 _WORDS_BY_START: dict = {}
-for _word in sorted(_PLACEHOLDER_WORDS):
+for _word in sorted(_WORD_VALUE_WORDS):
     _WORDS_BY_START.setdefault(_word[0], []).append(_word)
 _WORD_TEXT = re.compile(r"[A-Za-z_\- ]+")
 _TOKEN_WORD_TEXT = re.compile(r"[A-Za-z_\-]+")
@@ -437,7 +450,7 @@ def _is_token_body(body: str) -> bool:
     if not _TOKEN_WORD_TEXT.fullmatch(body):
         return False
     words = re.split(r"[_\-]", body.lower())
-    return (all(w in _PLACEHOLDER_WORDS for w in words)
+    return (all(w in _WORD_VALUE_WORDS for w in words)
             and any(w in _PLACEHOLDER_MARKS for w in words))
 
 

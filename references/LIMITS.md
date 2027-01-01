@@ -35,6 +35,7 @@ finding as a lead to verify, and every clean result as an incomplete negative.
 - **A symbolic link to a file is not read.** Links are not followed and not named. A link that names a script whose real file has an unlisted suffix is not seen.
 - **Model files.** Without `--new-since`, the model walk skips `.git`, `.hg` and `.svn` and scans model files in every other folder. With `--new-since`, it skips only `.git`. A model file that cannot be opened is named as not read, and a scan with `--fail-on` exits 3.
 - **A shell can join a word over two lines, and the hook rule reads line by line.**
+- **A script below `.claude/` that prints only a part of a hook text can give a false HIGH.** When a double quote follows later, PRAETOR reads the text up to it as the command.
 - **Files above the size cap** (default 3 MB) are skipped; large minified bundles
   or data files may hide issues.
 - **External tools inside the target are not used.** Semgrep, osv-scanner,
@@ -178,11 +179,15 @@ already hold. These limits still apply.
   connection strings, PRAETOR filters only a whole value that is a known
   placeholder or has the shape of a reference to a variable, and shows it as
   FILTERED. The limit holds for every form, not only for `$` and capital
-  letters. The forms are `$NAME`, `%NAME%`, `{NAME}`, `${NAME}`, `$(NAME)`,
-  `%(NAME)s`, `#{NAME}`, `{{NAME}}`, `${{NAME}}` and `<%=NAME%>`. A real
+  letters. The main forms are `$NAME`, `%NAME%`, `{NAME}`, `${NAME}`, `$(NAME)`,
+  `%(NAME)s`, `#{NAME}`, `{{NAME}}`, `${{NAME}}` and `<%=NAME%>`. `$NAME` counts
+  only in capitals or as placeholder words. Also `%s`, `%d`, `$1`, `{0}`, a
+  lookup such as `${env["X"]}` and several references after each other.
+  `$(...)` and `{{...}}` can hold `-` in the first name. A part after a dot can be one to three digits. `{{0}}` is a form too. A real
   password that has one of these shapes is a FILTERED row and does not fail
   a gate. Read these rows. When such a value stands inside base64
-  text, the report shows no finding and no row.
+  text, the report shows no finding and no row. A quoted base64 text can still
+  give a LOW `high-entropy-string` finding.
 
 ### sast (Semgrep)
 - **Coverage equals the active ruleset.** The bundled rules plus the default
@@ -237,6 +242,9 @@ already hold. These limits still apply.
 - Severity for advisories lacking both a label and a CVSS vector defaults to
   MEDIUM - a reasonable placeholder, not a judgment of true impact. (pip-audit's
   default output carries no severity, so its findings default to MEDIUM.)
+  A malware record (`MAL-`) is the exception and is CRITICAL, also from pip-audit.
+- The `MAL-` records decide what counts as malware. A malicious package without
+  such a record is not found as malware.
 - **osv-scanner skips only `.git`, `.hg` and `.svn`.** Manifests in `vendor`,
   `build`, `node_modules`, `.github` and other folders count. Settings files and ignore
   files of the scanned project have no effect on osv-scanner. pip-audit and npm

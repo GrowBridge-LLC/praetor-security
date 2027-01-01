@@ -10,6 +10,18 @@ Because PRAETOR is a security scanner, entries say what a change means for
 **detection** — a bug here is not a broken feature, it is a scanner reporting
 "nothing found" while something is there.
 
+## 2.2.1 — known malware is CRITICAL ([release notes](references/RELEASE-NOTES-2.2.1.md))
+
+A PATCH release. Missed findings and false alarms are repaired. No option and no report key is new. `schema_version` stays 5.4. A gate can newly fail, because a package with a malware record is CRITICAL now. Before, it was MEDIUM, and `--fail-on HIGH` passed it.
+
+**What it means for detection**
+
+- A dependency with an ID or alias that starts with `MAL-` is CRITICAL. The record comes from osv-scanner and pip-audit. The finding has a new title and a new fix. With `--new-since`, such a finding can count as new one time. A gate can newly fail.
+- A hook or npm command without a closing quote behind an escaped key, or with an escape that is cut at the end, is found. A gate can newly fail.
+- A shell script below `.claude/` with an unclosed `"command"` text no longer gives a false HIGH when no double quote follows it.
+- Usual placeholders in connection strings are FILTERED again: `$(db-password)`, `{{db-password}}`, `{{0}}`, `$mysql_password`, `$pw`, `${module.db.0.password}`. A real password that has one of these shapes is a FILTERED row and does not fail a gate.
+- An advisory whose ID is not text gives exit 3 with `--fail-on`, when no finding reaches that level. The finding stays in the report.
+
 ## 2.2.0 — faster scans, and findings that were missed before ([release notes](references/RELEASE-NOTES-2.2.0.md))
 
 A MINOR release, because it adds the option `--jobs N` and a report key (`schema_version` 5.4). Findings that were missed before are reported now, so a gate can newly fail.

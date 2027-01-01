@@ -139,7 +139,7 @@ def _with_version(body):
     inject = (
         "import sys as _praetor_sys\n"
         "if _praetor_sys.argv[1:] == ['--version']:\n"
-        "    print('praetor 2.2.0')\n"
+        "    print('praetor 2.2.1')\n"
         "    raise SystemExit(0)\n"
     )
     if lines and lines[0].startswith("#!"):
@@ -2189,7 +2189,7 @@ def test_only_new_prints_the_praetor_version_and_path(tmp_path):
     proc = _run(repo, main, head, _out(tmp_path), bindir)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     version, path = _version_line(proc)
-    assert version == "2.2.0"
+    assert version == "2.2.1"
     assert os.path.isabs(path)
     assert os.path.realpath(path) == path
     text = proc.stdout.decode("utf-8", "replace")
@@ -2203,10 +2203,10 @@ def test_only_new_right_expect_version_runs(tmp_path):
     _write(repo, "n.py", "y = 2\n")
     head = _commit(repo)
     proc = _run(repo, main, head, _out(tmp_path), _real_praetor(tmp_path),
-                extra_env={"PRAETOR_EXPECT_VERSION": "2.2.0"})
+                extra_env={"PRAETOR_EXPECT_VERSION": "2.2.1"})
     assert proc.returncode == 0, proc.stderr + proc.stdout
     version, _path = _version_line(proc)
-    assert version == "2.2.0"
+    assert version == "2.2.1"
 
 
 def test_only_new_wrong_expect_version_exits_2(tmp_path):
@@ -2220,7 +2220,7 @@ def test_only_new_wrong_expect_version_exits_2(tmp_path):
                 extra_env={"PRAETOR_EXPECT_VERSION": "9.9.9"})
     assert proc.returncode == 2, proc.stderr + proc.stdout
     blob = (proc.stdout + proc.stderr).decode("utf-8", "replace")
-    assert "2.2.0" in blob
+    assert "2.2.1" in blob
     assert "9.9.9" in blob
     assert not record.exists()
 
