@@ -117,6 +117,23 @@ jobs:
       - name: Install test dependencies and pinned Semgrep
         run: python -m pip install --upgrade pip pytest pyyaml 'semgrep==1.177.0'
 
+      # Some tests start a real osv-scanner and are skipped without it.
+      # A skip fails this job. The file is the official release file, and
+      # its SHA-256 is checked before it runs, so another file stops the job.
+      # Version and checksum change together.
+      - name: Install the pinned osv-scanner
+        env:
+          OSV_VERSION: '2.7.1'
+          OSV_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        run: |
+          bin="$RUNNER_TEMP/osv-scanner-bin"
+          mkdir -p "$bin"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 300 -o "$bin/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64"
+          echo "$OSV_SHA256  $bin/osv-scanner" | sha256sum --check --strict -
+          chmod +x "$bin/osv-scanner"
+          "$bin/osv-scanner" --version
+          echo "$bin" >> "$GITHUB_PATH"
+
       - name: Run invariant tests
         # 🔴 A SKIPPED TEST IS INDISTINGUISHABLE FROM A PASSING ONE.
         # tests/precommit.sh has always failed on any skip; CI did not, which is
