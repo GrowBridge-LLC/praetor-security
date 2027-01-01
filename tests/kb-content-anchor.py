@@ -8,7 +8,13 @@ import sys
 import unicodedata
 from pathlib import Path
 
-EXPECTED_UNRESOLVED = 28
+EXPECTED_UNRESOLVED = 27
+# 2026-12-26: RULES-skill-md-0006 became RESOLVED. Its quote still had the old
+# text about native Windows and now quotes the present line of SKILL.md. The
+# comparison of the unresolved set of HEAD with the working tree named exactly
+# this one record (28 -> 27), in the SAFE direction, with NOTHING newly
+# unresolved.
+#
 # 2026-09-04: RULES-readme-0046 became RESOLVED. Its quote was a prose summary
 # of a rule rename; README.md now presents that rename as a two-row table, so
 # the claim was re-quoted from the table row it actually cites. The same

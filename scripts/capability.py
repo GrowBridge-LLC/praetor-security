@@ -35,7 +35,7 @@ rationale.
 
 from __future__ import annotations
 
-from core import Severity
+from core import Severity, report_path
 
 
 #: ⚠️ DUPLICATED, KNOWINGLY, from engine_secrets._path_is_test_or_example.
@@ -61,7 +61,7 @@ def path_is_test_or_example(relpath: str) -> bool:
     count, under-matching would let fixture noise read as production evidence.
     Because nothing is ever suppressed on this answer, over-breadth is safe.
     """
-    low = (relpath or "").lower().replace("\\", "/")
+    low = report_path(relpath or "").lower()
     return any(seg in low for seg in _TEST_OR_EXAMPLE_SEGMENTS)
 
 # Each dimension: (key, question it answers, [predicate over a finding], note)

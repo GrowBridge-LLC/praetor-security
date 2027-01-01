@@ -1,5 +1,9 @@
 # PRAETOR — road to a genuine v1
 
+This file is a historical record of the way to v1.
+The current roadmap is `references/ROADMAP.md`.
+Do not treat the checklist below as the current plan.
+
 **Status of this document.** Version 1.1.0 is tagged and published on PyPI; this
 roadmap began when the untagged `1.0.0` designation was still aspirational.
 `CHANGELOG.md` preserves that historical state directly: *"Not a release — a

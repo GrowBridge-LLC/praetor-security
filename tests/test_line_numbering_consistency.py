@@ -151,14 +151,14 @@ def test_a_real_ignore_marker_on_the_flagged_line_still_suppresses():
 
 
 # --------------------------------------------------------------------------- #
-# The same shift against lexical context -- a second suppression path
+# The same shift against comment labels -- a second path that uses line numbers
 # --------------------------------------------------------------------------- #
 
 def test_lexical_labels_line_up_with_newline_based_line_numbers():
     r"""
     `classify_lines` output is indexed BY LINE NUMBER by the caller (see
     `lexctx.context_of`, which returns `labels[lineno - 1]`), and callers
-    suppress on the label. A shift here relabels live code as a comment.
+    name a live match from the label. A shift here relabels live code as a comment.
     """
     text = "# a comment" + _LS + "# another comment" + _NL + "run_payload()" + _NL
 

@@ -4,7 +4,7 @@ The structured specification: who it is for, what it must do, what it must never
 do, and how each requirement is verified. Every requirement has an ID so it can
 be cited, tested against, and argued with.
 
-**Version 2.1.0.** Status keys: ✅ met · 🔨 committed, not built · 🔬 researched,
+**Version 2.2.0.** Status keys: ✅ met · 🔨 committed, not built · 🔬 researched,
 undecided · ❌ out of scope with a reason.
 
 ---
@@ -27,6 +27,7 @@ modelling or penetration testing; finding runtime, logic or authorization flaws.
 ### INV-1 · PRAETOR never executes, imports, installs or builds the target ✅ ⚠️
 No engine, and no external tool it invokes, may run in a mode that evaluates
 target code — and nothing PRAETOR imports may come from the tree it is scanning.
+PRAETOR starts copies of its own scanner, in isolated mode, outside the target.
 
 ⚠️ **The ⚠️ is not decoration.** One residual is open and named below: a target
 that plants a file called `praetor.py` still pre-empts `python -m praetor`. An
@@ -87,9 +88,14 @@ Unproven means KEEP. A suppressed finding moves to a separate bucket carrying a
 written reason; it is never deleted.
 
 > **Verified by** every suppression pass having a mutation-proven keep-direction
-> test, and `_lexctx_may_suppress` returning False for any unlisted category.
+> test. By default no comment of a scanned file filters a finding.
 
 ⚠️ **Never suppress on PATH alone.** Renaming a file must not disarm the scanner.
+Two reviewed heuristics use a path together with a rule. Renaming a file to a
+real lockfile name, or to a minified or generated suffix, can move a
+`high-entropy-string` finding to FILTERED. Renaming a file into a documentation
+path can move a LOW-confidence AI-security finding of MEDIUM or less to
+FILTERED. Read FILTERED.
 
 ### INV-4 · Every coverage cap discloses itself ✅
 A file PRAETOR did not read says so, in the findings list and in the JSON.
@@ -133,6 +139,10 @@ another engine than `secrets`: see `LIMITS.md`.
 | **DET-13** | Strings assembled from fragments across a chain | 🔨 |
 | **DET-14** | `.pth` and `.pyc` admission — files that execute at interpreter startup and are parsed by no SAST or SCA tool today | 🔨 |
 | **DET-15** | Command-position analysis: is a token where it would be passed to a program, or is it prose about it? | 🔨 |
+
+⚠️ **DET-14 is still open for `.pyc`.** The model engine takes `.pth` as a
+PyTorch file. A `.pth` text file that Python runs at its start is not examined
+as code. No engine takes `.pyc`.
 
 ⚠️ **DET-11's ✅ carries a warning, and the warning is the honest part.** An
 agent briefed to break it found **26 evasions and 6 false positives at HIGH**,
@@ -186,6 +196,7 @@ would look like a triumph at exactly that moment.
 | **OUT-6** | SARIF 2.1.0 with `partialFingerprints` | ✅ |
 | **OUT-7** | Machine-readable coverage: what the walker refused, and why | ✅ |
 | **OUT-8** | SBOM (SPDX / CycloneDX) | 🔬 |
+| **OUT-9** | Fail only on new findings (`--new-since`, `ci/only-new.sh`, Action `only-new`) | ✅ |
 
 🔴 **OUT-3 is the requirement most often got wrong by consumers.** A consumer
 reading only the exit code cannot tell "clean" from "half the engines never ran".
@@ -200,8 +211,8 @@ treated as a blind spot, never as a pass.
 |---|---|---|---|
 | **DIS-1** | Install from source | ✅ | |
 | **DIS-2** | GitHub Action | ✅ | *(shipped broken; repaired)* |
-| **DIS-3** | pre-commit hook | 🔨 | tagged; needs clean consumer verification |
-| **DIS-4** | PyPI release via OIDC trusted publishing | ✅ | `1.1.0` published and clean-install verified |
+| **DIS-3** | pre-commit hook | 🔨 | tags exist; a run in a clean consumer repository is not proven |
+| **DIS-4** | PyPI release via OIDC trusted publishing | ✅ | published via OIDC; first release `1.1.0` |
 | **DIS-5** | GitHub Marketplace listing | 🔨 | owner self-serve |
 | **DIS-6** | OWASP GenAI Solutions Landscape listing | 🔨 | free, self-serve |
 | **DIS-7** | Editor / IDE integration | 🔬 | |

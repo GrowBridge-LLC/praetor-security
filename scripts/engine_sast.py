@@ -217,7 +217,34 @@ _ANY_LANGUAGE_IDS = frozenset({"generic", "regex", "none"})
 _monotonic = time.monotonic
 
 #: What the scan switches off with flags, for the commands that have no such flags.
+#: Native takes these in the environment. WSL and docker cannot see that
+#: environment, so `_semgrep_command` writes the same pairs into argv.
 _SEMGREP_QUIET = {"SEMGREP_SEND_METRICS": "off", "SEMGREP_ENABLE_VERSION_CHECK": "0"}
+
+
+def _semgrep_command(mode, prefix, arguments, *, program=None, network="host",
+                     volumes=()):
+    """The whole argument list that starts Semgrep in this runtime.
+
+    Native without `program` is `[*prefix, *arguments]`, as before. WSL puts
+    the two settings after `/usr/bin/env`, because the Windows environment
+    does not reach the distro. Docker passes them with `-e`.
+    """
+    settings = [f"{name}={value}" for name, value in _SEMGREP_QUIET.items()]
+    if mode == "native":
+        return [*prefix[:-1], program or prefix[-1], *arguments]
+    if mode == "wsl":
+        return [*prefix[:-1], "/usr/bin/env", *settings,
+                program or prefix[-1], *arguments]
+    if mode == "docker":
+        command = [*prefix, "run", "--rm", "--network", network]
+        for item in settings:
+            command += ["-e", item]
+        for volume in volumes:
+            command += ["-v", volume]
+        command += [_SEMGREP_DOCKER_IMAGE, program or "semgrep", *arguments]
+        return command
+    raise ValueError(mode)
 
 
 class RulesetEligibilityError(RuntimeError):
@@ -560,32 +587,21 @@ def _dump_config_command(runtime: dict, config: str):
     """Build config resolution for the same Semgrep runtime used by the scan."""
     resolved = _normalized_config_source(config)
     is_local = _is_local_config(resolved)
-    if runtime["mode"] == "native":
-        return runtime["prefix"] + ["show", "dump-config", resolved]
-    if runtime["mode"] == "wsl":
+    mode = runtime["mode"]
+    arguments = ["show", "dump-config"]
+    if mode == "native":
+        return _semgrep_command(mode, runtime["prefix"], [*arguments, resolved])
+    if mode == "wsl":
+        # Absolute: the distro would look a bare name up on its own PATH.
         config_arg = _win_to_wsl(resolved) if is_local else resolved
-        return [
-            # Absolute: the distro would look a bare name up on its own PATH.
-            *runtime["prefix"][:-1], "/usr/bin/env", "SEMGREP_SEND_METRICS=off",
-            "SEMGREP_ENABLE_VERSION_CHECK=0", runtime["prefix"][-1],
-            "show", "dump-config", config_arg,
-        ]
-    if runtime["mode"] == "docker":
+        return _semgrep_command(mode, runtime["prefix"], [*arguments, config_arg])
+    if mode == "docker":
         if is_local:
-            source, mount_target, binding = _docker_local_config_mount(resolved)
-            return [
-                *runtime["prefix"], "run", "--rm", "--network", "host",
-                "-e", "SEMGREP_SEND_METRICS=off",
-                "-e", "SEMGREP_ENABLE_VERSION_CHECK=0",
-                "-v", binding, _SEMGREP_DOCKER_IMAGE, "semgrep",
-                "show", "dump-config", mount_target,
-            ]
-        return [
-            *runtime["prefix"], "run", "--rm", "--network", "host",
-            "-e", "SEMGREP_SEND_METRICS=off",
-            "-e", "SEMGREP_ENABLE_VERSION_CHECK=0",
-            _SEMGREP_DOCKER_IMAGE, "semgrep", "show", "dump-config", resolved,
-        ]
+            _source, mount_target, binding = _docker_local_config_mount(resolved)
+            return _semgrep_command(
+                mode, runtime["prefix"], [*arguments, mount_target],
+                volumes=(binding,))
+        return _semgrep_command(mode, runtime["prefix"], [*arguments, resolved])
     return []
 
 
@@ -653,17 +669,11 @@ def _runtime_filename_extensions(runtime: dict, timeout: float = 60, tools=None)
     tools = tools or core.ToolFinder()
     deadline = _monotonic() + timeout
     mode = runtime.get("mode")
-    if mode == "native":
-        launcher = []
-    elif mode == "wsl":
-        launcher = runtime["prefix"][:-1]
-    elif mode == "docker":
-        launcher = [*runtime["prefix"], "run", "--rm", "--network", "none",
-                    _SEMGREP_DOCKER_IMAGE]
-    else:
+    if mode not in ("native", "wsl", "docker"):
         raise FilenameMetadataQueryError(
             "engine-path query", f"runtime mode {mode!r} cannot be queried")
-    semgrep = "semgrep" if mode == "docker" else runtime["prefix"][-1]
+    # Docker keeps the queries off the network; the scan still uses host.
+    query_network = "none" if mode == "docker" else "host"
 
     def ask(query, command):
         left = _seconds_left(deadline) / (1 if mode == "docker" else 4)
@@ -680,7 +690,9 @@ def _runtime_filename_extensions(runtime: dict, timeout: float = 60, tools=None)
         return done.stdout or ""
 
     unreadable = "output that cannot be parsed"
-    binary = ask("engine-path query", launcher + [semgrep, "scan", "--dump-engine-path"]).strip()
+    binary = ask("engine-path query", _semgrep_command(
+        mode, runtime["prefix"], ["scan", "--dump-engine-path"],
+        network=query_network)).strip()
     # The engine, not PATH or a target-relative filename, supplies this path.
     absolute = (binary.startswith("/") if mode != "native"
                 else os.path.isabs(binary))
@@ -690,7 +702,9 @@ def _runtime_filename_extensions(runtime: dict, timeout: float = 60, tools=None)
     if (mode == "native" and tools.refuses("the semgrep engine", binary)
             or mode == "wsl" and _refuses_in_wsl(tools, "the semgrep engine", binary)):
         raise RulesetRuntimeUnavailable("semgrep names an engine that was refused")
-    lines = core.split_lines(ask("extension-list query", launcher + [binary, "-dump_extensions"]))
+    lines = core.split_lines(ask("extension-list query", _semgrep_command(
+        mode, runtime["prefix"], ["-dump_extensions"],
+        program=binary, network=query_network)))
     if not lines or lines[0] != "Language to supported file extension mappings:":
         raise FilenameMetadataQueryError("extension-list query", unreadable)
     extensions = {}
@@ -1209,7 +1223,21 @@ def _win_to_wsl(path: str) -> str:
     return p
 
 
-def _relative_to_report_root(raw_path: str, report_root: str) -> str:
+def _slash_for_report(path: str, from_tool: bool) -> str:
+    """Turn a path into the slash form the report uses.
+
+    `from_tool` is true for a Windows, WSL or Docker path that Semgrep
+    reported. Those keep the old turn of `\\` into `/`. A path of this
+    operating system uses `core.report_path`, so a Linux name that holds
+    a backslash stays one name.
+    """
+    if from_tool:
+        return (path or "").replace("\\", "/")
+    return core.report_path(path or "")
+
+
+def _relative_to_report_root(raw_path: str, report_root: str,
+                             from_tool: bool = False) -> str:
     """A finding's path as it sits inside the scanned tree.
 
     🔴 THE ROOT SEMGREP REPORTS UNDER IS NOT ALWAYS THE ROOT WE ASKED ABOUT.
@@ -1220,9 +1248,8 @@ def _relative_to_report_root(raw_path: str, report_root: str) -> str:
         ../../mnt/c/projects/PRAETOR/.github/workflows/invariants.yml
 
     That is not cosmetic. `f.file` is the key every later pass uses: inline
-    `# nosec` suppression, lexical comment context and taint reachability all
-    reopen the file by that path, and the self-scan baseline classifier matches on
-    it. A path that resolves to nothing degrades each of them silently -- and
+    `# nosec` suppression reopens the file by that path, and the self-scan
+    baseline classifier matches on it. A path that resolves to nothing degrades each of them silently -- and
     "cannot open ⇒ keep the finding" means the failure hides as noise rather than
     as an error. It went unseen because the only runtime anyone exercised was
     native, and the runtime probe defect meant SAST was not running at all here.
@@ -1230,14 +1257,14 @@ def _relative_to_report_root(raw_path: str, report_root: str) -> str:
     Never invents a path: anything that does not sit under the expected root is
     returned as semgrep reported it.
     """
-    p = (raw_path or "").replace("\\", "/")
-    root = (report_root or "").replace("\\", "/").rstrip("/")
+    p = _slash_for_report(raw_path, from_tool)
+    root = _slash_for_report(report_root, from_tool).rstrip("/")
     if root and p.startswith(root + "/"):
         return p[len(root) + 1:]
     if root and p == root:
-        return os.path.basename(p)
+        return p.rsplit("/", 1)[-1]
     try:
-        rel = os.path.relpath(p, root).replace("\\", "/") if root else p
+        rel = _slash_for_report(os.path.relpath(p, root), from_tool) if root else p
     except ValueError:  # different drives on Windows
         return p
     # An escaping relpath means our root assumption was wrong. Semgrep's own
@@ -1286,7 +1313,8 @@ def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu", tools=None,
                 why.append(f"{_BUDGET_ENDED} before the native runtime probe")
                 return {"mode": "none", "prefix": [], "available": False,
                         "detail": "; ".join(why), "version": None}
-            ok, detail = _probe_semgrep([exe], timeout=probe_for, tools=tools)
+            ok, detail = _probe_semgrep([exe], timeout=probe_for, tools=tools,
+                                        mode="native")
             if ok:
                 return {"mode": "native", "prefix": [exe], "available": True,
                         "detail": detail, "version": detail.removeprefix("semgrep ")}
@@ -1308,7 +1336,8 @@ def detect_runtime(prefer: str = "auto", wsl_distro: str = "Ubuntu", tools=None,
             prefix = [wsl, "-d", wsl_distro, exe]
             probe_for = _probe_budget(60)
             ok, detail = ((False, _BUDGET_ENDED) if probe_for <= 0
-                          else _probe_semgrep(prefix, timeout=probe_for, tools=tools))
+                          else _probe_semgrep(prefix, timeout=probe_for, tools=tools,
+                                              mode="wsl"))
             if ok:
                 return {"mode": "wsl", "prefix": prefix, "available": True,
                         "detail": f"{detail} (wsl:{wsl_distro})",
@@ -1376,7 +1405,21 @@ def _docker_daemon_ready(docker: str, timeout: int = 10, tools=None) -> tuple:
     return True, ""
 
 
-def _probe_semgrep(cmd: list, timeout: int = 60, tools=None) -> tuple:
+def _without_home_folder(line: str) -> str:
+    """`line` with the home folder written as `~`, including the other slash."""
+    home = os.path.expanduser("~")
+    if len(home) <= 1:
+        return line
+    seen = []
+    for spelling in (home, home.replace("\\", "/"), home.replace("/", "\\")):
+        if spelling not in seen and len(spelling) > 1:
+            seen.append(spelling)
+    for spelling in sorted(seen, key=len, reverse=True):
+        line = re.sub(re.escape(spelling) + r"(?![A-Za-z0-9._-])", "~", line)
+    return line
+
+
+def _probe_semgrep(cmd: list, timeout: int = 60, tools=None, mode: str = "native") -> tuple:
     """(ok, detail) -- ask semgrep for its version and REQUIRE a real answer.
 
     🔴 A PROBE MUST MEASURE THE CAPABILITY, NOT ASSERT IT.
@@ -1401,15 +1444,33 @@ def _probe_semgrep(cmd: list, timeout: int = 60, tools=None) -> tuple:
     Reads nothing from the scan target -- the command asks semgrep about itself.
     """
     try:
-        r = core.run_tool([*cmd, "--version"], timeout=timeout, tools=tools)
+        # `--version` still asks semgrep.dev unless these are off. `--no-registry`
+        # does not stop that call. Native takes them in the environment. WSL does
+        # not see the environment of Windows, so they sit in the argv, as for
+        # dump-config. The prefix that detect_runtime returns stays unchanged.
+        # The caller names the mode; the length of cmd does not.
+        r = core.run_tool(_semgrep_command(mode, cmd, ["--version"]),
+                          timeout=timeout, tools=tools, env=_SEMGREP_QUIET)
     except subprocess.TimeoutExpired:
         return False, f"did not answer --version within {timeout:g}s"
     except Exception as e:  # noqa -- a probe must never take the scan down
         return False, f"could not be launched ({e})"
     lines = [ln for ln in split_lines((r.stdout or "").strip()) if ln.strip()]
     if r.returncode != 0 or not lines:
-        said = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()
-        detail = core.tool_message(said[0], r.returncode)[:160] if said else f"exit {r.returncode}, no output"
+        # The cause is the last line, not "Traceback (most recent call last):".
+        source = r.stderr if (r.stderr or "").strip() else (r.stdout or "")
+        said = [ln for ln in split_lines(source) if ln.strip()]
+        if said:
+            last = _without_home_folder(said[-1])
+            detail = core.tool_message(last, r.returncode)[:160]
+            if "PermissionError" in last and ".semgrep" in last:
+                detail += (
+                    ". semgrep must write to its settings folder: set HOME, or "
+                    "SEMGREP_SETTINGS_FILE, SEMGREP_LOG_FILE and "
+                    "SEMGREP_VERSION_CACHE_PATH, to a place that can be written to"
+                )
+        else:
+            detail = f"exit {r.returncode}, no output"
         return False, f"is present but not runnable ({detail})"
     return True, f"semgrep {lines[0].strip()}"
 
@@ -1493,10 +1554,13 @@ def _source_line(path: str, line_no: int, cache: dict) -> str:
         return ""
     if path not in cache:
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            with open(path, "r", encoding="utf-8", errors="replace",
+                      newline="") as fh:
                 # Semgrep's line numbers are \n-based; resolving them against a
                 # splitlines() list would show the wrong source line. See
-                # core.split_lines.
+                # core.split_lines. newline="" keeps a lone \r, so split_lines
+                # counts the same lines as Semgrep. A \r\n file still loses the
+                # trailing \r of each line, as split_lines always does.
                 cache[path] = split_lines(fh.read())
         except OSError:
             cache[path] = []
@@ -1692,18 +1756,23 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
             c = _win_to_wsl(c)
         elif mode == "docker" and _is_local_config(c):
             _source, c, binding = _docker_local_config_mount(c)
-            config_vols += ["-v", binding]
+            config_vols.append(binding)
         cfg_args += ["--config", c]
 
     def _command(folder, options):
         """The scan of one folder. It names no file: the target chooses how many it has."""
+        arguments = [*cfg_args, *options]
         if mode == "native":
-            return rt["prefix"] + cfg_args + options + [os.path.abspath(folder)]
+            return _semgrep_command(
+                mode, rt["prefix"], [*arguments, os.path.abspath(folder)])
         if mode == "wsl":
-            return rt["prefix"] + cfg_args + options + [_win_to_wsl(folder)]
-        return [*rt["prefix"], "run", "--rm", "--network", "host",
-                "-v", f"{os.path.abspath(folder)}:/src:ro", *config_vols,
-                _SEMGREP_DOCKER_IMAGE, "semgrep", *cfg_args, *options, "/src"]
+            # Windows environment does not reach the distro.
+            return _semgrep_command(
+                mode, rt["prefix"], [*arguments, _win_to_wsl(folder)])
+        # Docker, and any other mode, as today.
+        return _semgrep_command(
+            "docker", rt["prefix"], [*arguments, "/src"],
+            volumes=(f"{os.path.abspath(folder)}:/src:ro", *config_vols))
 
     def _invoke(folder, options):
         """Run semgrep; returns (completed, reason). Exactly one is None."""
@@ -1711,7 +1780,8 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         if left <= 0:
             return None, _BUDGET_ENDED
         try:
-            return core.run_tool(_command(folder, options), timeout=left, tools=tools), None
+            return core.run_tool(_command(folder, options), timeout=left, tools=tools,
+                                 env=_SEMGREP_QUIET), None
         except subprocess.TimeoutExpired:
             return None, "semgrep timed out"
         except Exception as e:  # noqa
@@ -1829,8 +1899,9 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
 
     findings = []
     report_root = _report_root(mode, target)
+    tool_paths = mode != "native"
     scanned_relpaths = {
-        _relative_to_report_root(path, report_root)
+        _relative_to_report_root(path, report_root, from_tool=tool_paths)
         for path in data.get("paths", {}).get("scanned", [])
         if isinstance(path, str)
     }
@@ -1895,7 +1966,8 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
         ))
 
     for res in data.get("results", []):
-        rel = _relative_to_report_root(res.get("path", ""), report_root)
+        rel = _relative_to_report_root(res.get("path", ""), report_root,
+                                       from_tool=tool_paths)
         _add(res, rel, os.path.join(root, rel))
     scan_errors = list(data.get("errors", []) or [])
 
@@ -2052,14 +2124,14 @@ def run(target: str, bundled_rules: str, use_registry: bool = True,
     def _inside(raw, folder):
         if not isinstance(raw, str) or not raw:
             return None
-        raw = raw.replace("\\", "/")
-        folder_slash = (folder or "").replace("\\", "/").rstrip("/")
+        raw = _slash_for_report(raw, tool_paths)
+        folder_slash = _slash_for_report(folder or "", tool_paths).rstrip("/")
         if folder_slash and (raw == folder_slash or raw.startswith(folder_slash + "/")):
             rel = raw[len(folder_slash):].lstrip("/")
         elif not os.path.isabs(raw) and not raw.startswith("../") and raw != "..":
             rel = raw
         else:
-            rel = _relative_to_report_root(raw, folder).replace("\\", "/")
+            rel = _relative_to_report_root(raw, folder, from_tool=tool_paths)
         if not rel or rel.startswith("../") or rel == ".." or os.path.isabs(rel):
             return None
         joined = os.path.normpath(os.path.join(os.path.abspath(folder), rel.replace("/", os.sep)))

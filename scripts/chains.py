@@ -190,9 +190,8 @@ def _is_mcp_credential(f) -> bool:
 # The demonstration, run against PRAETOR itself: it composed
 #   - `scripts/engine_secrets.py:379` -- the detector's OWN template string,
 #     not a credential at all, and
-#   - `CLAUDE.md:42` -- this project's own teaching example of an INERT
-#     comment, the literal line used to explain why a behavioural pattern in a
-#     comment cannot execute
+#   - a line in CLAUDE.md's suppression section -- this project's teaching
+#     example of a behavioural pattern in a comment
 # into a HIGH chain narrated "A real credential in the tree... Rotate the
 # credential regardless." Every word of that was false for that instance, and
 # it was produced by a well-tested, add-only mechanism working exactly as

@@ -11,11 +11,11 @@ in. That order is not a preference: it follows from the plugin's own published t
 
 | | `claude-security` | PRAETOR |
 |---|---|---|
-| Method | an LLM **reads and reasons about** the code | deterministic patterns, AST/lexical context, external static analysers |
+| Method | an LLM **reads and reasons about** the code | deterministic patterns, external static analysers |
 | Finds | multi-file logic flaws, data-flow and authorization bugs a rule cannot express | injection payloads, invisible-Unicode smuggling, auto-run hook configs, hardcoded secrets, known-vulnerable dependencies, OWASP code shapes |
 | Reads the target with an LLM | **yes** | **no — never** |
 | Determinism | non-deterministic; confidence-rated, adversarially verified | same input ⇒ same output |
-| Offline | no | only with `--no-registry` and `sca` left out of `--engines` (built-in engines are stdlib-only; SCA backends send package names and versions) |
+| Offline | no | only with `--no-registry`, no `--semgrep-config` except the absolute path of a file or folder that exists, and `sca` left out of `--engines` (built-in engines are stdlib-only; SCA backends send package names and versions) |
 | Cost per run | model tokens | none |
 
 **Neither subsumes the other.** A regex cannot find a broken authorization check across four files. An LLM
@@ -81,12 +81,13 @@ Scanned before adoption, built-in engines only. **24 text files. `secrets` 0 raw
    and **still matched** — so the exemplar had to be removed entirely, not softened. Fixed the fixture,
    not the rule. ⚠️ A `praetor:ignore` marker would have been the wrong fix: the detection is *correct*
    on the text; what it cannot read is the surrounding intent. That the paraphrase also fired is evidence
-   this rule keys on shape alone and is a fair candidate for lexical-context suppression — which `aisec`
-   already supports and this rule is evidently not benefiting from.
+   this rule keys on shape alone. A comment does not filter that finding.
 2. `hooks/banner_hook.sh` — matched `git-hook-network-exec` on `if python3 -c 'import sys'`. **Wrong on
    two counts:** it is a *plugin* hook, not a git hook, and the line is a capability probe with **no
    network call and no exec**. The hook is display-only, fires only on `UserPromptExpansion` matching its
-   own slash command, and returns no permission decision.
+   own slash command, and returns no permission decision. The rule now fires only on a real git hook
+   name, and only with network access or execution of fetched content. A bare interpreter call is not
+   that evidence.
 
 Reviewed by hand and worth stating because a scanner's silence is not evidence: the plugin ships three
 Python scripts, one shell hook, agent definitions and a workflow; the single hook registration is scoped
@@ -104,7 +105,8 @@ this project's own recurring failure class pointed back at itself.
 - ✅ **The genuine contribution is the seam**: their out-of-scope area is our in-scope area, stated by
   both sides in writing. A documentation or integration contribution — run a deterministic pre-pass on
   untrusted code before the LLM reads it — is honest, useful, and costs them nothing to accept or refuse.
-- ✅ **Fix our own two false positives first.** Contributing a complement while our scanner mislabels
-  their capability probe as a network-exec hook would not survive the first person who checked.
+- ✅ **The git-hook false positive is repaired.** The rule now requires a git hook name and network or
+  fetched-content evidence. The prompt-injection match on anti-injection prose is still a PRAETOR
+  false positive of the kind this document recorded.
 
 ⚠️ Nothing here has been sent to anyone. This document is analysis, not outreach.

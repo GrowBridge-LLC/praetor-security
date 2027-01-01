@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "praetor-security"
-version = "2.1.0"
+version = "2.2.0"
 description = "Multi-engine static security analysis (SAST, secrets, SCA, AI-security, serialized-model) for code, repos, and AI-agent skills/plugins/MCP servers. Reads, never runs."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,6 +12,8 @@ license = { file = "LICENSE" }
 keywords = [
     "security", "sast", "secrets", "sca", "static-analysis",
     "prompt-injection", "ai-security", "supply-chain",
+    "mcp", "agent-security", "llm-security", "sarif", "pickle",
+    "devsecops", "vulnerability-scanner", "code-scanning",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -19,6 +21,8 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security",
     "Topic :: Software Development :: Quality Assurance",
 ]
@@ -49,6 +53,9 @@ praetor = "praetor:main"
 [project.urls]
 Repository = "https://github.com/GrowBridge-LLC/praetor-security"
 Issues = "https://github.com/GrowBridge-LLC/praetor-security/issues"
+Documentation = "https://github.com/GrowBridge-LLC/praetor-security/blob/main/docs/WALKTHROUGHS.md"
+Changelog = "https://github.com/GrowBridge-LLC/praetor-security/blob/main/CHANGELOG.md"
+Roadmap = "https://github.com/GrowBridge-LLC/praetor-security/blob/main/references/ROADMAP.md"
 
 [tool.setuptools]
 package-dir = { "" = "scripts", "praetor_rules" = "rules", "praetor_ci" = "ci" }
@@ -60,9 +67,10 @@ packages = ["praetor_rules", "praetor_ci"]
 # first scan. `tests/test_packaging_declares_every_module.py` now reads this
 # list against `scripts/*.py` and fails when they disagree.
 py-modules = [
-    "praetor", "core", "interpret", "report", "lexctx", "taint",
+    "praetor", "core", "interpret", "report", "lexctx",
     "chains", "capability", "sarif", "crossfile",
     "engine_sast", "engine_secrets", "engine_sca", "engine_aisec", "engine_model",
+    "scan_worker",
 ]
 
 # The bundled offline Semgrep rules, as a package of data files beside the modules.

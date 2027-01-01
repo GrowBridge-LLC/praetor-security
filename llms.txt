@@ -1,0 +1,44 @@
+# PRAETOR
+
+> Multi-engine static security analysis for code, repositories, skills, plugins, and MCP servers. PRAETOR reads files and never runs the code it scans. A clean scan is no finding, never safe.
+
+Exit codes: 0 means no active finding at or above --fail-on (never safe). 1 means such a finding. 2 means usage or internal error. 3 means the scan was not measured enough to pass. Only engine status ok counts as measured.
+
+JSON command that sends nothing: praetor TARGET --format json --out DIR --no-registry --semgrep-runtime native --engines sast,secrets,aisec,model. With sca added, package names and versions are sent to an advisory service. Without --no-registry, rule packs are fetched. With the docker runtime, the Semgrep image is downloaded. Ask the user before each of these. On native Windows use --semgrep-runtime wsl or docker; without one of them the sast engine is blind.
+Never add `--allow-degraded` or `--honor-inline-ignores` unless the user says so.
+
+## Use it
+
+- [README](https://github.com/GrowBridge-LLC/praetor-security/blob/main/README.md): install, engines, options, exit codes, only-new
+- [SKILL.md](https://github.com/GrowBridge-LLC/praetor-security/blob/main/SKILL.md): how an agent runs a scan from a clone
+- [Walkthroughs](https://github.com/GrowBridge-LLC/praetor-security/blob/main/docs/WALKTHROUGHS.md): first scan, vetting, new findings, pull requests, SARIF, hooks, a run that sends nothing
+
+## Install prompt
+
+- [Install with an AI coding agent](https://github.com/GrowBridge-LLC/praetor-security/blob/main/docs/INSTALL-WITH-AN-AGENT.md): a prompt a person can read and approve
+
+## Walkthroughs
+
+- [WALKTHROUGHS.md](https://github.com/GrowBridge-LLC/praetor-security/blob/main/docs/WALKTHROUGHS.md): seven jobs and a table for when something is wrong
+
+## Exit codes
+
+- [README exit codes](https://github.com/GrowBridge-LLC/praetor-security/blob/main/README.md): 0, 1, 2, and 3, and why 3 exists
+- [New findings](https://github.com/GrowBridge-LLC/praetor-security/blob/main/README.md): --new-since and --fail-on
+
+## Output
+
+- [README output](https://github.com/GrowBridge-LLC/praetor-security/blob/main/README.md): text report, JSON schema, engine status
+- [Schema notes](https://github.com/GrowBridge-LLC/praetor-security/blob/main/references/SCHEMA.md): report keys for consumers
+
+## Limits
+
+- [LIMITS.md](https://github.com/GrowBridge-LLC/praetor-security/blob/main/references/LIMITS.md): what PRAETOR cannot find, and residual risk
+
+## Roadmap
+
+- [ROADMAP.md](https://github.com/GrowBridge-LLC/praetor-security/blob/main/references/ROADMAP.md): planned work
+
+## Licence
+
+- [LICENSE](https://github.com/GrowBridge-LLC/praetor-security/blob/main/LICENSE): GNU Affero General Public License, version 3 or later

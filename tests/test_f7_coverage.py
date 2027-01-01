@@ -27,25 +27,14 @@ def _coverage_finding():
     )
 
 
-def test_coverage_survives_lexical_suppression():
+def test_coverage_survives_the_remaining_passes(tmp_path):
     finding = _coverage_finding()
-    source = "# " + ("x" * 6001) + "\n"
-    praetor._apply_lexical_context([finding], "/t", lambda _path: source)
-    assert not getattr(finding, "filtered", False)
-
-
-def test_coverage_survives_reachability_suppression():
-    finding = _coverage_finding()
-    finding.file = "fixture.py"
-    source = "SECRET=" + ("'" + ("x" * 12) + "'" ) + "\n"
-    praetor._apply_reachability([finding], "/t", lambda _path: source)
-    assert not getattr(finding, "filtered", False)
-
-
-def test_coverage_survives_both_suppression_passes():
-    finding = _coverage_finding()
-    source = "# " + ("x" * 6001) + "\n"
-    reader = lambda _path: source
-    praetor._apply_lexical_context([finding], "/t", reader)
-    praetor._apply_reachability([finding], "/t", reader)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "fixture.py").write_text("# coverage note\n", encoding="utf-8")
+    kept = praetor._findings_the_passes_may_filter(
+        [finding], str(tree), lambda _path: "# coverage note\n")
+    praetor._apply_inline_ignores(
+        kept, str(tree), lambda _path: "# coverage note\n", honor=False)
+    assert finding in kept
     assert not getattr(finding, "filtered", False)

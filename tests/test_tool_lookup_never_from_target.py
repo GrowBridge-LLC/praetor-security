@@ -210,7 +210,7 @@ def test_a_tool_outside_the_target_still_runs(world):
     res = world.scan("sca")
     assert world.ran() == [str(exe)]
     assert res["status"] == core.ENGINE_OK
-    assert res["detail"] == "osv-scanner", res["detail"]
+    assert res["detail"].startswith("osv-scanner"), res["detail"]
 
 
 @pytest.mark.parametrize("entry", [".", "", "bin"])
@@ -698,7 +698,7 @@ def test_an_osv_scanner_that_rejects_the_flag_is_a_visible_error(world):
 @pytest.mark.parametrize("code,out,line,status", [
     # The target chose this directory name, and osv-scanner prints every path.
     (1, '{"results": []}', "Scanned {} file", core.ENGINE_OK),
-    (127, '{"results": []}', "{}: -no-call-analysis", core.ENGINE_OK),
+    (127, '{"results": []}', "{}: -no-call-analysis", core.ENGINE_ERROR),
     (127, "help", "Scanned /t/{}: -no-call-analysis/x", core.ENGINE_ERROR),
     (127, "help", "{}: -another-flag", core.ENGINE_ERROR),
     (1, "help", "{}: -no-call-analysis", core.ENGINE_ERROR),

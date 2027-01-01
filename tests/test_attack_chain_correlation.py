@@ -122,7 +122,7 @@ def test_a_credential_and_an_exfil_path_in_DIFFERENT_files_form_no_chain():
     This chain once required only that both links matched SOMEWHERE in the
     tree. Run against PRAETOR's own repository, it composed the secrets
     engine's own redaction TEMPLATE STRING (not a credential at all) with this
-    project's teaching example of an INERT comment, and narrated the pair as
+    project's teaching example of a behavioural pattern in a comment, and narrated the pair as
     "A real credential in the tree... Rotate the credential regardless."
 
     Every word of that was false, and it came out of a well-tested, add-only

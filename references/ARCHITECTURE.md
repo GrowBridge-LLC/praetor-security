@@ -20,13 +20,15 @@ layer. This document explains how each part works and why.
                          +-------------------------------------------------+
                                         |
                                    report.py
-                                (text + JSON)
+                             (text, JSON, SARIF)
 ```
 
 `engine_model` reads a SEPARATE, binary-safe walk (`core.walk_files(mode="model")` /
-`core.read_bytes`) rather than the shared text walk the other four engines share --
+`core.read_bytes`) rather than the shared text walk the other engines share --
 see `references/DESIGN-model-scanning.md` for why a pickle-opcode byte stream
 cannot go through `core.read_text`'s UTF-8 decode contract.
+
+`secrets` and `aisec` can scan in worker processes (`--jobs`). With any value but 1, Semgrep runs beside secrets and aisec. Semgrep stays on the main thread, so Ctrl-C still ends it. `--jobs 1` runs every engine one after the other. Findings and engine status are joined only after both sides are ready, in the order secrets, aisec, sast, sca, model.
 
 ## Design principles
 
@@ -42,10 +44,12 @@ cannot go through `core.read_text`'s UTF-8 decode contract.
    advisory services (osv-scanner to the OSV API, pip-audit to its
    vulnerability service, npm audit to the pinned registry). There is no
    air-gapped SCA backend today. For a run that sends nothing, use
-   `--no-registry` and leave `sca` out of `--engines`. See the SCA boundary
-   below and `LIMITS.md`.
-2. **Dependency-light and auditable.** The orchestrator and the two built-in
-   engines (`secrets`, `aisec`) are pure Python standard library. A security tool
+   `--no-registry`, name no `--semgrep-config` except the absolute path of a file or folder that exists, and leave `sca` out of `--engines`. With the docker runtime,
+   the first run also downloads the Semgrep image; get it before with
+   `docker pull semgrep/semgrep:1.177.0`. See the SCA boundary below and
+   `LIMITS.md`.
+2. **Dependency-light and auditable.** The orchestrator and the built-in
+   engines (`secrets`, `aisec`, `model`) are pure Python standard library. A security tool
    that is itself hard to audit, or that pulls a large dependency tree, is a
    liability.
 3. **Graceful degradation over hard requirements.** Missing external tools
@@ -63,8 +67,8 @@ cannot go through `core.read_text`'s UTF-8 decode contract.
   category-aware `compute_dedup_key()` (see interpretation, below).
 - `redact()` / `redact_line()` - mask known secrets in a report. `LIMITS.md` says
   what can still print.
-- `walk_files()` - enumerates scannable **text** files once (shared by the two
-  built-in engines), skipping VCS/build/vendor noise dirs but deliberately **not**
+- `walk_files()` - enumerates scannable **text** files once (shared by the
+  `secrets` and `aisec` engines), skipping VCS/build/vendor noise dirs but deliberately **not**
   skipping `.claude/` or `hooks/` (prime AI-security targets). Binary detection
   judges on decoded code points, not raw bytes, so invisible-Unicode-heavy files
   (exactly what `aisec` hunts) are correctly treated as text.
@@ -75,8 +79,8 @@ Two strategies:
 
 - **Provider patterns** - anchored regexes with a captured token group for each
   known credential type. High confidence, because the format is specific. A
-  *strict* placeholder check (`is_dummy`) filters obvious dummies without
-  suppressing real keys that merely contain a digit run.
+  *strict* placeholder check (`is_dummy`) marks a whole known placeholder as
+  FILTERED. A real key that merely holds a placeholder word stays active.
 - **Generic + entropy** - keyword-assignment matches and standalone high-entropy
   strings, gated by Shannon entropy and a *broad* placeholder filter, and by known
   false-positive shapes (git SHAs, UUIDs, hex colors, integrity hashes). These are
@@ -89,13 +93,14 @@ a finding leaves it. `LIMITS.md` says what can still print.
 
 ## engine_aisec.py - the differentiator
 
-Five detector families, mapped to the OWASP Top 10 for LLM Applications and CWE:
+Six detector families, mapped to the OWASP Top 10 for LLM Applications and CWE:
 
 - **Prompt injection** - instruction-override phrasing, role/authority hijacks,
   fake chat-role markers in data, and agent-directed imperatives.
 - **Hidden content** - zero-width/invisible Unicode, the Unicode Tags block
   (U+E0000..E007F, invisible ASCII smuggling, CRITICAL), bidirectional
-  Trojan-Source controls, and instruction-bearing HTML comments.
+  Trojan-Source controls, instruction-bearing HTML comments, and a Python
+  source encoding that can hide code.
 - **Data exfiltration** - `curl|sh` execution, PowerShell download-and-exec,
   reads of `~/.aws`/`~/.ssh`/`.env`, environment dumps piped to the network, and
   base64+network obfuscation.
@@ -103,6 +108,8 @@ Five detector families, mapped to the OWASP Top 10 for LLM Applications and CWE:
   hooks, and npm lifecycle scripts that execute on load or install.
 - **Safety bypass** - instructions to auto-approve, disable guards, skip review,
   use dangerous permission flags, or escalate privileges.
+- **MCP** - servers that auto-start, servers that auto-start from a remote
+  source, and credentials handed to a server.
 
 ## engine_sast.py - Semgrep wrapper
 
@@ -132,8 +139,8 @@ severity -- so its findings default to MEDIUM, never an assumed HIGH).
 
 ### The SCA subprocess boundary (what each backend actually does to the target)
 
-The SCA backends are the only engines that shell out to an external tool, so the
-trust boundary is stated precisely:
+SAST shells out to Semgrep. The SCA backends also shell out to an external tool,
+so the SCA trust boundary is stated precisely:
 
 - **osv-scanner** statically **reads** the lockfiles and queries the OSV.dev
   database, sending the package names and versions it read. It never builds or
@@ -162,9 +169,12 @@ their advisory/registry databases. Semgrep registry rules are off with
 `--no-registry`. The SCA backends send the package names and versions read from
 the target's manifests (osv-scanner to the OSV API, pip-audit to its
 vulnerability service, npm audit to the pinned registry). There is no air-gapped
-SCA backend today. For a run that sends nothing, use `--no-registry` and leave
-`sca` out of `--engines`. Your own environment and tool configuration are
-trusted, with the exceptions that `LIMITS.md` lists.
+SCA backend today. For a run that sends nothing, use `--no-registry`, name no
+`--semgrep-config` except the absolute path of a file or folder that exists, and leave `sca` out of
+`--engines`. With the docker runtime, the first run also downloads
+the Semgrep image; get it before with `docker pull semgrep/semgrep:1.177.0`.
+Your own environment and tool configuration are trusted, with the exceptions
+that `LIMITS.md` lists.
 
 A non-zero tool exit **with** parseable output is "vulnerabilities found"; a
 non-zero exit (or empty/unparseable output) **without** parseable results is a
@@ -179,15 +189,35 @@ tool **error**, surfaced as `status: error` -- never laundered into a clean
   corroboration; but distinct CVEs on one package stay distinct.
 - **Rank** - unified severity, then confidence, then engine, then location.
   Cross-engine agreement promotes confidence to HIGH.
-- **FP filter** - heuristics (example/template env files, entropy hits in
-  lockfiles, low-confidence phrasing in docs) move findings into a FILTERED bucket
-  **with a rationale**, never deleting them.
+- **FP filter** - heuristics (entropy hits in lockfiles, low-confidence
+  phrasing in docs) move findings into a FILTERED bucket
+  **with a rationale**, never deleting them. By default no comment,
+  docstring, quotation or marker of a scanned file filters a finding.
+  Reviewed heuristics, known example tokens, and the flag allow list for
+  the own source folder still filter. An ignore marker filters only with
+  `--honor-inline-ignores`.
 
-## report.py
+## engine_model.py
+
+Reads model-shaped files on the binary-safe walk. Disassembles pickle opcodes
+with `pickletools.genops()` and never calls `pickle.load`. Reports dangerous
+globals referenced by `GLOBAL` or `STACK_GLOBAL`. A bounded heuristic looks for
+Keras `Lambda`-layer risk in HDF5. `.safetensors` is recognised and emits no
+finding.
+
+## chains.py, capability.py, and crossfile.py
+
+These passes are add-only. `chains.py` reports findings that compose into one
+path. `capability.py` reports whether each capability dimension is `present` or
+`none`. `crossfile.py` reports `crossfile-payload-reaches-sink` when a
+module-level literal string in one Python file is passed to a sink in another.
+
+## report.py and sarif.py
 
 Emits a plain-ASCII human report (CI/log friendly) with an engine-status table,
-severity summary, ranked findings, the filtered bucket, and a LIMITS section; and
-a stable JSON schema for programmatic consumers.
+severity summary, ranked findings, the filtered bucket, and a LIMITS section; a
+stable JSON schema for programmatic consumers; and, with `--format sarif`,
+SARIF 2.1.0. `--new-since` marks each active finding new or known.
 
 ## rust/ — a SECOND implementation, in progress
 

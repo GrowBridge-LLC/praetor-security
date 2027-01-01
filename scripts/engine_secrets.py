@@ -5,7 +5,7 @@ Two complementary strategies:
   1. High-signal PROVIDER patterns -- anchored regexes for AWS, GCP, GitHub,
      Slack, Stripe, OpenAI, Anthropic, Google, Twilio, SendGrid, npm, JWTs,
      PEM private keys, and connection strings with embedded passwords
-     (e.g. DATABASE_URL=postgres://user:pass@host/db). These are HIGH confidence.
+     (e.g. DATABASE_URL=postgres://user:<password>@host/db). These are HIGH confidence.
   2. Generic keyword-assignment + Shannon-entropy detection for high-entropy
      strings that no provider pattern covers (MEDIUM/LOW confidence, aggressively
      filtered against placeholders and known false-positive shapes). Coverage
@@ -28,7 +28,8 @@ import re
 
 from core import (Finding, Severity, Confidence, split_lines,
                   credential_spans, file_identity, mask_runs, mask_spans,
-                  redact_finding_snippet)
+                  redact_finding_snippet, reading_without_nuls,
+                  drop_second_reading, _PASSWORD_REST)
 
 OWASP_SECRET = "A07:2021 Identification and Authentication Failures"
 CWE_SECRET = "CWE-798"  # Use of Hard-coded Credentials
@@ -299,30 +300,197 @@ KNOWN_EXAMPLES = {
     "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY",
 }
 
-# Strong markers that indicate an OBVIOUS placeholder even inside an otherwise
-# format-valid provider token. Deliberately does NOT include bare "example" or
-# short digit runs -- a real AWS key (AKIA + 16 random chars) must still fire.
-STRONG_PLACEHOLDER = (
-    "xxxx", "your_", "your-", "yourkey", "yourtoken", "changeme", "change_me",
-    "placeholder", "redacted", "dummy", "notreal", "insert_", "replace_me",
-    "fill_in", "example.com", "<", ">", "{{", "}}", "${", "%(",
+# Known placeholders for the provider rules and the connection-string rule.
+# Only a WHOLE value counts. A real password can hold `<`, `%` or a word such
+# as "dummy", so a part of a value never makes it a placeholder.
+# NAME starts with a letter or `_`. PATH may hold `-` only after the first dot.
+_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_PATH = _NAME + r"(?:\.[A-Za-z_][A-Za-z0-9_\-]*)*"
+#: The quoted name of a lookup. It may hold `.` and `-`.
+_QUOTED_NAME = r"(?:'[A-Za-z_][A-Za-z0-9_.\-]*'|\"[A-Za-z_][A-Za-z0-9_.\-]*\")"
+#: PATH, then an optional lookup of one name. A second argument is a default, so it does not match.
+_PATH_LOOKUP = (_PATH + r"(?:\[" + _QUOTED_NAME + r"\]|\(" + _QUOTED_NAME + r"\))?")
+_DIGITS12 = r"[0-9]{1,2}"
+_REF_STARTS = "$%{<#"
+
+_PLACEHOLDER_WORDS = frozenset((
+    "your", "my", "the", "a", "password", "passwd", "pass", "pwd", "secret", "token",
+    "key", "api", "access", "user", "username", "db", "database", "here", "change",
+    "changeme", "me", "this", "placeholder", "redacted", "dummy", "example", "sample",
+    "insert", "replace", "fill", "in", "todo", "notreal", "fake", "xxx",
+))
+#: At least one of these must stand in a placeholder of words.
+_PLACEHOLDER_MARKS = frozenset((
+    "your", "changeme", "change", "placeholder", "redacted", "dummy", "example",
+    "sample", "insert", "replace", "fill", "todo", "notreal", "fake", "xxx",
+))
+#: Alternation of `_PLACEHOLDER_WORDS`, longest first.
+_WORD = "(?:" + "|".join(sorted(_PLACEHOLDER_WORDS, key=len, reverse=True)) + ")"
+
+#: One reference. Each form starts with its own characters, so one pass reads them all.
+_REFERENCE = re.compile(
+    r"\$\{\{ *" + _PATH + r" *\}\}"
+    r"|\$\{(?:" + _PATH_LOOKUP + r"|" + _DIGITS12 + r")\}"
+    r"|\$\(" + _PATH_LOOKUP + r"\)"
+    r"|\$(?:[A-Z_][A-Z0-9_]*|(?i:" + _WORD + r"(?:_?" + _WORD + r"){0,5})|[0-9])"
+    r"(?![A-Za-z0-9_])(?:\[" + _QUOTED_NAME + r"\]|\(" + _QUOTED_NAME + r"\))?"
+    r"|%\(" + _PATH_LOOKUP + r"\)s"
+    r"|%" + _NAME + r"%"
+    r"|%[sd]"
+    r"|\{\{ *\.?" + _PATH_LOOKUP + r" *\}\}"
+    r"|\{(?:" + _PATH_LOOKUP + r"|" + _DIGITS12 + r")\}"
+    r"|#\{" + _PATH_LOOKUP + r"\}"
+    r"|<%= *" + _PATH_LOOKUP + r" *%>",
+    re.ASCII,
 )
+_ANGLE_WORDS = re.compile(r"<[A-Za-z _\-]{1,40}>")
+_LETTER = re.compile(r"[A-Za-z]")
+
+_WORDS_BY_START: dict = {}
+for _word in sorted(_PLACEHOLDER_WORDS):
+    _WORDS_BY_START.setdefault(_word[0], []).append(_word)
+_WORD_TEXT = re.compile(r"[A-Za-z_\- ]+")
+_TOKEN_WORD_TEXT = re.compile(r"[A-Za-z_\-]+")
+_TOKEN_REPEAT = frozenset("xX*0")
+
+#: The fixed start of each provider token. The rest of the token is judged.
+#: openai-key also knows the longer start of anthropic-key, which matches the same token.
+_PROVIDER_START = {
+    "aws-access-key-id": re.compile(r"(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|A3T[A-Z0-9])"),
+    "gcp-api-key": re.compile(r"AIza"),
+    "gcp-oauth-client-secret": re.compile(r"GOCSPX-"),
+    "google-oauth-refresh-token": re.compile(r"1//0"),
+    "github-token": re.compile(r"gh[posru]_"),
+    "github-fine-grained-pat": re.compile(r"github_pat_"),
+    "slack-token": re.compile(r"xox[baprs]-"),
+    "slack-webhook": re.compile(r"https://hooks\.slack\.com/services/T"),
+    "stripe-secret-key": re.compile(r"(?:sk|rk)_live_"),
+    "openai-key": re.compile(r"sk-(?:proj-|ant-)?"),
+    "anthropic-key": re.compile(r"sk-ant-"),
+    "sendgrid-key": re.compile(r"SG\."),
+    "npm-token": re.compile(r"npm_"),
+    "jwt": re.compile(r"eyJ"),
+}
+#: Tokens of several parts: the separators between the parts, each with its fixed start.
+_PROVIDER_PARTS = {
+    "slack-webhook": ("/B", "/"),
+    "sendgrid-key": (".",),
+    "jwt": (".eyJ", "."),
+}
+
+_PLACEHOLDER_REASON = "the whole value is a placeholder"
 
 
-def is_dummy(value: str) -> bool:
-    """Strict placeholder check for high-confidence, format-anchored provider matches."""
+def _is_references(value: str) -> bool:
+    """True when `value` is one or more references and nothing else."""
+    if value[0] not in _REF_STARTS:
+        return False
+    n = len(value)
+    reach = bytearray(n + 1)
+    reach[0] = 1
+    last = 0
+    for at in range(n):
+        if at > last:
+            return False
+        if not reach[at]:
+            continue
+        m = _REFERENCE.match(value, at)
+        if m is None:
+            continue
+        reach[m.end()] = 1
+        last = max(last, m.end())
+        # `%s%A%` is `%s` and then `%A%`.
+        if value[at] == "%" and value[at + 1] in "sd":
+            reach[at + 2] = 1
+    return bool(reach[n])
+
+
+def _is_words(value: str) -> bool:
+    """True when `value` is only placeholder words, joined by nothing, `_`, `-` or a space."""
+    if not _WORD_TEXT.fullmatch(value):
+        return False
+    low = value.lower()
+    n = len(low)
+    # 1: reached without a mark, 2: reached with a mark. Each place is read one time.
+    state = bytearray(n + 1)
+    state[0] = 1
+    for at in range(n):
+        here = state[at]
+        if not here:
+            continue
+        for word in _WORDS_BY_START.get(low[at], ()):
+            if not low.startswith(word, at):
+                continue
+            end = at + len(word)
+            nxt = 2 if here == 2 or word in _PLACEHOLDER_MARKS else 1
+            if nxt > state[end]:
+                state[end] = nxt
+            if end + 1 < n and low[end] in "_- " and nxt > state[end + 1]:
+                state[end + 1] = nxt
+    return state[n] == 2
+
+
+def _is_token_body(body: str) -> bool:
+    """The part of a provider token after its fixed start."""
+    if len(body) > 1 and body[0] in _TOKEN_REPEAT and body.count(body[0]) == len(body):
+        return True
+    if not _TOKEN_WORD_TEXT.fullmatch(body):
+        return False
+    words = re.split(r"[_\-]", body.lower())
+    return (all(w in _PLACEHOLDER_WORDS for w in words)
+            and any(w in _PLACEHOLDER_MARKS for w in words))
+
+
+def _is_provider_placeholder(value: str, rule_id: str) -> bool:
+    start = _PROVIDER_START.get(rule_id)
+    m = start.match(value) if start is not None else None
+    if m is None:
+        return False
+    rest = value[m.end():]
+    for sep in _PROVIDER_PARTS.get(rule_id, ()):
+        part, found, rest = rest.partition(sep)
+        if not found or not _is_token_body(part):
+            return False
+    return _is_token_body(rest)
+
+
+def placeholder_reason(value: str, rule_id: str = "") -> str:
+    """Why the whole `value` is a known placeholder, or "" when it is not."""
+    if not value:
+        return ""
+    if _is_references(value):
+        kind = "reference to a variable"
+    elif _ANGLE_WORDS.fullmatch(value) and _LETTER.search(value):
+        kind = "words in angle brackets"
+    elif len(value) > 1 and value.count(value[0]) == len(value):
+        kind = "one character repeated"
+    elif _is_words(value):
+        kind = "placeholder words"
+    elif rule_id and _is_provider_placeholder(value, rule_id):
+        kind = "token start and a placeholder"
+    else:
+        return ""
+    return f"{_PLACEHOLDER_REASON} ({kind})"
+
+
+def is_dummy(value: str, rule_id: str = "") -> bool:
+    """True for an empty value or a whole value that is a known placeholder."""
     if not value:
         return True
-    low = value.lower()
-    if any(t in low for t in STRONG_PLACEHOLDER):
-        return True
-    if re.search(r"x{4,}", low):
-        return True
-    if len(set(value)) <= 3:            # all-same / trivial repetition
-        return True
-    if value.strip()[:1] in "$<{%":
-        return True
-    return False
+    return bool(placeholder_reason(value, rule_id))
+
+
+def _password_reason(text: str, m) -> str:
+    """The placeholder reason of a connection-string password.
+
+    A password can hold an `@`. Then the captured part is not the whole value.
+    """
+    reason = placeholder_reason(m.group("secret"))
+    if reason:
+        end = m.end("secret")
+        if _PASSWORD_REST.match(text, end).end() > end:
+            return ""
+    return reason
 
 
 def looks_like_placeholder(value: str) -> bool:
@@ -448,10 +616,10 @@ def _b64_unwrap_hit(blob: str) -> str:
     # Ask the detector, do not re-describe it.
     for rule_id, title, rx, _sev, _conf, _fix in PROVIDERS:
         for m in rx.finditer(decoded):
-            if not is_dummy(m.group("secret")):
+            if not is_dummy(m.group("secret"), rule_id):
                 return title
     for m in CONNSTR.finditer(decoded):
-        if not is_dummy(m.group("secret")):
+        if not _password_reason(decoded, m):
             return "database connection string"
     return ""
 
@@ -588,7 +756,10 @@ def _set_line_keys(findings: list, values: list) -> None:
     """
     places: dict = {}
     of_rule: dict = {}
-    for finding, value in zip(findings, values):
+    pairs = list(zip(findings, values))
+    # Placeholders take the last places, so they do not move the key of a real secret.
+    pairs.sort(key=lambda pair: pair[0].filter_reason.startswith(_PLACEHOLDER_REASON))
+    for finding, value in pairs:
         place = places.setdefault(value, len(places))
         same_rule = of_rule.setdefault(finding.rule_id, {})
         finding.compute_fingerprint(same_rule.setdefault(value, len(same_rule)))
@@ -663,288 +834,347 @@ def _forward_mark(text: str, needle: str, after: int,
 # Engine entry
 # --------------------------------------------------------------------------- #
 
+def _number_second_reading(first: list, second: list) -> None:
+    """Continue the fingerprint numbers of the first reading in the second."""
+    for rule_id in ("private-key-pem", "gcp-service-account-key"):
+        nth = sum(1 for f in first if f.rule_id == rule_id)
+        for finding in second:
+            if finding.rule_id == rule_id:
+                finding.compute_fingerprint(nth)
+                nth += 1
+    taken: dict = {}
+    for finding in first:
+        if finding.fingerprint:
+            taken.setdefault((finding.rule_id, finding.line), set()).add(finding.fingerprint)
+    moved: dict = {}
+    for finding in second:
+        key = (finding.rule_id, finding.line)
+        used = taken.get(key)
+        if not used or not finding.fingerprint:
+            continue
+        old = (key, finding.fingerprint)
+        if old in moved:
+            finding.fingerprint = moved[old]
+            continue
+        if finding.fingerprint not in used:
+            used.add(finding.fingerprint)
+            continue
+        nth = len(used)
+        finding.compute_fingerprint(nth)
+        while finding.fingerprint in used:
+            nth += 1
+            finding.compute_fingerprint(nth)
+        used.add(finding.fingerprint)
+        moved[old] = finding.fingerprint
+
+
+def _scan_secrets_text(text, rel) -> list:
+    findings: list = []
+    lines = split_lines(text)
+
+    # ---- multi-line: PEM private keys ----
+    pem_nth = 0
+    pem_line_start = -1
+    pem_line_stop = -1
+    pem_line_len = 0
+    pem_line_no = 1
+    pem_counted_to = 0
+    pem_end_at = -1
+    pem_end_line = 0
+    pem_end_counted_to = 0
+    pem_end_line_no = 1
+    pem_end_none = False
+    pem_end_mark = "-----" + "END"
+    for m in PEM.finditer(text):
+        pos = m.start()
+        if pos >= pem_line_stop:
+            pem_line_start, pem_line_stop, pem_line_len = _line_at(text, pos)
+            pem_line_no += text.count("\n", pem_counted_to, pos)
+            pem_counted_to = pos
+        line_no = pem_line_no
+        end_no, pem_end_at, pem_end_line, pem_end_counted_to, pem_end_line_no, pem_end_none = (
+            _forward_mark(text, pem_end_mark, m.end(), pem_end_at, pem_end_line,
+                          pem_end_counted_to, pem_end_line_no, pem_end_none)
+        )
+        finding = Finding(
+            engine="secrets", rule_id="private-key-pem",
+            title="Private key (PEM block) committed to source",
+            severity=Severity.CRITICAL, confidence=Confidence.HIGH,
+            file=rel, line=line_no, end_line=end_no, category="SECRET",
+            description="A PEM-encoded private key block is embedded in this file. Private keys must never live in a repository.",
+            snippet="-----BEGIN ... PRIVATE KEY----- (redacted)",
+            fix="Remove the key, rotate it, and load it from a secret store or key-management service.",
+            cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
+        )
+        # The first block keeps the fingerprint interpret.py would compute.
+        # Each later block of this rule in this file gets its own nth.
+        finding.compute_fingerprint(pem_nth)
+        pem_nth += 1
+        _name_column(finding, pem_line_len, pos - pem_line_start)
+        findings.append(finding)
+
+    sa_nth = 0
+    sa_line_start = -1
+    sa_line_stop = -1
+    sa_line_len = 0
+    sa_line_no = 1
+    sa_counted_to = 0
+    sa_end_at = -1
+    sa_end_line = 0
+    sa_end_counted_to = 0
+    sa_end_line_no = 1
+    sa_end_none = False
+    for m in SA_KEY.finditer(text):
+        pos = m.start()
+        if pos >= sa_line_stop:
+            sa_line_start, sa_line_stop, sa_line_len = _line_at(text, pos)
+            sa_line_no += text.count("\n", sa_counted_to, pos)
+            sa_counted_to = pos
+        line_no = sa_line_no
+        end_no, sa_end_at, sa_end_line, sa_end_counted_to, sa_end_line_no, sa_end_none = (
+            _forward_mark(text, '"', m.end(), sa_end_at, sa_end_line,
+                          sa_end_counted_to, sa_end_line_no, sa_end_none)
+        )
+        finding = Finding(
+            engine="secrets", rule_id="gcp-service-account-key",
+            title="GCP service-account private key in JSON",
+            severity=Severity.CRITICAL, confidence=Confidence.HIGH,
+            file=rel, line=line_no, end_line=end_no, category="SECRET",
+            description="A Google Cloud service-account JSON key with an embedded private_key was found.",
+            snippet='"private_key": "-----BEGIN ... (redacted)',
+            fix="Delete and rotate the service-account key; use workload identity / ADC instead of key files.",
+            cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
+        )
+        finding.compute_fingerprint(sa_nth)
+        sa_nth += 1
+        _name_column(finding, sa_line_len, pos - sa_line_start)
+        findings.append(finding)
+
+    # ---- per-line scanning ----
+    skipped = 0
+    for i, line in enumerate(lines, start=1):
+        line_findings: list = []
+        line_secrets: list = []
+        line_starts: list = []
+        line_ats: list = []
+
+        # 🔴 A LONG LINE USED TO SKIP EVERY CHECK, AND THAT WAS AN EVASION.
+        # A breaker audit padded one line past the cap and PRAETOR exited 0
+        # on a tree holding a live-shaped AWS key -- the only trace was an
+        # INFO coverage note, which gates nothing.
+        #
+        # The cap itself is not the mistake: minified assets really are
+        # megabytes of high-entropy text, and running the ENTROPY and
+        # GENERIC passes over them floods the report with noise, which is a
+        # different way to hide a real finding.
+        #
+        # ⇒ The two passes are separated instead of the line being dropped.
+        # The ANCHORED, high-signal rules (provider patterns and connection
+        # strings) read the WHOLE line, so padding cannot hide a credential
+        # they can recognise. The noisy, unanchored passes stay capped, and
+        # the coverage note below says exactly which of the two ran.
+        #
+        # 🔴 THE FIRST REPAIR SCANNED OVERLAPPING WINDOWS AND WAS WRONG TWICE.
+        # It cost 39.8 s on one 2.9 MB minified bundle, which was a quadratic
+        # provider pattern being run once per window rather than never -- now
+        # fixed at the pattern (see `_PROVIDER_LINE_PRECONDITION`). And a
+        # fixed 512-character overlap cannot hold `CONNSTR`, whose password
+        # group is unbounded: an audit positioned a 532-character match to
+        # straddle every boundary and it escaped, while the coverage note
+        # still claimed the anchored rules had run.
+        #
+        # With the quadratic pattern gone, a whole-line pass measures the
+        # SAME as the windowed one (0.79 s on that bundle) and has no
+        # boundary to straddle. The windows existed only to bound a cost that
+        # no longer exists.
+        long_line = len(line) > _LINE_CAP
+        if long_line:
+            skipped += 1
+
+        for seg in (line,):
+            seg_low = seg.lower()
+            # provider patterns
+            for rule_id, title, rx, sev, conf, fix in PROVIDERS:
+                # See _PROVIDER_LINE_PRECONDITION. This is not an
+                # optimisation: the azure pattern no longer carries its own
+                # domain requirement, so this check IS that requirement.
+                # Applied on every line, short or long, for that reason.
+                need = _PROVIDER_LINE_PRECONDITION.get(rule_id)
+                if need is not None and need not in seg_low:
+                    continue
+                for m in rx.finditer(seg):
+                    secret = m.group("secret")
+                    if not secret:
+                        continue
+                    c = conf
+                    if _path_is_test_or_example(rel):
+                        c = Confidence.MEDIUM if conf == Confidence.HIGH else Confidence.LOW
+                    f = Finding(
+                        engine="secrets", rule_id=rule_id, title=title,
+                        severity=sev, confidence=c, file=rel, line=i, category="SECRET",
+                        specificity=PROVIDER_SPECIFICITY.get(rule_id, 0),
+                        description=f"Hard-coded credential detected: {title}.",
+                        snippet="",
+                        fix=fix, cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
+                    )
+                    if secret in KNOWN_EXAMPLES:
+                        f.filtered = True
+                        f.filter_reason = "well-known published documentation example token (not a live credential)"
+                    else:
+                        why = placeholder_reason(secret, rule_id)
+                        if why:
+                            f.filtered = True
+                            f.filter_reason = why
+                    _add_line_secret(line_findings, line_secrets, f, secret,
+                                     line_ats, m.start("secret"))
+                    line_starts.append(m.start("secret"))
+            # connection strings w/ embedded password
+            for m in CONNSTR.finditer(seg):
+                pw = m.group("secret")
+                if not pw:
+                    continue
+                f = Finding(
+                    engine="secrets", rule_id="db-connection-string-password",
+                    title="Database connection string with embedded password",
+                    severity=Severity.HIGH, confidence=Confidence.HIGH,
+                    file=rel, line=i, category="SECRET",
+                    description=f"A {m.group('scheme')} connection string embeds a password in plaintext.",
+                    snippet="",
+                    fix="Move the credential to an environment variable / secret manager and reference it; rotate the exposed password.",
+                    cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
+                )
+                why = _password_reason(seg, m)
+                if why:
+                    f.filtered = True
+                    f.filter_reason = why
+                _add_line_secret(line_findings, line_secrets, f, pw, line_ats, m.start("secret"))
+                line_starts.append(m.start("secret"))
+
+        def finish():
+            """All findings of a line show the same text."""
+            spans = credential_spans(line, () if long_line else line_secrets)
+            snippet = _line_snippet(line, line_starts + [s for s, _ in spans[:1]], line_secrets)
+            for finding in line_findings:
+                finding.snippet = snippet
+            _set_line_keys(line_findings, line_secrets)
+            for finding, at in zip(line_findings, line_ats):
+                _name_column(finding, len(line), at)
+            findings.extend(line_findings)
+
+        if long_line:
+            # The unanchored passes below stay capped. Emit what the
+            # anchored passes found and move on.
+            if line_findings:
+                finish()
+            continue
+
+        # generic keyword assignment (+ entropy gate)
+        named = None        # the line's credential spans: once, not for each match
+        for m in GENERIC.finditer(line):
+            name = m.group("name")
+            value = _generic_value(m)
+            if looks_like_placeholder(value) or is_known_fp_shape(value):
+                continue
+            if any(h in name.lower() for h in FP_NAME_HINTS):
+                continue
+            ent = shannon_entropy(value)
+            # require either meaningful entropy or a clearly secret-y name+length
+            if ent < 3.0 and len(value) < 16:
+                continue
+            conf = Confidence.MEDIUM if ent >= 3.5 else Confidence.LOW
+            # The "name" can be the end of another credential on this line.
+            if named is None:
+                named = credential_spans(line)
+            name = mask_spans(line, named, *m.span("name"))
+            _add_line_secret(line_findings, line_secrets, Finding(
+                engine="secrets", rule_id="hardcoded-secret-assignment",
+                title=f"Possible hard-coded secret assigned to `{name}`",
+                severity=Severity.MEDIUM, confidence=conf,
+                file=rel, line=i, category="SECRET",
+                # No number: it is measured from the value. interpret.py reads the first words.
+                description=(LOW_ENTROPY_TEXT if ent < 2.95 else "A secret-like value")
+                            + f" is assigned to `{name}`.",
+                snippet="",
+                fix="If this is a real credential, rotate it and load it from configuration/secret storage.",
+                cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
+            ), value, line_ats,
+               m.start("secret") if m.group("secret") is not None else m.start("secret_bare"))
+
+        # base64-wrapped secret unwrap
+        for m in B64BLOB.finditer(line):
+            blob = m.group("blob")
+            reason = _b64_unwrap_hit(blob)
+            if reason:
+                _add_line_secret(line_findings, line_secrets, Finding(
+                    engine="secrets", rule_id="base64-wrapped-secret",
+                    title=f"Base64-wrapped secret ({reason})",
+                    severity=Severity.HIGH, confidence=Confidence.MEDIUM,
+                    file=rel, line=i, category="SECRET",
+                    description=f"A base64 blob decodes to a {reason}; encoding does not protect it.",
+                    snippet="",
+                    fix="Remove and rotate the underlying credential; base64 is encoding, not encryption.",
+                    cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
+                ), blob, line_ats, m.start("blob"))
+
+        # standalone high-entropy token in a lockfile-free context (LOW confidence)
+        if not _path_is_lockfile(rel):
+            # A filtered placeholder on the line hides nothing.
+            caught = any(not f.filter_reason.startswith(_PLACEHOLDER_REASON)
+                         for f in line_findings)
+            for m in re.finditer(r"[\"'`]([A-Za-z0-9+/=_\-]{24,})[\"'`]", line):
+                tok = m.group(1)
+                if looks_like_placeholder(tok) or is_known_fp_shape(tok):
+                    continue
+                ent = shannon_entropy(tok)
+                if ent >= 4.3 and len(tok) >= 32:
+                    # avoid double-reporting something a provider already caught on this line
+                    if caught:
+                        continue
+                    caught = True
+                    _add_line_secret(line_findings, line_secrets, Finding(
+                        engine="secrets", rule_id="high-entropy-string",
+                        title="High-entropy string (possible secret)",
+                        severity=Severity.LOW, confidence=Confidence.LOW,
+                        file=rel, line=i, category="SECRET",
+                        description="A long string of high entropy may be a secret.",
+                        snippet="",
+                        fix="Confirm whether this is a credential; if so, rotate and externalize it.",
+                        cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
+                    ), tok, line_ats, m.start(1))
+        if line_findings:
+            finish()
+    if skipped:
+        findings.append(Finding(
+            engine="secrets", rule_id="secrets-long-line-skip",
+            title="Secret-scanning coverage limited by long line",
+            severity=Severity.INFO, confidence=Confidence.HIGH,
+            file=rel, line=1, category="COVERAGE",
+            description=(
+                f"{skipped} line(s) exceeded the {_LINE_CAP}-character cap. The anchored "
+                "provider and connection-string rules DID read the whole of them. "
+                "The unanchored passes -- generic keyword assignment, standalone "
+                "entropy, and base64 unwrapping -- did not, because they produce noise on "
+                "minified assets rather than signal."
+
+            ),
+            snippet=f"long_lines={skipped}; cap={_LINE_CAP}; anchored_rules=ran; unanchored_rules=skipped",
+            fix="Split oversized lines before scanning to restore full secret-detection coverage.",
+            cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
+        ))
+    return findings
+
+
 def scan(scan_files, read_text) -> list:
     findings: list = []
     for sf in scan_files:
         text = read_text(sf.abspath)
         if not text:
             continue
-        rel = sf.relpath
-        lines = split_lines(text)
-
-        # ---- multi-line: PEM private keys ----
-        pem_nth = 0
-        pem_line_start = -1
-        pem_line_stop = -1
-        pem_line_len = 0
-        pem_line_no = 1
-        pem_counted_to = 0
-        pem_end_at = -1
-        pem_end_line = 0
-        pem_end_counted_to = 0
-        pem_end_line_no = 1
-        pem_end_none = False
-        pem_end_mark = "-----" + "END"
-        for m in PEM.finditer(text):
-            pos = m.start()
-            if pos >= pem_line_stop:
-                pem_line_start, pem_line_stop, pem_line_len = _line_at(text, pos)
-                pem_line_no += text.count("\n", pem_counted_to, pos)
-                pem_counted_to = pos
-            line_no = pem_line_no
-            end_no, pem_end_at, pem_end_line, pem_end_counted_to, pem_end_line_no, pem_end_none = (
-                _forward_mark(text, pem_end_mark, m.end(), pem_end_at, pem_end_line,
-                              pem_end_counted_to, pem_end_line_no, pem_end_none)
-            )
-            finding = Finding(
-                engine="secrets", rule_id="private-key-pem",
-                title="Private key (PEM block) committed to source",
-                severity=Severity.CRITICAL, confidence=Confidence.HIGH,
-                file=rel, line=line_no, end_line=end_no, category="SECRET",
-                description="A PEM-encoded private key block is embedded in this file. Private keys must never live in a repository.",
-                snippet="-----BEGIN ... PRIVATE KEY----- (redacted)",
-                fix="Remove the key, rotate it, and load it from a secret store or key-management service.",
-                cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-            )
-            # The first block keeps the fingerprint interpret.py would compute.
-            # Each later block of this rule in this file gets its own nth.
-            finding.compute_fingerprint(pem_nth)
-            pem_nth += 1
-            _name_column(finding, pem_line_len, pos - pem_line_start)
-            findings.append(finding)
-
-        sa_nth = 0
-        sa_line_start = -1
-        sa_line_stop = -1
-        sa_line_len = 0
-        sa_line_no = 1
-        sa_counted_to = 0
-        sa_end_at = -1
-        sa_end_line = 0
-        sa_end_counted_to = 0
-        sa_end_line_no = 1
-        sa_end_none = False
-        for m in SA_KEY.finditer(text):
-            pos = m.start()
-            if pos >= sa_line_stop:
-                sa_line_start, sa_line_stop, sa_line_len = _line_at(text, pos)
-                sa_line_no += text.count("\n", sa_counted_to, pos)
-                sa_counted_to = pos
-            line_no = sa_line_no
-            end_no, sa_end_at, sa_end_line, sa_end_counted_to, sa_end_line_no, sa_end_none = (
-                _forward_mark(text, '"', m.end(), sa_end_at, sa_end_line,
-                              sa_end_counted_to, sa_end_line_no, sa_end_none)
-            )
-            finding = Finding(
-                engine="secrets", rule_id="gcp-service-account-key",
-                title="GCP service-account private key in JSON",
-                severity=Severity.CRITICAL, confidence=Confidence.HIGH,
-                file=rel, line=line_no, end_line=end_no, category="SECRET",
-                description="A Google Cloud service-account JSON key with an embedded private_key was found.",
-                snippet='"private_key": "-----BEGIN ... (redacted)',
-                fix="Delete and rotate the service-account key; use workload identity / ADC instead of key files.",
-                cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-            )
-            finding.compute_fingerprint(sa_nth)
-            sa_nth += 1
-            _name_column(finding, sa_line_len, pos - sa_line_start)
-            findings.append(finding)
-
-        # ---- per-line scanning ----
-        skipped = 0
-        for i, line in enumerate(lines, start=1):
-            line_findings: list = []
-            line_secrets: list = []
-            line_starts: list = []
-            line_ats: list = []
-
-            # 🔴 A LONG LINE USED TO SKIP EVERY CHECK, AND THAT WAS AN EVASION.
-            # A breaker audit padded one line past the cap and PRAETOR exited 0
-            # on a tree holding a live-shaped AWS key -- the only trace was an
-            # INFO coverage note, which gates nothing.
-            #
-            # The cap itself is not the mistake: minified assets really are
-            # megabytes of high-entropy text, and running the ENTROPY and
-            # GENERIC passes over them floods the report with noise, which is a
-            # different way to hide a real finding.
-            #
-            # ⇒ The two passes are separated instead of the line being dropped.
-            # The ANCHORED, high-signal rules (provider patterns and connection
-            # strings) read the WHOLE line, so padding cannot hide a credential
-            # they can recognise. The noisy, unanchored passes stay capped, and
-            # the coverage note below says exactly which of the two ran.
-            #
-            # 🔴 THE FIRST REPAIR SCANNED OVERLAPPING WINDOWS AND WAS WRONG TWICE.
-            # It cost 39.8 s on one 2.9 MB minified bundle, which was a quadratic
-            # provider pattern being run once per window rather than never -- now
-            # fixed at the pattern (see `_PROVIDER_LINE_PRECONDITION`). And a
-            # fixed 512-character overlap cannot hold `CONNSTR`, whose password
-            # group is unbounded: an audit positioned a 532-character match to
-            # straddle every boundary and it escaped, while the coverage note
-            # still claimed the anchored rules had run.
-            #
-            # With the quadratic pattern gone, a whole-line pass measures the
-            # SAME as the windowed one (0.79 s on that bundle) and has no
-            # boundary to straddle. The windows existed only to bound a cost that
-            # no longer exists.
-            long_line = len(line) > _LINE_CAP
-            if long_line:
-                skipped += 1
-
-            for seg in (line,):
-                seg_low = seg.lower()
-                # provider patterns
-                for rule_id, title, rx, sev, conf, fix in PROVIDERS:
-                    # See _PROVIDER_LINE_PRECONDITION. This is not an
-                    # optimisation: the azure pattern no longer carries its own
-                    # domain requirement, so this check IS that requirement.
-                    # Applied on every line, short or long, for that reason.
-                    need = _PROVIDER_LINE_PRECONDITION.get(rule_id)
-                    if need is not None and need not in seg_low:
-                        continue
-                    for m in rx.finditer(seg):
-                        secret = m.group("secret")
-                        if is_dummy(secret):
-                            continue
-                        c = conf
-                        if _path_is_test_or_example(rel):
-                            c = Confidence.MEDIUM if conf == Confidence.HIGH else Confidence.LOW
-                        f = Finding(
-                            engine="secrets", rule_id=rule_id, title=title,
-                            severity=sev, confidence=c, file=rel, line=i, category="SECRET",
-                            specificity=PROVIDER_SPECIFICITY.get(rule_id, 0),
-                            description=f"Hard-coded credential detected: {title}.",
-                            snippet="",
-                            fix=fix, cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-                        )
-                        if secret in KNOWN_EXAMPLES:
-                            f.filtered = True
-                            f.filter_reason = "well-known published documentation example token (not a live credential)"
-                        _add_line_secret(line_findings, line_secrets, f, secret,
-                                         line_ats, m.start("secret"))
-                        line_starts.append(m.start("secret"))
-                # connection strings w/ embedded password
-                for m in CONNSTR.finditer(seg):
-                    pw = m.group("secret")
-                    if is_dummy(pw):
-                        continue
-                    _add_line_secret(line_findings, line_secrets, Finding(
-                        engine="secrets", rule_id="db-connection-string-password",
-                        title="Database connection string with embedded password",
-                        severity=Severity.HIGH, confidence=Confidence.HIGH,
-                        file=rel, line=i, category="SECRET",
-                        description=f"A {m.group('scheme')} connection string embeds a password in plaintext.",
-                        snippet="",
-                        fix="Move the credential to an environment variable / secret manager and reference it; rotate the exposed password.",
-                        cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-                    ), pw, line_ats, m.start("secret"))
-                    line_starts.append(m.start("secret"))
-
-            def finish():
-                """All findings of a line show the same text."""
-                spans = credential_spans(line, () if long_line else line_secrets)
-                snippet = _line_snippet(line, line_starts + [s for s, _ in spans[:1]], line_secrets)
-                for finding in line_findings:
-                    finding.snippet = snippet
-                _set_line_keys(line_findings, line_secrets)
-                for finding, at in zip(line_findings, line_ats):
-                    _name_column(finding, len(line), at)
-                findings.extend(line_findings)
-
-            if long_line:
-                # The unanchored passes below stay capped. Emit what the
-                # anchored passes found and move on.
-                if line_findings:
-                    finish()
-                continue
-
-            # generic keyword assignment (+ entropy gate)
-            named = None        # the line's credential spans: once, not for each match
-            for m in GENERIC.finditer(line):
-                name = m.group("name")
-                value = _generic_value(m)
-                if looks_like_placeholder(value) or is_known_fp_shape(value):
-                    continue
-                if any(h in name.lower() for h in FP_NAME_HINTS):
-                    continue
-                ent = shannon_entropy(value)
-                # require either meaningful entropy or a clearly secret-y name+length
-                if ent < 3.0 and len(value) < 16:
-                    continue
-                conf = Confidence.MEDIUM if ent >= 3.5 else Confidence.LOW
-                # The "name" can be the end of another credential on this line.
-                if named is None:
-                    named = credential_spans(line)
-                name = mask_spans(line, named, *m.span("name"))
-                _add_line_secret(line_findings, line_secrets, Finding(
-                    engine="secrets", rule_id="hardcoded-secret-assignment",
-                    title=f"Possible hard-coded secret assigned to `{name}`",
-                    severity=Severity.MEDIUM, confidence=conf,
-                    file=rel, line=i, category="SECRET",
-                    # No number: it is measured from the value. interpret.py reads the first words.
-                    description=(LOW_ENTROPY_TEXT if ent < 2.95 else "A secret-like value")
-                                + f" is assigned to `{name}`.",
-                    snippet="",
-                    fix="If this is a real credential, rotate it and load it from configuration/secret storage.",
-                    cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-                ), value, line_ats,
-                   m.start("secret") if m.group("secret") is not None else m.start("secret_bare"))
-
-            # base64-wrapped secret unwrap
-            for m in B64BLOB.finditer(line):
-                blob = m.group("blob")
-                reason = _b64_unwrap_hit(blob)
-                if reason:
-                    _add_line_secret(line_findings, line_secrets, Finding(
-                        engine="secrets", rule_id="base64-wrapped-secret",
-                        title=f"Base64-wrapped secret ({reason})",
-                        severity=Severity.HIGH, confidence=Confidence.MEDIUM,
-                        file=rel, line=i, category="SECRET",
-                        description=f"A base64 blob decodes to a {reason}; encoding does not protect it.",
-                        snippet="",
-                        fix="Remove and rotate the underlying credential; base64 is encoding, not encryption.",
-                        cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-                    ), blob, line_ats, m.start("blob"))
-
-            # standalone high-entropy token in a lockfile-free context (LOW confidence)
-            if not _path_is_lockfile(rel):
-                for m in re.finditer(r"[\"'`]([A-Za-z0-9+/=_\-]{24,})[\"'`]", line):
-                    tok = m.group(1)
-                    if looks_like_placeholder(tok) or is_known_fp_shape(tok):
-                        continue
-                    ent = shannon_entropy(tok)
-                    if ent >= 4.3 and len(tok) >= 32:
-                        # avoid double-reporting something a provider already caught on this line
-                        if line_findings:
-                            continue
-                        _add_line_secret(line_findings, line_secrets, Finding(
-                            engine="secrets", rule_id="high-entropy-string",
-                            title="High-entropy string (possible secret)",
-                            severity=Severity.LOW, confidence=Confidence.LOW,
-                            file=rel, line=i, category="SECRET",
-                            description="A long string of high entropy may be a secret.",
-                            snippet="",
-                            fix="Confirm whether this is a credential; if so, rotate and externalize it.",
-                            cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-                        ), tok, line_ats, m.start(1))
-            if line_findings:
-                finish()
-        if skipped:
-            findings.append(Finding(
-                engine="secrets", rule_id="secrets-long-line-skip",
-                title="Secret-scanning coverage limited by long line",
-                severity=Severity.INFO, confidence=Confidence.HIGH,
-                file=rel, line=1, category="COVERAGE",
-                description=(
-                    f"{skipped} line(s) exceeded the {_LINE_CAP}-character cap. The anchored "
-                    "provider and connection-string rules DID read the whole of them. "
-                    "The unanchored passes -- generic keyword assignment, standalone "
-                    "entropy, and base64 unwrapping -- did not, because they produce noise on "
-                    "minified assets rather than signal."
-
-                ),
-                snippet=f"long_lines={skipped}; cap={_LINE_CAP}; anchored_rules=ran; unanchored_rules=skipped",
-                fix="Split oversized lines before scanning to restore full secret-detection coverage.",
-                cwe=CWE_SECRET, owasp=OWASP_SECRET, references=REF_SECRET,
-            ))
+        first = _scan_secrets_text(text, sf.relpath)
+        extra = reading_without_nuls(text)
+        if extra != text:
+            second = drop_second_reading(first, _scan_secrets_text(extra, sf.relpath))
+            _number_second_reading(first, second)
+            first.extend(second)
+        findings.extend(first)
     return findings

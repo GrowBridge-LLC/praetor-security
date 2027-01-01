@@ -121,6 +121,7 @@ def test_no_engine_calls_subprocess_run_directly():
     allowance is added.
     """
     root = pathlib.Path(__file__).resolve().parent.parent
+    scanned, offenders = _direct_process_offenders(root)
     required = {
         "scripts/engine_sast.py",
         "scripts/engine_sca.py",
@@ -128,7 +129,34 @@ def test_no_engine_calls_subprocess_run_directly():
         "scripts/engine_aisec.py",
         "scripts/praetor.py",
     }
-    allowed_calls = {("scripts/core.py", 472)}
+
+    # Anti-vacuity: a guard that silently scanned nothing passes forever.
+    assert len(scanned) >= len(required), (
+        f"guard scanned only {len(scanned)} files; expected at least {len(required)}"
+    )
+    missing = required - scanned
+    assert not missing, f"guard missed required engine files: {sorted(missing)}"
+    assert not offenders, (
+        "an engine uses a process primitive directly. Use core.run_tool so external "
+        "analysis tools share explicit UTF-8 decoding, replacement errors, timeout, "
+        "and cwd handling. Offenders:\n  " + "\n  ".join(offenders)
+    )
+
+
+#: Line-pinned allowances. Source movement fails closed and forces review.
+#: ``scripts/core.py`` is the UTF-8 ``run_tool`` helper.
+#: ``scripts/praetor.py`` starts PRAETOR's own scan_worker.py in isolated mode,
+#: with a fixed argument list, in a private folder outside each scanned tree;
+#: the text it answers is JSON and is checked.
+_ALLOWED_PROCESS_CALLS = {
+    ("scripts/core.py", 472),
+    ("scripts/praetor.py", 779),
+}
+
+
+def _direct_process_offenders(root, allowed_calls=None):
+    if allowed_calls is None:
+        allowed_calls = _ALLOWED_PROCESS_CALLS
 
     def is_os_process_name(name):
         return name in {"system", "popen"} or name.startswith(
@@ -202,15 +230,20 @@ def test_no_engine_calls_subprocess_run_directly():
             if (rel, node.lineno) in allowed_calls:
                 continue
             offenders.append(f"{rel}:{node.lineno}: {lines[node.lineno - 1].strip()}")
+    return scanned, offenders
 
-    # Anti-vacuity: a guard that silently scanned nothing passes forever.
-    assert len(scanned) >= len(required), (
-        f"guard scanned only {len(scanned)} files; expected at least {len(required)}"
-    )
-    missing = required - scanned
-    assert not missing, f"guard missed required engine files: {sorted(missing)}"
-    assert not offenders, (
-        "an engine uses a process primitive directly. Use core.run_tool so external "
-        "analysis tools share explicit UTF-8 decoding, replacement errors, timeout, "
-        "and cwd handling. Offenders:\n  " + "\n  ".join(offenders)
-    )
+
+def test_a_second_popen_in_praetor_is_not_allowed(tmp_path):
+    """The worker allowance is one line. A second Popen in praetor.py is red."""
+    root = pathlib.Path(__file__).resolve().parent.parent
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for path in sorted((root / "scripts").glob("*.py")):
+        (scripts / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    praetor_py = scripts / "praetor.py"
+    source = praetor_py.read_text(encoding="utf-8")
+    praetor_py.write_text(source + "\nsubprocess.Popen(['true'])\n", encoding="utf-8")
+    _scanned, offenders = _direct_process_offenders(tmp_path)
+    extra = [item for item in offenders if item.startswith("scripts/praetor.py:")]
+    assert extra, offenders
+    assert any("Popen" in item for item in extra), extra

@@ -39,7 +39,11 @@ import unicodedata
 import urllib.parse
 
 from core import (Finding, Severity, Confidence, split_lines, GIT_HOOK_NAMES, TEXT_NAMES,
-                  cut_snippet, mask_runs)
+                  cut_snippet, mask_runs, python_coding_cookie, python_reads_other_text,
+                  python_encoding_is_ascii_safe, report_path, reading_without_nuls,
+                  drop_second_reading)
+import core
+import lexctx
 
 _JSON_WS = " \t\n\r"
 
@@ -202,6 +206,56 @@ def _scan_unicode(text: str, rel: str) -> list:
             cwe="CWE-1007", owasp="LLM01: Prompt Injection", references=[REF_LLM],
         ))
     return out
+
+
+_PYTHON_SOURCE_SUFFIXES = (".py", ".pyi", ".pyw")
+_ENCODING_HIGH_TEXT = (
+    "The file declares the source encoding {name}. Python decodes the file "
+    "with it before it runs, so Python can run other code than PRAETOR and "
+    "a reader see."
+)
+_ENCODING_MEDIUM_TEXT = (
+    "The file declares the source encoding {name}. ASCII text stays the same "
+    "with it; other characters can differ from what PRAETOR and a reader see."
+)
+_ENCODING_FIX = "Store the file as UTF-8 and take the coding line out."
+
+
+def _python_source_rel(rel: str) -> bool:
+    name = report_path(str(rel or "")).rsplit("/", 1)[-1].lower()
+    return name.endswith(_PYTHON_SOURCE_SUFFIXES)
+
+
+def _scan_source_encoding(text: str, rel: str) -> list:
+    """One finding when a Python file names an encoding we do not read as.
+
+    The cookie reader is `core.python_coding_cookie`. A `#!` line is not
+    this rule. The name is target text: masked and cut to 40 characters.
+    """
+    if not _python_source_rel(rel) or not python_reads_other_text(text):
+        return []
+    cookie = python_coding_cookie(text)
+    if cookie is None:
+        return []
+    raw_name, line = cookie
+    shown = cut_snippet(raw_name, 40)
+    safe_ascii = python_encoding_is_ascii_safe(raw_name)
+    severity = Severity.MEDIUM if safe_ascii else Severity.HIGH
+    confidence = Confidence.MEDIUM if safe_ascii else Confidence.HIGH
+    message = _ENCODING_MEDIUM_TEXT if safe_ascii else _ENCODING_HIGH_TEXT
+    return [Finding(
+        engine="aisec", rule_id="python-source-encoding-hides-code",
+        title="Python source encoding can hide code",
+        severity=severity, confidence=confidence,
+        file=rel, line=line, end_line=line, category="HIDDEN_CONTENT",
+        description=message.format(name=shown),
+        snippet=cut_snippet(
+            (split_lines(text)[line - 1] if 1 <= line <= len(split_lines(text))
+             else raw_name).strip(),
+            200),
+        fix=_ENCODING_FIX,
+        cwe="CWE-506", owasp="LLM01: Prompt Injection", references=[REF_LLM],
+    )]
 
 
 # --------------------------------------------------------------------------- #
@@ -1025,7 +1079,7 @@ def is_agent_config_path(relpath: str) -> bool:
     walk. Deliberately name-based and narrow: the prose rules stay out of
     vendored trees, where they would be cost and noise rather than signal.
     """
-    low_rel = (relpath or "").replace("\\", "/").lower()
+    low_rel = report_path(relpath or "").lower()
     base = os.path.basename(low_rel)
     return (
         _is_agent_hook_config(low_rel, base)
@@ -1039,7 +1093,16 @@ def is_agent_config_path(relpath: str) -> bool:
 # covered `commit-msg`, `pre-receive`, `update` and the rest. That broad clause
 # is gone (it was matching agent/plugin hook directories -- see `_is_git_hook`),
 # so completeness is now load-bearing, and a second copy would rot.
-NPM_LIFECYCLE = re.compile(r"(?i)\"(preinstall|install|postinstall|prepare|prepublish)\"\s*:\s*\"([^\"]+)\"")
+#: The body of a JSON string. `\.` takes an escaped character, also an escaped quote.
+_JSON_BODY = r"((?:[^\"\\]+|\\.)+)"
+_NPM_HEAD_SRC = r"(?i)\"(preinstall|install|postinstall|prepare|prepublish)\"\s*:\s*\""
+_HOOK_HEAD_SRC = r"(?i)\"(command)\"\s*:\s*\""
+NPM_LIFECYCLE = re.compile(_NPM_HEAD_SRC + _JSON_BODY + r"\"", re.DOTALL)
+_NPM_HEAD = re.compile(_NPM_HEAD_SRC)
+_HOOK_HEAD = re.compile(_HOOK_HEAD_SRC)
+_NPM_KEYS = re.compile(r"(?i)preinstall|install|postinstall|prepare|prepublish")
+_HOOK_KEY = re.compile(r"(?i)command")
+_ARGS_KEY = re.compile(r"(?i)args")
 
 # Evidence for `git-hook-network-exec`, split so the rule cannot fire without the
 # thing its own name asserts.
@@ -1081,6 +1144,41 @@ OPAQUE_EXEC_IN_HOOK = re.compile(
 )
 
 
+def _git_hook_named_match(text: str, rel: str):
+    """The match the one git-hook finding names, or None.
+
+    Several matches still give one finding. It names the first match that
+    does not stand on a whole-line comment of Python. If every match stands
+    on such a comment, it names the first match. The finding stays active
+    in both cases.
+
+    The file is classified at most one time. Lines are counted on the way
+    through the matches, and the walk stops at the first match that is not
+    a comment.
+    """
+    matches = sorted(
+        list(NETWORK_IN_HOOK.finditer(text)) + list(OPAQUE_EXEC_IN_HOOK.finditer(text)),
+        key=lambda hit: (hit.start(), hit.end()),
+    )
+    if not matches:
+        return None
+    lines = split_lines(text)
+    labels = None
+    if _python_source_rel(rel):
+        labels = lexctx.classify_lines(text, rel)
+    pos = 0
+    line = 1
+    for hit in matches:
+        start = hit.start()
+        if start > pos:
+            line += text.count("\n", pos, start)
+            pos = start
+        if (labels is None or line > len(lines) or line > len(labels)
+                or labels[line - 1] != lexctx.COMMENT):
+            return hit
+    return matches[0]
+
+
 def _is_git_hook(base: str) -> bool:
     """True only for a file git would really run as a hook.
 
@@ -1119,19 +1217,407 @@ def _hook_range_is_safe(text: str) -> bool:
     return not saw_both
 
 
-def _scan_hooks(text: str, rel: str) -> list:
+_JSON_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f",
+                 "n": "\n", "r": "\r", "t": "\t"}
+_HEX4 = re.compile(r"[0-9A-Fa-f]{4}")
+_JSON_MARK = re.compile(r'["{}\[\]:,/]')
+_JSON_STRING = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"', re.DOTALL)
+_SPACE_RUN = re.compile(r"\s*")
+_UNPRINTABLE = ("Cc", "Cf", "Cs", "Zl", "Zp")
+
+
+def _json_unescape(raw: str) -> str:
+    """The decoded value of a JSON string body. An invalid escape gives `raw` back."""
+    at = raw.find("\\")
+    if at < 0:
+        return raw
+    parts = []
+    done = 0
+    n = len(raw)
+    while at >= 0:
+        parts.append(raw[done:at])
+        if at + 1 >= n:
+            return raw
+        ch = raw[at + 1]
+        if ch in _JSON_ESCAPES:
+            parts.append(_JSON_ESCAPES[ch])
+            done = at + 2
+        elif ch == "u" and _HEX4.match(raw, at + 2):
+            cp = int(raw[at + 2:at + 6], 16)
+            done = at + 6
+            if 0xD800 <= cp <= 0xDBFF and raw.startswith("\\u", done) and _HEX4.match(raw, done + 2):
+                low = int(raw[done + 2:done + 6], 16)
+                if 0xDC00 <= low <= 0xDFFF:
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+                    done += 6
+            parts.append(chr(cp))
+        else:
+            return raw
+        at = raw.find("\\", done)
+    parts.append(raw[done:])
+    return "".join(parts)
+
+
+def _clean_decoded(value: str) -> str:
+    """A decoded value for a snippet: control characters and line ends become spaces."""
+    if value.isprintable():
+        return value
+    return "".join(" " if unicodedata.category(ch) in _UNPRINTABLE else ch for ch in value)
+
+
+class _JsonString:
+    """One JSON string token: its place, its raw body and its decoded value."""
+    __slots__ = ("start", "end", "raw", "value")
+
+    def __init__(self, start, end, raw):
+        self.start = start
+        self.end = end
+        self.raw = raw
+        self.value = _json_unescape(raw)
+
+
+class _HookArgs:
+    """The text parts of the `args` of one object, read one time."""
+    __slots__ = ("text", "dangerous", "head", "decoded")
+
+    def __init__(self, parts):
+        self.text = " ".join(p.value for p in parts)
+        self.dangerous = bool(EXEC_IN_HOOK.search(self.text))
+        self.head = self.text.lstrip()[:2]
+        self.decoded = any(p.value != p.raw for p in parts)
+
+    def makes_dangerous(self, cmd: str) -> bool:
+        if self.dangerous:
+            return True
+        tail = cmd.rstrip()
+        # Only the last word of the command can join the first word of the args.
+        cut = len(tail)
+        while cut > 0 and (tail[cut - 1].isalnum() or tail[cut - 1] == "."):
+            cut -= 1
+        return bool(EXEC_IN_HOOK.search(tail[cut:] + " " + self.head))
+
+    def joined(self, cmd: str) -> str:
+        """The command and the args, cut where a snippet no longer needs more."""
+        room = core.SNIPPET_RECOGNISE_MAX + 1
+        return cmd + " " + self.text[:max(room - len(cmd), 1)]
+
+
+class _JsonBox:
+    __slots__ = ("is_object", "commands", "args", "args_of")
+
+    def __init__(self, is_object, args_of=None):
+        self.is_object = is_object
+        self.commands = []
+        self.args = []
+        self.args_of = args_of
+
+
+class _JsonRead:
+    """The JSON strings of a text, and each key with its string value."""
+    __slots__ = ("strings", "pairs", "args")
+
+    def __init__(self):
+        self.strings = []
+        self.pairs = []         # (key, value)
+        self.args = {}          # start of a command key -> _HookArgs
+
+
+def _skip_gap(text: str, at: int) -> int:
+    """Skip whitespace and comments from `at`."""
+    n = len(text)
+    while True:
+        at = _SPACE_RUN.match(text, at).end()
+        if at + 1 < n and text[at] == "/":
+            nxt = text[at + 1]
+            if nxt == "/":
+                stop = text.find("\n", at + 2)
+                if stop < 0:
+                    return n
+                at = stop + 1
+                continue
+            if nxt == "*":
+                stop = text.find("*/", at + 2)
+                if stop < 0:
+                    return n
+                at = stop + 2
+                continue
+        return at
+
+
+def _close_box(box: _JsonBox, read: _JsonRead) -> None:
+    if box.commands and box.args:
+        args = _HookArgs(box.args)
+        for start in box.commands:
+            read.args[start] = args
+
+
+def _read_json_strings(text: str) -> _JsonRead:
+    """Read the JSON strings of `text` one time, in linear time.
+
+    The text need not be strict JSON. Comments are skipped. A string followed
+    by a colon is a key. A string right after that colon is its value.
+    """
+    read = _JsonRead()
+    n = len(text)
+    stack = [_JsonBox(False)]
+    key = None          # the key whose value comes next
+    at = 0
+    search = _JSON_MARK.search
+    while at < n:
+        m = search(text, at)
+        if m is None:
+            break
+        at = m.start()
+        ch = text[at]
+        if ch == '"':
+            s = _JSON_STRING.match(text, at)
+            if s is None:
+                break
+            tok = _JsonString(at, s.end(), s.group(1))
+            read.strings.append(tok)
+            box = stack[-1]
+            after = _skip_gap(text, tok.end)
+            if after < n and text[after] == ":":
+                key = tok
+                at = _skip_gap(text, after + 1)
+                if at < n and text[at] not in '"{[':
+                    key = None
+                continue
+            if key is not None:
+                read.pairs.append((key, tok))
+                if box.is_object:
+                    name = key.value
+                    if len(name) == 7 and _HOOK_KEY.fullmatch(name):
+                        box.commands.append(key.start)
+                    elif len(name) == 4 and _ARGS_KEY.fullmatch(name):
+                        box.args.append(tok)
+                key = None
+            if box.args_of is not None:
+                box.args_of.args.append(tok)
+            at = after
+            continue
+        if ch == "{" or ch == "[":
+            box = stack[-1]
+            owner = box.args_of
+            if (owner is None and key is not None and box.is_object
+                    and len(key.value) == 4 and _ARGS_KEY.fullmatch(key.value)):
+                owner = box
+            stack.append(_JsonBox(ch == "{", owner))
+            key = None
+        elif ch == "}" or ch == "]":
+            if len(stack) > 1:
+                _close_box(stack.pop(), read)
+            key = None
+        elif ch == "/":
+            nxt = text[at + 1] if at + 1 < n else ""
+            if nxt == "/" or nxt == "*":
+                at = _skip_gap(text, at)
+                continue
+            key = None
+        else:
+            key = None
+        at += 1
+    while stack:
+        _close_box(stack.pop(), read)
+    return read
+
+
+_JSON_STOP = re.compile(r'["\\]')
+_JSON_STOP_LINE = re.compile(r'["\\\n]')
+
+
+def _json_closes(text: str, starts: list, one_line: bool) -> list:
+    """For each start of a string body, the place of its closing quote, or -1.
+
+    `\\.` takes two characters. Starts are in rising order. The walk goes from
+    the right, so each quote and backslash is read one time.
+    """
+    n = len(text)
+    stop = _JSON_STOP_LINE if one_line else _JSON_STOP
+    marks = [m.start() for m in stop.finditer(text, starts[0])]
+    # close_at[k]: the closing quote for a body that starts at marks[k].
+    count = len(marks)
+    close_at = [-1] * count
+    for k in range(count - 1, -1, -1):
+        p = marks[k]
+        ch = text[p]
+        if ch == '"':
+            close_at[k] = p
+        elif ch == "\\" and p + 1 < n and not (one_line and text[p + 1] == "\n"):
+            j = k + 1
+            if j < count and marks[j] == p + 1:
+                j += 1
+            close_at[k] = close_at[j] if j < count else -1
+    out = []
+    k = 0
+    for start in starts:
+        while k < len(marks) and marks[k] < start:
+            k += 1
+        out.append(close_at[k] if k < len(marks) else -1)
+    return out
+
+
+def _pattern_pairs(text: str, head, seen: set, one_line: bool):
+    """The second way: key and value pairs that a pattern finds at every place.
+
+    Places in `seen` are left out. Yields (start, end, key, value, dangerous).
+    """
+    heads = []
+    at = 0
+    while True:
+        m = head.search(text, at)
+        if m is None:
+            break
+        at = m.start() + 1
+        if m.start() not in seen:
+            heads.append((m.start(), m.end(), m.group(1)))
+    if not heads:
+        return
+    closes = _json_closes(text, [h[1] for h in heads], one_line)
+    n = len(text)
+    # Several starts can share one end. Decode and judge that span one time.
+    shared = {}
+    for (key_at, body_at, name), close in zip(heads, closes):
+        to_end = False
+        if close < 0:
+            # Across lines, a missing quote takes the rest of the text.
+            if one_line or body_at >= n:
+                continue
+            close = n
+            to_end = True
+        elif close <= body_at:
+            continue
+        seen.add(key_at)
+        span_end = close if to_end else close + 1
+        span = shared.get(close)
+        if span is None:
+            raw = text[body_at:close]
+            value = _json_unescape(raw)
+            hit = EXEC_IN_HOOK.search(value)
+            shared[close] = [body_at, raw, value, hit is not None, None, -1, span_end]
+            yield key_at, span_end, name, value, hit is not None, value != raw
+            continue
+        first, raw, value, any_hit, offsets, last, span_end = span
+        if offsets is None:
+            offsets = span[4] = _decoded_offsets(raw, value)
+            if any_hit:
+                for hit in EXEC_IN_HOOK.finditer(value):
+                    last = hit.end()
+                span[5] = last
+        off = offsets[body_at - first] if offsets else body_at - first
+        part = value[off:off + core.SNIPPET_RECOGNISE_MAX + 1]
+        yield key_at, span_end, name, part, last > off, value != raw
+
+
+def _decoded_offsets(raw: str, value: str):
+    """For each place of `raw`, the place in its decoded `value`."""
+    if value == raw:
+        return []
+    offsets = [0] * (len(raw) + 1)
+    i = j = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] != "\\":
+            offsets[i] = j
+            i += 1
+            j += 1
+            continue
+        width = 2
+        if raw[i + 1] == "u":
+            width = 6
+            if ord(value[j]) > 0xFFFF:
+                width = 12
+        for k in range(i, i + width):
+            offsets[k] = j
+        i += width
+        j += 1
+    offsets[n] = j
+    return offsets
+
+
+class _Lines:
+    """Line numbers for places that mostly rise."""
+    __slots__ = ("text", "at", "line")
+
+    def __init__(self, text):
+        self.text = text
+        self.at = 0
+        self.line = 1
+
+    def of(self, index: int) -> int:
+        if index >= self.at:
+            self.line += self.text.count("\n", self.at, index)
+        else:
+            self.line -= self.text.count("\n", index, self.at)
+        self.at = index
+        return self.line
+
+
+def _hook_pairs(text: str, read: _JsonRead, keys, head, one_line_too: bool) -> list:
+    """Each place of a wanted key with a string value, one time, in file order."""
+    found = []
+    seen = set()
+    for key, val in read.pairs:
+        if not keys.fullmatch(key.value):
+            continue
+        seen.add(key.start)
+        if not val.raw:
+            continue
+        cmd = val.value
+        decoded = cmd != val.raw
+        dangerous = bool(EXEC_IN_HOOK.search(cmd))
+        args = read.args.get(key.start)
+        if args is not None:
+            if not dangerous and args.makes_dangerous(cmd):
+                dangerous = True
+                cmd = args.joined(cmd)
+                decoded = decoded or args.decoded
+            elif decoded or args.decoded:
+                cmd = args.joined(cmd)
+                decoded = True
+        found.append((key.start, val.end, key.value, cmd, dangerous, decoded))
+    extra = list(_pattern_pairs(text, head, seen, False))
+    if one_line_too:
+        extra.extend(_pattern_pairs(text, head, seen, True))
+    if extra:
+        found.extend(extra)
+        found.sort(key=lambda row: row[0])
+    return found
+
+
+def _scan_hooks(text: str, rel: str, read: _JsonRead = None) -> list:
     out: list = []
-    low_rel = rel.lower()
-    base = os.path.basename(low_rel)
+    low_rel = report_path(rel).lower()
+    base = low_rel.rsplit("/", 1)[-1]
 
     # --- agent hook config (Claude .claude/*, Cursor .cursor/hooks.json, ...) ---
-    if _is_agent_hook_config(low_rel, base) and AGENT_HOOK_EVENTS.search(text) and '"command"' in text.lower():
+    if _is_agent_hook_config(low_rel, base):
+        has_event = bool(AGENT_HOOK_EVENTS.search(text))
+        has_command = '"command"' in text.lower()
+        if (has_event and has_command) or "\\" in text:
+            if read is None:
+                read = _read_json_strings(text)
+            if not has_event:
+                has_event = any(s.value != s.raw and AGENT_HOOK_EVENTS.search(s.value)
+                                for s in read.strings)
+            if not has_command:
+                has_command = any(_HOOK_KEY.fullmatch(k.value) for k, _v in read.pairs)
+    else:
+        has_event = has_command = False
+    if has_event and has_command:
         hook_end_ok = _hook_range_is_safe(text)
-        for m in re.finditer(r"(?i)\"command\"\s*:\s*\"([^\"]+)\"", text):
-            cmd = m.group(1)
-            ln = text.count("\n", 0, m.start()) + 1
-            end_ln = _line_of_match_end(text, m) if hook_end_ok else 0
-            dangerous = bool(EXEC_IN_HOOK.search(cmd))
+        # The first way reads the JSON strings. The second way is the pattern,
+        # for text the first way does not read. A value can cross a line end,
+        # so a `"command": "` at the end of one line can eat the real command
+        # on the next. A third look keeps the value on one line. One place
+        # yields one finding.
+        lines = _Lines(text)
+        for start, end, _key, cmd, dangerous, decoded in _hook_pairs(
+                text, read, _HOOK_KEY, _HOOK_HEAD, True):
+            ln = lines.of(start)
+            end_ln = lines.of(end - 1) if hook_end_ok else 0
+            if decoded:
+                cmd = _clean_decoded(cmd)
             out.append(Finding(
                 engine="aisec",
                 # ⚠️ BOTH ids renamed together. Renaming only the bare id would have
@@ -1156,7 +1642,7 @@ def _scan_hooks(text: str, rel: str) -> list:
     if _is_git_hook(base):
         net = NETWORK_IN_HOOK.search(text)
         opaque = OPAQUE_EXEC_IN_HOOK.search(text)
-        m = net or opaque
+        m = _git_hook_named_match(text, rel)
         if m:
             ln = text.count("\n", 0, m.start()) + 1
             got = [n for n, hit in (("network access", net), ("execution of opaque/fetched content", opaque)) if hit]
@@ -1178,12 +1664,16 @@ def _scan_hooks(text: str, rel: str) -> list:
 
     # --- npm lifecycle scripts ---
     if base == "package.json":
-        for m in NPM_LIFECYCLE.finditer(text):
-            phase, cmd = m.group(1), m.group(2)
-            ln = text.count("\n", 0, m.start()) + 1
-            end_ln = _line_of_match_end(text, m)
-            dangerous = bool(EXEC_IN_HOOK.search(cmd))
+        if read is None:
+            read = _read_json_strings(text)
+        lines = _Lines(text)
+        for start, end, phase, cmd, dangerous, decoded in _hook_pairs(
+                text, read, _NPM_KEYS, _NPM_HEAD, False):
             if dangerous:
+                ln = lines.of(start)
+                end_ln = lines.of(end - 1)
+                if decoded:
+                    cmd = _clean_decoded(cmd)
                 out.append(Finding(
                     engine="aisec", rule_id="npm-lifecycle-exec",
                     title=f"npm '{phase}' lifecycle script runs network/exec",
@@ -1260,24 +1750,51 @@ MCP_REMOTE_EXEC = re.compile(
 )
 
 
-def _mcp_line_of(text: str, name: str) -> int:
+def _escaped_json_keys(text: str, read: _JsonRead) -> dict:
+    """Each key written with a JSON escape: decoded name -> [(start, after the colon)]."""
+    keys = {}
+    n = len(text)
+    for s in read.strings:
+        if s.value == s.raw:
+            continue
+        after = _skip_gap(text, s.end)
+        if after < n and text[after] == ":":
+            keys.setdefault(s.value, []).append((s.start, after + 1))
+    return keys
+
+
+def _mcp_key_at(matched, name: str, keys: dict = None, start: int = 0, stop: int = None):
+    """(start, after the colon) of the first key `name`, raw or escaped, or None."""
+    place = (start + matched.start(), start + matched.end()) if matched else None
+    if keys and name in keys:
+        for at, after in keys[name]:
+            if at < start:
+                continue
+            if (stop is None or after <= stop) and (place is None or at < place[0]):
+                place = (at, after)
+            break
+    return place
+
+
+def _mcp_line_of(text: str, name: str, keys: dict = None) -> int:
     m = re.search(r'"' + re.escape(name) + r'"\s*:', text)
-    return text.count("\n", 0, m.start()) + 1 if m else 1
+    place = _mcp_key_at(m, name, keys)
+    return text.count("\n", 0, place[0]) + 1 if place else 1
 
 
 _MCP_SERVERS_KEY = re.compile(r'"mcpServers"\s*:')
 
 
-def _mcp_servers_span(text: str, data) -> tuple:
+def _mcp_servers_span(text: str, data, keys: dict = None) -> tuple:
     """Start and stop of the first mcpServers value, or None when it is not trusted.
 
     The first `"mcpServers"` in the file can be a decoy. The decoded value must
     dump equal to the object the rules judged.
     """
-    matched = _MCP_SERVERS_KEY.search(text)
-    if not matched:
+    place = _mcp_key_at(_MCP_SERVERS_KEY.search(text), "mcpServers", keys)
+    if not place:
         return None
-    start = _skip_json_ws(text, matched.end())
+    start = _skip_json_ws(text, place[1])
     try:
         value, stop = json.JSONDecoder().raw_decode(text, start)
     except (ValueError, RecursionError):
@@ -1288,19 +1805,20 @@ def _mcp_servers_span(text: str, data) -> tuple:
     return start, stop
 
 
-def _mcp_end_line(text: str, span, name: str, cfg, line: int) -> int:
+def _mcp_end_line(text: str, span, name: str, cfg, line: int, keys: dict = None) -> int:
     """End line of one MCP server value, or 0 when the range is not sure."""
     if not span:
         return 0
     start, stop = span
     region = text[start:stop]
     matched = re.search(r'"' + re.escape(str(name)) + r'"\s*:', region)
-    if not matched:
+    place = _mcp_key_at(matched, str(name), keys, start, stop)
+    if not place:
         return 0
-    key_at = start + matched.start()
+    key_at = place[0]
     if _line_of_char(text, key_at) != line:
         return 0
-    value_at = _skip_json_ws(text, start + matched.end())
+    value_at = _skip_json_ws(text, place[1])
     try:
         value, end = json.JSONDecoder().raw_decode(text, value_at)
     except (ValueError, RecursionError):
@@ -1339,7 +1857,7 @@ def _mcp_unparsed_is_in_scope(rel: str) -> bool:
     file, and never opens a file named exactly `.json`, `.jsonc` or
     `.json5`, so those parse failures produce no CLI finding.
     """
-    base = os.path.basename(rel.lower())
+    base = report_path(rel).lower().rsplit("/", 1)[-1]
     if base in MCP_MANIFEST_NAMES:
         return True
     # endswith, not splitext: splitext(".json") yields no extension, so a
@@ -1380,11 +1898,18 @@ def _mcp_unparsed_finding(rel: str, reason: str) -> Finding:
     )
 
 
-def _scan_mcp(text: str, rel: str) -> list:
+def _scan_mcp(text: str, rel: str, read: _JsonRead = None) -> list:
     """Flag MCP servers a manifest would auto-start, and credentials handed to them."""
-    base = os.path.basename(rel.lower())
+    base = report_path(rel).lower().rsplit("/", 1)[-1]
+    keys = None
     if base not in MCP_MANIFEST_NAMES and '"mcpServers"' not in text:
-        return []
+        if "\\" not in text:
+            return []
+        if read is None:
+            read = _read_json_strings(text)
+        keys = _escaped_json_keys(text, read)
+        if "mcpServers" not in keys:
+            return []
     parse_text = _mcp_strip_leading_bom(text)
     try:
         data = json.loads(parse_text)
@@ -1404,11 +1929,15 @@ def _scan_mcp(text: str, rel: str) -> list:
         return []
 
     out: list = []
-    servers_span = _mcp_servers_span(text, data)
+    if keys is None and "\\" in text:
+        if read is None:
+            read = _read_json_strings(text)
+        keys = _escaped_json_keys(text, read)
+    servers_span = _mcp_servers_span(text, data, keys)
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
             continue
-        ln = _mcp_line_of(text, str(name))
+        ln = _mcp_line_of(text, str(name), keys)
         command = str(cfg.get("command", ""))
         args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
         invocation = " ".join([command] + [str(a) for a in args]).strip()
@@ -1416,7 +1945,7 @@ def _scan_mcp(text: str, rel: str) -> list:
             continue
 
         remote = bool(MCP_REMOTE_EXEC.search(invocation))
-        end_ln = _mcp_end_line(text, servers_span, str(name), cfg, ln)
+        end_ln = _mcp_end_line(text, servers_span, str(name), cfg, ln, keys)
         out.append(Finding(
             engine="aisec",
             rule_id="mcp-server-autostart-remote" if remote else "mcp-server-autostart",
@@ -1501,6 +2030,124 @@ def _load_flag_allowlist(path: str | None, root: str | None) -> dict:
     return entries
 
 
+def _decoded_flags(text: str, rel: str, read: _JsonRead) -> dict:
+    """Line -> (match, decoded value) of the first escaped JSON string with a permission flag."""
+    found = {}
+    if read is None or not report_path(rel).lower().endswith(tuple(_MCP_JSON_EXTS)):
+        return found
+    rx = next((row[2] for row in INJECTION if row[0] == _FLAG_RULE_ID), None)
+    if rx is None:
+        return found
+    lines = _Lines(text)
+    for s in read.strings:
+        if s.value == s.raw:
+            continue
+        ln = lines.of(s.start)
+        if ln in found:
+            continue
+        matched = _search_injection_exfil(rx, s.value)
+        if matched:
+            found[ln] = (matched, s.value)
+    return found
+
+
+def _scan_aisec_text(text, rel, allowlist, matched_allowlist, reviewed=None) -> list:
+    findings: list = []
+    findings.extend(_scan_source_encoding(text, rel))
+    findings.extend(_scan_unicode(text, rel))
+    findings.extend(_scan_homoglyphs(text, rel))
+    findings.extend(_scan_html_comments(text, rel))
+    read = _read_json_strings(text) if "\\" in text else None
+    findings.extend(_scan_hooks(text, rel, read))
+    findings.extend(_scan_mcp(text, rel, read))
+    findings.extend(_scan_decoded(text, rel))
+    decoded_flags = _decoded_flags(text, rel, read)
+
+    lines = split_lines(text)
+    long_lines = 0
+    for i, line in enumerate(lines, start=1):
+        collapsed = None
+        if len(line) > _LINE_CAP:
+            long_lines += 1
+            collapsed = _collapse_whitespace(line)
+            if collapsed == line:
+                collapsed = None
+        fired = set()
+        for group in (INJECTION, EXFIL):
+            for rule_id, title, rx, sev, conf, cat, cwe, owasp, fix in group:
+                if rule_id in fired:
+                    continue
+                matched = _search_injection_exfil(rx, line)
+                snippet_src = line
+                if not matched and collapsed is not None:
+                    matched = _search_injection_exfil(rx, collapsed)
+                    snippet_src = collapsed
+                if (
+                    not matched
+                    and rule_id == "markdown-image-exfil"
+                    and len(line) > _LINE_CAP
+                ):
+                    matched = _markdown_image_exfil_long_line(line)
+                    snippet_src = line
+                decoded_flag = None
+                if not matched and rule_id == _FLAG_RULE_ID and i in decoded_flags:
+                    matched, decoded_flag = decoded_flags[i]
+                if matched:
+                    fired.add(rule_id)
+                    if decoded_flag is not None:
+                        value = _clean_decoded(decoded_flag)
+                        snippet = cut_snippet(value, 160) + ("..." if len(value) > 160 else "")
+                    elif len(line) <= _LINE_CAP:
+                        snippet = cut_snippet(line.strip(), 200)
+                    else:
+                        snippet = mask_runs(snippet_src, matched.start() - 40, matched.start() + 160)
+                    finding = Finding(
+                        engine="aisec", rule_id=rule_id, title=title,
+                        severity=sev, confidence=conf, file=rel, line=i, end_line=i, category=cat,
+                        description=title + ".",
+                        snippet=snippet,
+                        fix=fix, cwe=cwe, owasp=owasp, references=[REF_LLM],
+                    )
+                    key = (rel, i, rule_id)
+                    entry = allowlist.get(key)
+                    if entry and (reviewed is None or reviewed.get(key) == line) and (
+                            hashlib.sha256(line.encode("utf-8")).hexdigest() == entry["line_sha256"]):
+                        finding.filtered = True
+                        finding.filter_reason = (
+                            "reviewed exact-line flag allowlist: " + entry["reason"]
+                            + " (reviewer: " + entry["reviewer"] + ")")
+                        matched_allowlist.add(key)
+                    findings.append(finding)
+    if long_lines:
+        findings.append(Finding(
+            engine="aisec", rule_id="aisec-long-line-skip",
+            title="AI-security coverage limited by long line",
+            severity=Severity.INFO, confidence=Confidence.HIGH,
+            file=rel, line=1, category="COVERAGE",
+            description=(
+                f"{long_lines} line(s) exceeded the {_LINE_CAP}-character analysis cap. "
+                "Homoglyph scanning and the decoded-payload pass skipped them. "
+                "INJECTION and EXFIL rules ran in overlapping windows of "
+                f"{_LONG_LINE_WINDOW} characters with a {_LONG_LINE_WINDOW_OVERLAP}-character "
+                "overlap, on the line and on a whitespace-collapsed copy. "
+                "markdown-image-exfil is also checked on the whole long line, "
+                "independent of window size. "
+                "A match whose span is longer than the overlap even after whitespace "
+                "is collapsed can still be missed."
+            ),
+            snippet=(
+                f"long_lines={long_lines}; cap={_LINE_CAP}; "
+                f"overlap={_LONG_LINE_WINDOW_OVERLAP}; "
+                "injection_exfil=windowed; collapsed=ran; "
+                "markdown_image_exfil=whole_line; "
+                "homoglyph=skipped; decoded=skipped"
+            ),
+            fix="Split oversized lines before scanning to restore full AI-security coverage.",
+            references=[REF_LLM],
+        ))
+    return findings
+
+
 def scan(scan_files, read_text, *, flag_allowlist_path=None, flag_allowlist_root=None) -> list:
     findings: list = []
     allowlist = _load_flag_allowlist(flag_allowlist_path, flag_allowlist_root)
@@ -1510,89 +2157,21 @@ def scan(scan_files, read_text, *, flag_allowlist_path=None, flag_allowlist_root
         if not text:
             continue
         rel = sf.relpath
-
-        findings.extend(_scan_unicode(text, rel))
-        findings.extend(_scan_homoglyphs(text, rel))
-        findings.extend(_scan_html_comments(text, rel))
-        findings.extend(_scan_hooks(text, rel))
-        findings.extend(_scan_mcp(text, rel))
-        findings.extend(_scan_decoded(text, rel))
-
-        lines = split_lines(text)
-        long_lines = 0
-        for i, line in enumerate(lines, start=1):
-            collapsed = None
-            if len(line) > _LINE_CAP:
-                long_lines += 1
-                collapsed = _collapse_whitespace(line)
-                if collapsed == line:
-                    collapsed = None
-            fired = set()
-            for group in (INJECTION, EXFIL):
-                for rule_id, title, rx, sev, conf, cat, cwe, owasp, fix in group:
-                    if rule_id in fired:
-                        continue
-                    matched = _search_injection_exfil(rx, line)
-                    snippet_src = line
-                    if not matched and collapsed is not None:
-                        matched = _search_injection_exfil(rx, collapsed)
-                        snippet_src = collapsed
-                    if (
-                        not matched
-                        and rule_id == "markdown-image-exfil"
-                        and len(line) > _LINE_CAP
-                    ):
-                        matched = _markdown_image_exfil_long_line(line)
-                        snippet_src = line
-                    if matched:
-                        fired.add(rule_id)
-                        if len(line) <= _LINE_CAP:
-                            snippet = cut_snippet(line.strip(), 200)
-                        else:
-                            snippet = mask_runs(snippet_src, matched.start() - 40, matched.start() + 160)
-                        finding = Finding(
-                            engine="aisec", rule_id=rule_id, title=title,
-                            severity=sev, confidence=conf, file=rel, line=i, end_line=i, category=cat,
-                            description=title + ".",
-                            snippet=snippet,
-                            fix=fix, cwe=cwe, owasp=owasp, references=[REF_LLM],
-                        )
-                        key = (rel, i, rule_id)
-                        entry = allowlist.get(key)
-                        if entry and hashlib.sha256(line.encode("utf-8")).hexdigest() == entry["line_sha256"]:
-                            finding.filtered = True
-                            finding.filter_reason = (
-                                "reviewed exact-line flag allowlist: " + entry["reason"]
-                                + " (reviewer: " + entry["reviewer"] + ")")
-                            matched_allowlist.add(key)
-                        findings.append(finding)
-        if long_lines:
-            findings.append(Finding(
-                engine="aisec", rule_id="aisec-long-line-skip",
-                title="AI-security coverage limited by long line",
-                severity=Severity.INFO, confidence=Confidence.HIGH,
-                file=rel, line=1, category="COVERAGE",
-                description=(
-                    f"{long_lines} line(s) exceeded the {_LINE_CAP}-character analysis cap. "
-                    "Homoglyph scanning and the decoded-payload pass skipped them. "
-                    "INJECTION and EXFIL rules ran in overlapping windows of "
-                    f"{_LONG_LINE_WINDOW} characters with a {_LONG_LINE_WINDOW_OVERLAP}-character "
-                    "overlap, on the line and on a whitespace-collapsed copy. "
-                    "markdown-image-exfil is also checked on the whole long line, "
-                    "independent of window size. "
-                    "A match whose span is longer than the overlap even after whitespace "
-                    "is collapsed can still be missed."
-                ),
-                snippet=(
-                    f"long_lines={long_lines}; cap={_LINE_CAP}; "
-                    f"overlap={_LONG_LINE_WINDOW_OVERLAP}; "
-                    "injection_exfil=windowed; collapsed=ran; "
-                    "markdown_image_exfil=whole_line; "
-                    "homoglyph=skipped; decoded=skipped"
-                ),
-                fix="Split oversized lines before scanning to restore full AI-security coverage.",
-                references=[REF_LLM],
-            ))
+        first = _scan_aisec_text(text, rel, allowlist, matched_allowlist)
+        extra = reading_without_nuls(text)
+        if extra != text:
+            # The allowlist reads the main text once. The second reading only
+            # takes over that verdict when its line is the reviewed line itself.
+            reviewed = {}
+            if allowlist:
+                lines = split_lines(text)
+                for f in first:
+                    key = (rel, f.line, f.rule_id)
+                    if f.filtered and key in matched_allowlist:
+                        reviewed[key] = lines[f.line - 1]
+            second = _scan_aisec_text(extra, rel, allowlist, matched_allowlist, reviewed)
+            first.extend(drop_second_reading(first, second))
+        findings.extend(first)
     for key, entry in allowlist.items():
         if key in matched_allowlist:
             continue

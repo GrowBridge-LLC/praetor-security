@@ -1,11 +1,6 @@
 """
-A docstring is inert only when nothing reads it.
-
-Two shapes make that claim false, and both stay labelled code so the finding
-is kept. A decorator hands the function or class docstring to whoever
-registered it, so the text is read. A file that reads its own docstring
-through __doc__ or getdoc can pass that text to a shell or a parser.
-Unproven means keep.
+A docstring is CODE. Another file, a decorator or a tool can read and run
+them; no reader of one file can prove that nobody does.
 
 Payloads are assembled from parts so this file does not carry a remote-exec
 pipe or a credential path whole.
@@ -37,7 +32,7 @@ _PRAETOR = os.path.join(
 # --------------------------------------------------------------------------- #
 
 def test_undecorated_function_docstring_is_docstring():
-    """Control: a plain function docstring is still inert prose."""
+    """A plain function docstring is CODE."""
     src = (
         "def f():\n"
         '    """\n'
@@ -47,9 +42,9 @@ def test_undecorated_function_docstring_is_docstring():
     )
     labels = lexctx.classify_lines(src, "sample.py")
     assert labels[0] == lexctx.CODE
-    assert labels[1] == lexctx.DOCSTRING
-    assert labels[2] == lexctx.DOCSTRING
-    assert labels[3] == lexctx.DOCSTRING
+    assert labels[1] == lexctx.CODE
+    assert labels[2] == lexctx.CODE
+    assert labels[3] == lexctx.CODE
     assert labels[4] == lexctx.CODE
 
 
@@ -67,7 +62,7 @@ def test_decorated_function_docstring_is_code(header):
     """A decorator publishes the docstring, so its lines are code."""
     src = header + '    """\n    body\n    """\n    return 1\n'
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     assert labels[2] == lexctx.CODE
     assert labels[3] == lexctx.CODE
     assert labels[4] == lexctx.CODE
@@ -84,7 +79,7 @@ def test_decorated_class_docstring_is_code():
         "    x = 1\n"
     )
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (3, 4, 5):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -98,7 +93,7 @@ def test_module_docstring_is_code_when_the_file_reads_it(trailer):
     """The read is file-wide: every docstring in that file is code."""
     src = '"""module\ndocs\n"""\n' + trailer
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     assert labels[0] == lexctx.CODE
     assert labels[1] == lexctx.CODE
     assert labels[2] == lexctx.CODE
@@ -120,13 +115,13 @@ def test_function_and_class_docstrings_are_code_when_the_file_reads_the_doc_attr
         "text = __doc__\n"
     )
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4, 7, 8, 9):
         assert labels[n - 1] == lexctx.CODE, n
 
 
 def test_only_the_decorated_function_docstring_is_code():
-    """An undecorated neighbour in the same file stays a docstring."""
+    """An undecorated neighbour in the same file is CODE as well."""
     src = (
         "def plain():\n"
         '    """\n'
@@ -142,7 +137,7 @@ def test_only_the_decorated_function_docstring_is_code():
     )
     labels = lexctx.classify_lines(src, "sample.py")
     for n in (2, 3, 4):
-        assert labels[n - 1] == lexctx.DOCSTRING, n
+        assert labels[n - 1] == lexctx.CODE, n
     for n in (8, 9, 10):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -168,7 +163,7 @@ def test_fullwidth_doc_attribute_read_is_code():
     assert "__" + "doc__" not in src
     assert "get" + "doc" not in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -187,7 +182,7 @@ def test_fullwidth_getdoc_attribute_read_is_code():
     assert "__" + "doc__" not in src
     assert "get" + "doc" not in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -205,7 +200,7 @@ def test_escaped_literal_doc_read_is_code():
     assert "__" + "doc__" not in src
     assert "get" + "doc" not in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -222,7 +217,7 @@ def test_vars_subscript_doc_read_is_code():
     )
     assert "__" + "doc__" in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -246,7 +241,7 @@ def test_fullwidth_doc_import_alias_is_code():
     assert "__" + "doc__" not in src
     assert "get" + "doc" not in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -266,7 +261,7 @@ def test_fullwidth_match_class_keyword_is_code():
     assert "__" + "doc__" not in src
     assert "get" + "doc" not in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -284,7 +279,7 @@ def test_fullwidth_module_level_doc_name_is_code():
     assert "__" + "doc__" not in src
     assert "get" + "doc" not in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -303,7 +298,7 @@ def test_fullwidth_getdoc_call_after_star_import_is_code():
     assert "__" + "doc__" not in src
     assert "get" + "doc" not in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -325,7 +320,7 @@ def test_normalised_ascii_getdoc_import_is_code():
     assert "__" + "doc__" not in src
     assert "get" + "doc" not in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     for n in (2, 3, 4):
         assert labels[n - 1] == lexctx.CODE, n
 
@@ -339,7 +334,7 @@ def test_unparseable_file_gets_no_docstring_labels():
         '    """\n'
     )
     labels = lexctx.classify_lines(src, "sample.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     assert labels[1] == lexctx.CODE
     assert labels[2] == lexctx.CODE
     assert labels[3] == lexctx.CODE
@@ -385,7 +380,7 @@ def _credential_doc(header):
 def test_decorated_docstring_naming_a_credential_file_stays_active(tmp_path):
     """The decorator is the only reason this text is kept.
 
-    The same sentence in an undecorated function is filtered by the other test.
+    The same sentence in an undecorated function stays active as well.
     """
     data = _scan(tmp_path, "registered.py", _credential_doc("@publish\ndef registered():\n"))
     assert "sensitive-file-read" in _ids(data, "findings"), (
@@ -407,7 +402,7 @@ def test_fullwidth_doc_import_alias_stays_active(tmp_path):
     assert "__" + "doc__" not in body
     assert "get" + "doc" not in body
     labels = lexctx.classify_lines(body, "mod.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     data = _scan(tmp_path, "mod.py", body)
     assert "remote-code-pipe" in _ids(data, "findings"), (
         "a docstring in a file that imports the doc name must stay active"
@@ -418,9 +413,7 @@ def test_fullwidth_doc_import_alias_stays_active(tmp_path):
 def test_walk_recursion_error_keeps_the_finding(tmp_path):
     """A walk that runs out of stack yields no docstring labels, so the finding stays.
 
-    The parser accepts this source. The safe result comes from the walk's
-    recursion guard, not from a parse failure. The same text at a shallow
-    depth is still a docstring, so the depth is what drops the label.
+    The parser accepts this source. Every line is CODE, including a docstring.
     """
     def source(n):
         return (
@@ -431,14 +424,14 @@ def test_walk_recursion_error_keeps_the_finding(tmp_path):
         )
 
     shallow = lexctx.classify_lines(source(2), "deep.py")
-    assert shallow[0] == lexctx.DOCSTRING
-    assert shallow[1] == lexctx.DOCSTRING
-    assert shallow[2] == lexctx.DOCSTRING
+    assert shallow[0] == lexctx.CODE
+    assert shallow[1] == lexctx.CODE
+    assert shallow[2] == lexctx.CODE
 
     src = source(sys.getrecursionlimit() + 50)
     ast.parse(src)
     labels = lexctx.classify_lines(src, "deep.py")
-    assert lexctx.DOCSTRING not in labels
+    assert set(labels) <= {lexctx.CODE, lexctx.COMMENT}
     assert labels[0] == lexctx.CODE
     assert labels[1] == lexctx.CODE
     assert labels[2] == lexctx.CODE
@@ -479,8 +472,7 @@ def _class_method_credential(class_header):
 def test_method_inside_decorated_class_keeps_its_finding(tmp_path):
     """A class decorator can publish a method docstring, so the finding stays active.
 
-    A plain function beside that class keeps its docstring label. The decorator
-    covers the nested method, not every docstring in the file.
+    A plain function beside that class is CODE as well.
     """
     src = _class_method_credential("@publish\nclass C:\n") + (
         "def plain():\n"
@@ -493,7 +485,7 @@ def test_method_inside_decorated_class_keeps_its_finding(tmp_path):
     for n in (4, 5, 6):
         assert labels[n - 1] == lexctx.CODE, n
     for n in (9, 10, 11):
-        assert labels[n - 1] == lexctx.DOCSTRING, n
+        assert labels[n - 1] == lexctx.CODE, n
     data = _scan(tmp_path, "registered.py", src)
     assert "sensitive-file-read" in _ids(data, "findings"), (
         "a credential-file read inside a method of a decorated class must stay active"
@@ -501,70 +493,38 @@ def test_method_inside_decorated_class_keeps_its_finding(tmp_path):
     assert "sensitive-file-read" not in _ids(data, "filtered")
 
 
-def test_method_inside_plain_class_stays_filtered(tmp_path):
-    """Control: a method of a class with no decorator is still an inert docstring."""
+def test_method_inside_plain_class_stays_active(tmp_path):
+    """A method of a class with no decorator is CODE, so the finding stays active."""
     src = _class_method_credential("class C:\n")
     labels = lexctx.classify_lines(src, "plain.py")
     for n in (3, 4, 5):
-        assert labels[n - 1] == lexctx.DOCSTRING, n
+        assert labels[n - 1] == lexctx.CODE, n
     data = _scan(tmp_path, "plain.py", src)
-    assert "sensitive-file-read" not in _ids(data, "findings")
-    reasons = [
-        f.get("filter_reason", "")
-        for f in data["filtered"]
-        if f["rule_id"] == "sensitive-file-read"
-    ]
-    assert reasons, "the finding must be retained in the filtered bucket, not dropped"
-    assert "docstring" in reasons[0].lower(), reasons[0]
+    assert "sensitive-file-read" in _ids(data, "findings")
+    assert "sensitive-file-read" not in _ids(data, "filtered")
 
 
-def test_same_text_in_an_undecorated_docstring_is_filtered(tmp_path):
-    """Control: the same credential sentence, with no decorator and no read-back, is filtered."""
+def test_same_text_in_an_undecorated_docstring_stays_active(tmp_path):
+    """The same credential sentence, with no decorator and no read-back, stays active."""
     data = _scan(tmp_path, "plain.py", _credential_doc("def f():\n"))
-    assert "sensitive-file-read" not in _ids(data, "findings")
-    reasons = [
-        f.get("filter_reason", "")
-        for f in data["filtered"]
-        if f["rule_id"] == "sensitive-file-read"
-    ]
-    assert reasons, "the finding must be retained in the filtered bucket, not dropped"
-    assert "docstring" in reasons[0].lower(), reasons[0]
+    assert "sensitive-file-read" in _ids(data, "findings")
+    assert "sensitive-file-read" not in _ids(data, "filtered")
 
 
-# --------------------------------------------------------------------------- #
-# known gaps: still labelled DOCSTRING. Change these only when the gap closes.
-# --------------------------------------------------------------------------- #
-
-def test_known_gap_call_registered_function_docstring_stays_filtered(tmp_path):
-    """This test records a gap.
-
-    An undecorated function registered through a call keeps its docstring
-    labelled DOCSTRING, and the finding stays filtered. If the gap is closed
-    later, this test must be changed on purpose.
-    """
+def test_call_registered_function_docstring_stays_active(tmp_path):
+    """An undecorated function registered through a call is CODE, so the finding stays active."""
     src = _credential_doc("def f():\n") + "register(f)\n"
     labels = lexctx.classify_lines(src, "registered.py")
-    assert labels[1] == lexctx.DOCSTRING
-    assert labels[2] == lexctx.DOCSTRING
-    assert labels[3] == lexctx.DOCSTRING
+    assert labels[1] == lexctx.CODE
+    assert labels[2] == lexctx.CODE
+    assert labels[3] == lexctx.CODE
     data = _scan(tmp_path, "registered.py", src)
-    assert "sensitive-file-read" not in _ids(data, "findings")
-    reasons = [
-        f.get("filter_reason", "")
-        for f in data["filtered"]
-        if f["rule_id"] == "sensitive-file-read"
-    ]
-    assert reasons, "the finding must be retained in the filtered bucket, not dropped"
-    assert "docstring" in reasons[0].lower(), reasons[0]
+    assert "sensitive-file-read" in _ids(data, "findings")
+    assert "sensitive-file-read" not in _ids(data, "filtered")
 
 
-def test_known_gap_framework_base_class_docstring_is_docstring():
-    """This test records a gap.
-
-    A class whose base class is a framework type has no decorator, so its
-    docstring is still labelled DOCSTRING. If the gap is closed later, this
-    test must be changed on purpose.
-    """
+def test_framework_base_class_docstring_is_code():
+    """A class whose base class is a framework type has a CODE docstring."""
     src = (
         "class Action(SchemaBase):\n"
         '    """\n'
@@ -573,18 +533,13 @@ def test_known_gap_framework_base_class_docstring_is_docstring():
         "    x = 1\n"
     )
     labels = lexctx.classify_lines(src, "sample.py")
-    assert labels[1] == lexctx.DOCSTRING
-    assert labels[2] == lexctx.DOCSTRING
-    assert labels[3] == lexctx.DOCSTRING
+    assert labels[1] == lexctx.CODE
+    assert labels[2] == lexctx.CODE
+    assert labels[3] == lexctx.CODE
 
 
-def test_known_gap_string_built_attribute_name_is_docstring():
-    """This test records a gap.
-
-    A string-built attribute name that reads the docstring is not the trigger
-    text, so the docstring is still labelled DOCSTRING. If the gap is closed
-    later, this test must be changed on purpose.
-    """
+def test_string_built_attribute_name_docstring_is_code():
+    """A docstring is CODE even when a string-built name later reads it."""
     src = (
         "def f():\n"
         '    """\n'
@@ -597,8 +552,8 @@ def test_known_gap_string_built_attribute_name_is_docstring():
     assert "__doc__" not in src
     assert "getdoc" not in src
     labels = lexctx.classify_lines(src, "sample.py")
-    assert labels[1] == lexctx.DOCSTRING
-    assert labels[2] == lexctx.DOCSTRING
-    assert labels[3] == lexctx.DOCSTRING
+    assert labels[1] == lexctx.CODE
+    assert labels[2] == lexctx.CODE
+    assert labels[3] == lexctx.CODE
     assert labels[5] == lexctx.CODE
     assert labels[6] == lexctx.CODE

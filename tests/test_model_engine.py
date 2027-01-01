@@ -60,8 +60,8 @@ class _DangerousReduce:
     calls the callable `__reduce__()` returns. Only `pickle.load()` -- which
     this engine and this test file both never call -- would do that. This is
     the same distinction `references/DESIGN-model-scanning.md` §6.1 makes:
-    static pickle bytes are inert data, the same way an inert remote-exec
-    pipe quoted inside a comment cannot itself execute anything (see
+    static pickle bytes are data, the same way a remote-exec
+    pipe quoted inside a comment is still reported (see
     CLAUDE.md's suppression section) -- NOT typed as one literal here either,
     per this repo's own "fix the fixture, not the rules" instruction: this
     exact docstring tripped aisec's own remote-exec-pipe rule once already
@@ -645,8 +645,8 @@ def test_model_engine_appears_in_meta_engines_for_every_run(tmp_path):
 
 def test_model_findings_do_not_pollute_the_text_unreadable_accumulator(tmp_path):
     """The load-bearing regression this build had to get right (design §7):
-    a `model` finding's `line` is a byte offset, and none of the four
-    suppression passes (`_apply_inline_ignores` especially, since it has no
+    a `model` finding's `line` is a byte offset, and none of the
+    remaining passes (`_apply_inline_ignores` especially, since it has no
     engine allowlist) may call `read_text()` against the binary file. If they
     did, `core.read_text` would very likely raise on the binary bytes and the
     scan would spuriously self-report as degraded.
@@ -667,10 +667,8 @@ def test_model_findings_do_not_pollute_the_text_unreadable_accumulator(tmp_path)
     )
 
 
-def test_model_finding_is_not_suppressed_by_lexical_context_or_reachability(tmp_path):
-    """`model` must stay OUT of `_LEXCTX_ENGINES`/`_REACHABILITY_ENGINES` --
-    confirmed behaviourally (a real finding survives to `active`), not just
-    by reading the source list."""
+def test_model_finding_is_not_suppressed_by_lexical_context(tmp_path):
+    """A model finding stays active. A byte offset is not a source line."""
     (tmp_path / "danger.pkl").write_bytes(pickle.dumps(_DangerousReduce(), protocol=4))
     rc, doc = _run_cli([str(tmp_path), "--format", "json", "--quiet", "--engines", "model"])
     active_model = [f for f in doc["findings"] if f["engine"] == "model"]

@@ -47,8 +47,8 @@ from core import ScanFile
 # exempting tests/ is the wrong fix (a real key committed to a test file is one
 # of the commonest leaks there is).
 #
-# These must also survive `is_dummy()`: no "xxxx", no "example", no "your_", no
-# token with <= 3 distinct characters.
+# These must also survive `is_dummy()`: no whole token body that is only
+# placeholder words or one repeated character.
 # --------------------------------------------------------------------------- #
 # ⚠️ EVERY quoted literal below is kept UNDER 24 characters, and the real tokens
 # are built by concatenation at runtime. That is not stylistic. The standalone

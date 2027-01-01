@@ -107,7 +107,7 @@ class Confidence(IntEnum):
 # ⚠️ A CONSUMER MATCHING ON THIS LIST BY NAME MUST TREAT AN UNRECOGNISED WORD
 # -- including `partial-parse` if it predates a consumer's own update -- AS A
 # BLIND SPOT, never as a pass. `partial-parse` shipped after SCHEMA_VERSION 3.0
-# (report.py); see README.md's schema-version table before keying on the exact
+# (report.py); see references/SCHEMA.md before keying on the exact
 # status set.
 
 ENGINE_OK = "ok"
@@ -576,9 +576,18 @@ def engines_that_measured(engine_meta: dict) -> list:
 # --------------------------------------------------------------------------- #
 
 
+def report_path(path: str) -> str:
+    """A path of this operating system, written as a report name.
+
+    `/` separates folders. On Linux a backslash is a character of the name
+    and stays. On Windows `os.sep` is the backslash, so it becomes `/`.
+    """
+    return (path or "").replace(os.sep, "/")
+
+
 def file_identity(path: str) -> str:
     """A path as part of a dedup key. `a.py` and `a.PY` are two files, except on Windows."""
-    return os.path.normcase(path or "").replace("\\", "/")
+    return report_path(os.path.normcase(path or ""))
 
 
 @dataclass
@@ -702,7 +711,7 @@ class Finding:
         consumer that needs to should group by fingerprint and count. SARIF's own
         `partialFingerprints` has the same property for the same reason.
         """
-        norm_file = self.file.replace("\\", "/").lower()
+        norm_file = report_path(self.file).lower()
         norm_snip = re.sub(r"\s+", " ", (self.snippet or "")).strip().lower()[:200]
         basis = f"{self.rule_id}|{norm_file}|{norm_snip}" + (f"|{nth}" if nth else "")
         self.fingerprint = hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:16]
@@ -768,6 +777,267 @@ def split_lines(text: str) -> list:
     if lines and lines[-1] == "":
         lines.pop()
     return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
+
+
+#: A `\r` that is not the first half of `\r\n`. One search, not a walk.
+_LONE_CR = re.compile(r"\r(?!\n)")
+
+
+def has_lone_cr(source: str) -> bool:
+    """True when `source` holds a `\\r` that is not followed by `\\n`."""
+    return _LONE_CR.search(source) is not None
+
+
+#: A line end that `split_lines` does not count. Python, JavaScript, YAML and
+#: PowerShell end a line, and so a comment, at a lone `\r`. JavaScript also
+#: ends a line at U+2028 and U+2029; YAML also at U+0085. A `\r` that is the
+#: last character of the text is not hidden: `split_lines` already strips that
+#: one trailing `\r`, and the line count stays the same. `\r\r\n` holds one
+#: hidden end, because the first `\r` is not followed by `\n` and is not last.
+#: `split_lines` stays as it is: one definition of a line, `\n` only.
+_HIDDEN_LINE_END = re.compile(r"\r(?!\n)(?=[\s\S])|[\u2028\u2029\u0085]")
+
+
+def has_hidden_line_end(text: str) -> bool:
+    """True when `text` holds a line end that `split_lines` does not count."""
+    return _HIDDEN_LINE_END.search(text) is not None
+
+
+#: PEP 263 coding cookie. Same form as Python's `tokenize.cookie_re`: space,
+#: tab or form feed before `#`. The first three lines are read, with `\r`,
+#: `\n` and `\r\n` all as line ends: one more line than Python, and on doubt
+#: more. An extra match only keeps the finding.
+_CODING_COOKIE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)", re.ASCII)
+_COOKIE_LINE_END = re.compile(r"\r\n|\n|\r")
+
+#: Encodings whose decoded text keeps the same line ends we already read.
+#: Compared in lower case, with `_` treated as `-`. Extra names are those
+#: for which `tokenize.detect_encoding` finds utf-8 or iso-8859-1.
+_PYTHON_TEXT_ENCODINGS = frozenset({
+    "utf-8", "utf8", "utf-8-sig", "ascii", "us-ascii",
+    "latin-1", "latin1", "iso-8859-1",
+    "utf-8-unix", "utf-8-dos", "utf-8-mac",
+    "iso-latin-1", "iso-latin-1-unix", "latin-1-unix", "iso-8859-1-unix",
+})
+
+#: Names whose decoded ASCII bytes stay ASCII. Compared after the same fold.
+#: One-byte encodings only. Two-byte encodings such as gbk can hide a
+#: backslash, so they are not on this list.
+_PYTHON_ASCII_SAFE_ENCODINGS = frozenset({
+    "koi8-r", "koi8-u", "mac-roman", "macroman",
+    "cp437", "cp850",
+})
+_PYTHON_ASCII_SAFE_PREFIX = re.compile(
+    r"^(?:cp125[0-9]|windows-125[0-9]|iso-8859-[0-9]+|iso8859-[0-9]+|latin-?[0-9]+)$"
+)
+_PYTHON_SHEBANG_NAME = re.compile(
+    r"^(?:python|python3(?:\.\d+)?|pypy|pypy3(?:\.\d+)?)$"
+)
+_PYTHON_SHEBANG_FLAG = re.compile(r"^-[bBdEiIOqsSuv]+$")
+
+
+def _first_cookie_lines(text: str, limit: int = 3):
+    """First `limit` lines of `text`, with `\\r`, `\\n` and `\\r\\n` as ends.
+
+    Each item is `(line, start)` where `start` is the index of the line in
+    `text`. A file that ends with a line end has no extra empty line.
+    """
+    out = []
+    pos = 0
+    n = len(text)
+    while len(out) < limit and pos < n:
+        match = _COOKIE_LINE_END.search(text, pos)
+        if match is None:
+            out.append((text[pos:], pos))
+            break
+        out.append((text[pos:match.start()], pos))
+        pos = match.end()
+    return out
+
+
+def python_coding_cookie(text: str):
+    """`(name, line)` of the PEP 263 cookie, or None.
+
+    Line is 1-based in `split_lines`. A UTF-8 BOM on the first line is
+    skipped. The first three lines count, with `\\r`, `\\n` and `\\r\\n` as
+    line ends. The name is the text of the target, not folded.
+    """
+    if not text:
+        return None
+    candidates = _first_cookie_lines(text)
+    if not candidates:
+        return None
+    first, start = candidates[0]
+    if first.startswith("\ufeff"):
+        first = first[1:]
+        candidates = [(first, start)] + candidates[1:]
+    for line, start in candidates:
+        match = _CODING_COOKIE.match(line)
+        if match is None:
+            continue
+        lineno = 1 + text[:start].count("\n")
+        return match.group(1), lineno
+    return None
+
+
+def python_reads_other_text(text: str) -> bool:
+    """True when a coding cookie names an encoding we do not read as.
+
+    PRAETOR decodes a file as UTF-8. Python then honours a PEP 263 cookie
+    and can run other text. With utf-7, unicode_escape or raw_unicode_escape
+    a comment can hold a line end, so a finding on the next physical line
+    would be labelled from the wrong text. latin-1 and the UTF-8 names keep
+    the same line ends. A missing cookie is ordinary UTF-8. On doubt the
+    answer is other text.
+    """
+    cookie = python_coding_cookie(text)
+    if cookie is None:
+        return False
+    name = cookie[0].lower().replace("_", "-")
+    if not name:
+        return True
+    return name not in _PYTHON_TEXT_ENCODINGS
+
+
+def python_encoding_is_ascii_safe(name: str) -> bool:
+    """True when `name` is a MEDIUM encoding: ASCII text stays the same."""
+    folded = str(name or "").lower().replace("_", "-")
+    if folded in _PYTHON_TEXT_ENCODINGS:
+        return False
+    if folded in _PYTHON_ASCII_SAFE_ENCODINGS:
+        return True
+    if _PYTHON_ASCII_SAFE_PREFIX.fullmatch(folded) is None:
+        return False
+    return folded not in {"latin-1", "latin1"}
+
+
+_PYTHON_SHEBANG_FOLDERS = (
+    "/usr/bin/",
+    "/bin/",
+    "/usr/local/bin/",
+    "/opt/homebrew/bin/",
+)
+_PYTHON_ENV_PATHS = frozenset({"/usr/bin/env", "/bin/env"})
+_PYTHON_ENV_OPTIONS = frozenset({"-S", "--split-string", "-i"})
+
+
+def _python_shebang_program_ok(program: str, *, allow_plain: bool) -> bool:
+    """True when `program` is a Python or PyPy name in an allowed place.
+
+    A relative path, a path with `..`, a backslash, or a folder that is
+    not written exactly as one of `_PYTHON_SHEBANG_FOLDERS` is not
+    allowed. After `env`, a plain name without a slash is allowed.
+    """
+    if not program:
+        return False
+    if "\\" in program:
+        return False
+    path = program
+    if ".." in path.split("/"):
+        return False
+    if "/" not in path:
+        return bool(allow_plain and _PYTHON_SHEBANG_NAME.fullmatch(path))
+    for folder in _PYTHON_SHEBANG_FOLDERS:
+        if path.startswith(folder):
+            base = path[len(folder):]
+            if not base or "/" in base:
+                return False
+            return _PYTHON_SHEBANG_NAME.fullmatch(base) is not None
+    return False
+
+
+def python_shebang_runs_other_program(text: str) -> bool:
+    """True when a `#!` line does not name Python or PyPy. On doubt, True.
+
+    No `#!` line: False. A tab counts as a space. The program must stand
+    in `/usr/bin/`, `/bin/`, `/usr/local/bin/` or `/opt/homebrew/bin/`,
+    written exactly so. `env` is only `/usr/bin/env` or `/bin/env`. After
+    `env` only `-S`, `--split-string` or `-i` as own words, then the
+    program as a plain name without a slash or with one of those folders.
+    `NAME=value`, `-P`, `-C`, `-u` for env, `--` and each other option
+    give True. The last path part of the program must be exactly
+    `python`, `python3`, `python3.N`, `pypy`, `pypy3` or `pypy3.N`. Each
+    word after that program must start with one `-` and then hold only
+    letters of `b B d E i I O q s S u v`. `python3-config`, `python.sh`
+    and `python2` are other programs. A `.py` file started by hand with a
+    shell is still read as Python: this looks only at the `#!` line.
+    """
+    if not text:
+        return False
+    lines = split_lines(text)
+    if not lines:
+        return False
+    first = lines[0]
+    if first.startswith("\ufeff"):
+        first = first[1:]
+    if not first.startswith("#!"):
+        return False
+    rest = first[2:]
+    if rest.endswith("\r"):
+        rest = rest[:-1]
+    rest = rest.replace("\t", " ")
+    if not rest.isascii() or not rest.isprintable():
+        return True
+    words = rest.split()
+    if not words:
+        return True
+    program = words[0]
+    index = 1
+    if program in _PYTHON_ENV_PATHS:
+        while index < len(words):
+            word = words[index]
+            if word in _PYTHON_ENV_OPTIONS:
+                index += 1
+                continue
+            if word.startswith("-") or "=" in word:
+                return True
+            break
+        if index >= len(words):
+            return True
+        program = words[index]
+        if not _python_shebang_program_ok(program, allow_plain=True):
+            return True
+        flags_from = index + 1
+    else:
+        if not _python_shebang_program_ok(program, allow_plain=False):
+            return True
+        flags_from = 1
+    for word in words[flags_from:]:
+        if _PYTHON_SHEBANG_FLAG.fullmatch(word) is None:
+            return True
+    return False
+
+
+def ast_line_map(text: str) -> list:
+    """Map each 1-based `ast` line to the 1-based `split_lines` line.
+
+    `ast` ends a line on `"\\n"`, `"\\r\\n"`, or a lone `"\\r"`. `split_lines`
+    ends a line only on `"\\n"`. Index `n - 1` is the `split_lines` number of
+    `ast` line `n`. With no lone `"\\r"`, each entry equals its own line number.
+    """
+    if not text:
+        return []
+    mapping = [1]
+    our = 1
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            our += 1
+            mapping.append(our)
+            i += 1
+        elif ch == "\r":
+            if i + 1 < n and text[i + 1] == "\n":
+                our += 1
+                mapping.append(our)
+                i += 2
+            else:
+                mapping.append(our)
+                i += 1
+        else:
+            i += 1
+    return mapping
 
 
 # --------------------------------------------------------------------------- #
@@ -993,6 +1263,7 @@ SECRETS_SKIP_DIRS = {".git", ".hg", ".svn"}
 CODE_LANGUAGE_BY_EXTENSION = {
     '.py': 'python',
     '.pyi': 'python',
+    '.pyw': 'python',
     '.js': 'javascript',
     '.jsx': 'javascript',
     '.mjs': 'javascript',
@@ -1224,11 +1495,9 @@ def _binary_and_nul_in_sniff(path: str, sniff: int = 4096) -> tuple[bool, bool]:
     because its UTF-8 uses high bytes. NUL is retained as an observation; binary
     is signalled by a high ratio of the other control characters / decode failures.
     """
-    try:
-        with open(path, "rb") as fh:
-            chunk = fh.read(sniff)
-    except OSError:
-        return True, False
+    # A file that cannot be opened is not binary: the caller records it as unread.
+    with open(path, "rb") as fh:
+        chunk = fh.read(sniff)
     if not chunk:
         return False, False
     text = chunk.decode("utf-8", errors="replace")
@@ -1343,7 +1612,7 @@ def is_inside_git_dir(rel: str) -> bool:
     git's, not the target's, and the floor that reads that counter is asking
     whether the TARGET's source was measured.
     """
-    parts = (rel or "").replace("\\", "/").split("/")
+    parts = report_path(rel or "").split("/")
     return ".git" in parts[:-1]
 
 
@@ -1418,7 +1687,7 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
                 stats["unstattable_examples"].append((rel, type(exc).__name__))
             # Names are kept only when the caller asked; the report still shows 20.
             if "refused" in stats:
-                stats["refused"][(rel or "").replace("\\", "/")] = "unstattable"
+                stats["refused"][report_path(rel or "")] = "unstattable"
         return None
     if size > max_bytes:
         # 🔴 THIS DROP USED TO BE COMPLETELY SILENT, and a breaker audit turned
@@ -1441,11 +1710,21 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
             if len(stats["oversize_examples"]) < 20:
                 stats["oversize_examples"].append((rel, size))
             if "refused" in stats:
-                stats["refused"][(rel or "").replace("\\", "/")] = "oversize"
+                stats["refused"][report_path(rel or "")] = "oversize"
         return None
     if mode != "text":
         return ScanFile(ap, rel, size, False)
-    binary, has_nul = _binary_and_nul_in_sniff(ap)
+    try:
+        binary, has_nul = _binary_and_nul_in_sniff(ap)
+    except OSError:
+        # Never opened, so this is unread, not binary. Same record as a folder
+        # that cannot be listed: the report names it and the scan is not clean.
+        if stats is not None:
+            held = stats.setdefault("unopenable_files", [])
+            shown = report_path(rel or "")
+            if shown and shown not in held:
+                held.append(shown)
+        return None
     if binary:
         # 🔴 THE SECOND SILENT WHOLE-FILE DROP, found by the audit that was sent
         # to check the FIRST one. A file whose first 4 KB is more than 30%
@@ -1466,7 +1745,7 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
             if len(stats["binary_examples"]) < 20:
                 stats["binary_examples"].append((rel, size))
             if "refused" in stats:
-                stats["refused"][(rel or "").replace("\\", "/")] = "binary"
+                stats["refused"][report_path(rel or "")] = "binary"
         return None
     # 🔴 A GIT HOOK IS NOT THE TARGET'S OWN SOURCE, and counting it as such
     # disarmed a floor. `is_code()` returns True for every name in
@@ -1475,7 +1754,7 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
     # EXAMINED" floor reads exactly that counter.
     #
     # An audit measured it: a tree whose only real code was a remote-execution
-    # pipe (the shape CLAUDE.md uses as its teaching example) in
+    # pipe (the shape CLAUDE.md's suppression section names) in
     # `dist/`, plus an innocuous `.git/hooks/pre-commit` saying `echo hi`, went
     # from exit 3 with "NO CODE WAS EXAMINED" to exit 0 with no diagnostic. Both
     # an attacker shipping a tarball and an ordinary husky install produce that
@@ -1509,6 +1788,19 @@ def _consider_file(ap: str, rel: str, max_bytes: int, excludes: list,
 _GIT_HOOKS_ARE_WALKED = True
 
 
+def unlistable_relpath(err, target: str):
+    """Relative report path of a folder `os.walk` could not list, or None."""
+    name = getattr(err, "filename", None) or ""
+    if not name:
+        return None
+    try:
+        rel = os.path.relpath(name, target)
+    except ValueError:
+        rel = name
+    shown = report_path(rel)
+    return shown or None
+
+
 def walk_files(
     target: str,
     skip_dirs: Optional[set] = None,
@@ -1522,12 +1814,13 @@ def walk_files(
     Enumerate scannable text files under `target` exactly once. Returns a list of
     ScanFile. Never opens for execution; never follows into skipped dirs.
 
-    `mode="model"` reuses this SAME traversal, the SAME `DEFAULT_SKIP_DIRS`
-    pruning, and the SAME `stats["skipped_dirs"]` bookkeeping as the text walk --
-    one loop, a threaded-through argument, never a second walker kept in sync by
-    hand. See `_consider_file`'s docstring and references/DESIGN-model-scanning.md
-    §1.2 for what `mode` changes (candidacy predicate + binary-sniff skip) and,
-    just as importantly, what it does NOT change.
+    `mode="model"` reuses this SAME traversal, the SAME skip-dir pruning the
+    caller passes, and the SAME `stats["skipped_dirs"]` bookkeeping as the text
+    walk -- one loop, a threaded-through argument, never a second walker kept in
+    sync by hand. See `_consider_file`'s docstring and
+    references/DESIGN-model-scanning.md §1.2 for what `mode` changes (candidacy
+    predicate + binary-sniff skip) and, just as importantly, what it does NOT
+    change.
 
     🔴 `stats`, when a dict is passed, RECORDS WHAT THIS WALKER REFUSED.
 
@@ -1558,9 +1851,17 @@ def walk_files(
         stats.setdefault("binary_examples", [])
         stats.setdefault("unstattable_files", 0)
         stats.setdefault("unstattable_examples", [])
+        stats.setdefault("unlistable_dirs", [])
+        stats.setdefault("unopenable_files", [])
     excludes = [re.compile(p) for p in (extra_excludes or [])]
     target = os.path.abspath(target)
     out: list = []
+    unlistable = []
+
+    def onerror(err):
+        rel = unlistable_relpath(err, target)
+        if rel and rel not in unlistable:
+            unlistable.append(rel)
 
     if os.path.islink(target):
         return out
@@ -1585,7 +1886,7 @@ def walk_files(
                 if len(stats["unstattable_examples"]) < 20:
                     stats["unstattable_examples"].append((name, type(exc).__name__))
                 if "refused" in stats:
-                    stats["refused"][name.replace("\\", "/")] = "unstattable"
+                    stats["refused"][report_path(name)] = "unstattable"
             return out
         if mode == "script":
             return [ScanFile(target, name, size)] if script_candidate(target) else out
@@ -1599,15 +1900,23 @@ def walk_files(
                 if len(stats["oversize_examples"]) < 20:
                     stats["oversize_examples"].append((name, size))
                 if "refused" in stats:
-                    stats["refused"][name.replace("\\", "/")] = "oversize"
+                    stats["refused"][report_path(name)] = "oversize"
             if model_candidate(name) and size <= max_bytes:
                 try:
-                    rel = os.path.relpath(target, os.getcwd()).replace("\\", "/")
+                    rel = report_path(os.path.relpath(target, os.getcwd()))
                 except ValueError:
-                    rel = name
+                    rel = report_path(name)
                 out.append(ScanFile(target, rel, size, False))
             return out
-        binary, has_nul = _binary_and_nul_in_sniff(target)
+        try:
+            binary, has_nul = _binary_and_nul_in_sniff(target)
+        except OSError:
+            if scannable(name) and stats is not None:
+                held = stats.setdefault("unopenable_files", [])
+                shown = report_path(name)
+                if shown and shown not in held:
+                    held.append(shown)
+            return out
         if scannable(name):
             # Same three disclosures as the directory walk, for the same reason:
             # a cap the operator can see is a decision, a cap nobody records is a
@@ -1619,14 +1928,14 @@ def walk_files(
                     if len(stats["oversize_examples"]) < 20:
                         stats["oversize_examples"].append((name, size))
                     if "refused" in stats:
-                        stats["refused"][name.replace("\\", "/")] = "oversize"
+                        stats["refused"][report_path(name)] = "oversize"
             elif binary:
                 if stats is not None:
                     stats["binary_files"] += 1
                     if len(stats["binary_examples"]) < 20:
                         stats["binary_examples"].append((name, size))
                     if "refused" in stats:
-                        stats["refused"][name.replace("\\", "/")] = "binary"
+                        stats["refused"][report_path(name)] = "binary"
         if scannable(name) and size <= max_bytes and not binary:
             # Report a path relative to the CWD, not the bare basename. A
             # single-file scan used to report "x.js" no matter how deep the
@@ -1638,16 +1947,16 @@ def walk_files(
             # plain basename above: they match name prefixes like ".env" and
             # "dockerfile", which a path would defeat.
             try:
-                rel = os.path.relpath(target, os.getcwd()).replace("\\", "/")
+                rel = report_path(os.path.relpath(target, os.getcwd()))
             except ValueError:
                 # Cross-drive on Windows: no relative path exists.
-                rel = name
+                rel = report_path(name)
             out.append(ScanFile(target, rel, size, has_nul))
             if stats is not None and is_code(name):
                 stats["kept_code_files"] += 1
         return out
 
-    for root, dirs, files in os.walk(target, followlinks=False):
+    for root, dirs, files in os.walk(target, followlinks=False, onerror=onerror):
         # 🔴 `d != ".git"`, NOT `d.startswith(".git")`. The prefix form also ate
         # `.github/`, `.githooks/` and `.gitlab/`. Measured: the same credential in
         # `.github/workflows/ci.yml` and in `hooks/same.yml` gave file_count=1 --
@@ -1718,10 +2027,15 @@ def walk_files(
                 # database into every scan.
                 continue
             ap = os.path.join(root, fn)
-            rel = os.path.relpath(ap, target).replace("\\", "/")
+            rel = report_path(os.path.relpath(ap, target))
             sf = _consider_file(ap, rel, max_bytes, excludes, stats, mode=mode, admit=admit)
             if sf is not None:
                 out.append(sf)
+    if stats is not None:
+        held = stats.setdefault("unlistable_dirs", [])
+        for rel in unlistable:
+            if rel not in held:
+                held.append(rel)
     return out
 
 
@@ -1797,11 +2111,93 @@ def git_provenance(target: str) -> dict:
     return out
 
 
+class FileText(str):
+    """Decoded file text that also holds a reading without zero bytes.
+
+    `without_nuls` is the file bytes with every zero byte removed, decoded as
+    UTF-8. `wide` is True when the main text is the UTF-16 decoding.
+    """
+
+    def __new__(cls, value: str, without_nuls: str, wide: bool):
+        obj = str.__new__(cls, value)
+        obj.without_nuls = without_nuls
+        obj.wide = bool(wide)
+        return obj
+
+
+def reading_without_nuls(text: str) -> str:
+    """The second reading of `text`, or `text` when there is none.
+
+    A `FileText` carries `without_nuls`. A plain `str` with a zero byte
+    uses `text.replace("\\x00", "")`, so a test that passes a plain string
+    still works.
+    """
+    extra = getattr(text, "without_nuls", None)
+    if isinstance(extra, str):
+        return extra
+    if text and "\x00" in text:
+        return text.replace("\x00", "")
+    return text
+
+
+def reading_is_wide(text: str) -> bool:
+    """True when the main text is the UTF-16 decoding of the file."""
+    return bool(getattr(text, "wide", False))
+
+
+def drop_second_reading(first: list, second: list) -> list:
+    """Keep a second-reading finding unless the first reading already has it.
+
+    Drop only when the first reading has an unfiltered finding with the same
+    rule and the same line. Two findings of one rule on one line inside one
+    reading stay two.
+    """
+    seen = {
+        (getattr(f, "rule_id", ""), getattr(f, "line", 0))
+        for f in first
+        if not getattr(f, "filtered", False)
+    }
+    return [
+        f for f in second
+        if (getattr(f, "rule_id", ""), getattr(f, "line", 0)) not in seen
+    ]
+
+
+def file_text_digest(text: str) -> str:
+    """Digest of the main text, and of `without_nuls` when that reading exists.
+
+    Length prefixes keep the two texts from being confused with one longer
+    text. A plain `str` hashes as the main text alone.
+    """
+    main = text.encode("utf-8", "surrogatepass")
+    extra = getattr(text, "without_nuls", None)
+    if not isinstance(extra, str):
+        return hashlib.sha256(main).hexdigest()
+    extra_b = extra.encode("utf-8", "surrogatepass")
+    packed = (
+        len(main).to_bytes(8, "big") + main
+        + len(extra_b).to_bytes(8, "big") + extra_b
+    )
+    return hashlib.sha256(packed).hexdigest()
+
+
+def _decode_without_nuls(data: bytes, *, wide: bool) -> str:
+    stripped = data.replace(b"\x00", b"")
+    if wide:
+        return stripped.decode("utf-8", errors="replace")
+    return stripped.decode("utf-8", errors="surrogatepass")
+
+
 def read_text(path: str, max_bytes: int = DEFAULT_MAX_BYTES) -> str:
     """
     Read a file as text without ever executing it. Decodes UTF-8 with
     'surrogatepass' so that smuggled/undecodable code points survive intact for
     the AI-security engine to inspect, rather than being silently dropped.
+
+    When the file holds a zero byte, the result is a `FileText`: the same
+    main text as before, plus `without_nuls` and `wide`. The UTF-16 reading
+    may add a reading. It never replaces the bytes with the zero bytes taken
+    out.
     """
     try:
         with open(path, "rb") as fh:
@@ -1853,13 +2249,18 @@ def read_text(path: str, max_bytes: int = DEFAULT_MAX_BYTES) -> str:
     # safe path depended on a byte the attacker chooses.
     #
     # ⚠️ Detected by SHAPE, not by guessing: a NUL at every second offset in the
-    # sniff, which text in any single-byte encoding never produces. On failure it
-    # falls through to the UTF-8 path above, so a misdetection costs nothing that
-    # was not already lost.
+    # sniff, which text in any single-byte encoding never produces. The UTF-16
+    # text is the main reading when the shape matches. The engines also read
+    # `without_nuls`, so a misdetection cannot hide the bytes with the zeros
+    # taken out.
+    if b"\x00" not in data:
+        return data.decode("utf-8", errors="surrogatepass")
     decoded_utf16 = _decode_if_utf16_without_bom(data)
     if decoded_utf16 is not None:
-        return decoded_utf16
-    return data.decode("utf-8", errors="surrogatepass")
+        return FileText(
+            decoded_utf16, _decode_without_nuls(data, wide=True), True)
+    main = data.decode("utf-8", errors="surrogatepass")
+    return FileText(main, _decode_without_nuls(data, wide=False), False)
 
 
 def _decode_if_utf16_without_bom(data: bytes):
@@ -1908,7 +2309,8 @@ def _decode_if_utf16_without_bom(data: bytes):
     # ⚠️ BOTH TESTS NOW SPAN THE WHOLE FILE. A prefix cannot carry the decision
     # for a body that disagrees with it: 1200 bytes of `x-then-NUL` in front of a
     # 3 KB UTF-8 payload leaves the odd-offset NUL ratio far below the threshold,
-    # so the file correctly stays on the UTF-8 path.
+    # so the main text stays the UTF-8 decoding. The engines still read
+    # `without_nuls` as well, because the file holds zero bytes.
     for null_offsets, other, encoding in ((at_odd, at_even, "utf-16-le"),
                                           (at_even, at_odd, "utf-16-be")):
         if null_offsets >= pairs * 0.9 and other <= pairs * 0.1:
@@ -1928,19 +2330,14 @@ def read_bytes(path: str, max_bytes: int) -> bytes:
     corrupt or outright reject them (`errors="surrogatepass"` decodes, it does
     not round-trip arbitrary binary).
 
-    Bounded and silent on OSError, exactly like `read_text`'s own OSError
-    branch: this primitive's job is only to never raise past its own boundary
-    and never read more than it was told to. Turning a failure into a
-    recorded, reported blind spot is `praetor.py`'s `read_bytes` closure's
-    job, not this function's -- same division of labour as `read_text`.
+    Bounded: never read more than `max_bytes`. An OSError goes up. The
+    caller in `praetor.py` records it, so a model file that cannot be opened
+    is a named blind spot.
 
     No decoding is attempted and none is possible to get wrong: unlike
     `read_text`, there is no codec here that could raise on an invalid byte,
     so there is nothing analogous to `read_text`'s documented
     "raises on an invalid start byte" behaviour to preserve.
     """
-    try:
-        with open(path, "rb") as fh:
-            return fh.read(max_bytes)
-    except OSError:
-        return b""
+    with open(path, "rb") as fh:
+        return fh.read(max_bytes)

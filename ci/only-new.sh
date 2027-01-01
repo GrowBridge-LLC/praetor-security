@@ -249,6 +249,44 @@ combine() {
   printf '0'
 }
 
+clean_prog() {
+  # Program text must not start a new line or carry a control character.
+  printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037\177'
+}
+
+PRAETOR_BIN=$(command -v praetor) || die "praetor is not on PATH"
+[ -n "$PRAETOR_BIN" ] || die "praetor is not on PATH"
+PRAETOR_REAL=$(readlink -f -- "$PRAETOR_BIN") || die "cannot resolve praetor"
+[ -n "$PRAETOR_REAL" ] || die "cannot resolve praetor"
+PRAETOR_REAL=$(clean_prog "$PRAETOR_REAL")
+case "$PRAETOR_REAL" in
+  *$'\n'*|*$'\r'*) die "praetor path is not usable" ;;
+esac
+
+VER_RAW=$(praetor --version) || die "praetor --version failed"
+VER_RAW=$(clean_prog "$VER_RAW")
+VER_LINE=${VER_RAW%%$'\n'*}
+VER_LINE=${VER_LINE%"${VER_LINE##*[![:space:]]}"}
+case "$VER_LINE" in
+  praetor\ *) PRAETOR_VERSION=${VER_LINE#praetor } ;;
+  *) PRAETOR_VERSION=$VER_LINE ;;
+esac
+[ -n "$PRAETOR_VERSION" ] || die "praetor --version gave no version"
+case "$PRAETOR_VERSION" in
+  *[!A-Za-z0-9._+-]*) die "praetor --version gave no version" ;;
+esac
+
+if [ "${PRAETOR_EXPECT_VERSION+x}" = x ]; then
+  if [ -z "$PRAETOR_EXPECT_VERSION" ]; then
+    die "PRAETOR_EXPECT_VERSION is set but empty"
+  fi
+  if [ "$PRAETOR_VERSION" != "$PRAETOR_EXPECT_VERSION" ]; then
+    die "praetor version is $PRAETOR_VERSION, expected $PRAETOR_EXPECT_VERSION"
+  fi
+fi
+
+printf 'only-new: praetor %s at %s\n' "$PRAETOR_VERSION" "$PRAETOR_REAL"
+
 # --- tree check ---
 export_full "$HEAD_COMMIT" "$T/head" head
 export_full "$BASE_COMMIT" "$T/base" base
@@ -434,6 +472,25 @@ fi
 
 if [ "$RESULT" = 1 ] && [ "$RANGE_CODE" -eq 1 ]; then
   printf '%s\n' "only-new: a real secret must be replaced at its provider; a new branch with one clean commit is the way out"
+fi
+
+# The tree report is printed already when TREE_CODE is not 0.
+tree_report="$OUT_DIR/tree/praetor-report.txt"
+if [ "$TREE_CODE" -eq 0 ] && [ -f "$tree_report" ] && [ -r "$tree_report" ]; then
+  named_line=
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *"named, not checked:"*)
+        named_line="named, not checked:${line#*named, not checked:}"
+        break
+        ;;
+    esac
+  done <"$tree_report"
+  if [ -n "$named_line" ]; then
+    named_line=$(printf '%s' "$named_line" | tr -d '\000-\037\177')
+    named_line="only-new: $named_line"
+    printf '%s\n' "${named_line:0:2000}"
+  fi
 fi
 
 printf 'only-new: tree %s, range %s, result %s\n' "$TREE_CODE" "$RANGE_CODE" "$RESULT"
