@@ -18,12 +18,11 @@ Facts below come from `CHANGELOG.md`.
   compare. Exit 0 means no new finding. It does not mean safe.
   2.1.0 was not published. Its changes come with 2.2.0.
 - **2.2.0.** Faster scans with `--jobs` worker processes for secrets and aisec, and Semgrep runs beside them. With `--new-since`, a file that is equal in both folders is scanned one time. By default no comment, docstring, quotation or marker of a scanned file filters a finding. Reviewed heuristics and known example tokens stay. An ignore marker filters only with `--honor-inline-ignores`.
+- **2.2.1.** A PATCH. A package with a malware record is CRITICAL. Missed findings and false alarms are repaired. No option and no report key is new. `schema_version` stays 5.4.
 
 ## Next
 
-Engines in Rust, one engine at a time, each with the same findings
-as Python. Python stays the reference until the differential runner proves
-equality. The Rust CLI refuses to scan today.
+The first engine in Rust is the one for dependencies. Engines in Rust come one at a time, each with the same findings as Python. Python stays the reference until the differential runner proves equality. The program and its own data are not part of a release yet.
 
 ## Later, not promised
 

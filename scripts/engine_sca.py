@@ -570,8 +570,68 @@ def _score_to_severity(s: float) -> Severity:
     return Severity.INFO
 
 
+def _advisory_has_no_readable_id(v) -> bool:
+    """True when the advisory is not an object, or `id` is present and not a string.
+
+    A missing `id` and an empty string stay readable, as before.
+    """
+    if not isinstance(v, dict):
+        return True
+    if "id" not in v:
+        return False
+    vid = v["id"]
+    if vid == "":
+        return False
+    return not isinstance(vid, str)
+
+
+def _unreadable_id_detail(names) -> str:
+    """Detail that names each package whose advisory has no readable ID."""
+    shown = ", ".join(str(name) for name in names)
+    return "%s: an advisory has no readable ID" % shown
+
+
+def _is_malware(v) -> bool:
+    """True when id or one alias starts with MAL-. A wrong type is not malware."""
+    if not isinstance(v, dict):
+        return False
+    vid = v.get("id")
+    if isinstance(vid, str) and vid.startswith("MAL-"):
+        return True
+    aliases = v.get("aliases")
+    if isinstance(aliases, list):
+        for alias in aliases:
+            if isinstance(alias, str) and alias.startswith("MAL-"):
+                return True
+    return False
+
+
+def _malware_names(v) -> list:
+    """MAL- ids and aliases of one advisory. Wrong types yield none."""
+    names = []
+    if not isinstance(v, dict):
+        return names
+    vid = v.get("id")
+    if isinstance(vid, str) and vid.startswith("MAL-"):
+        names.append(vid)
+    aliases = v.get("aliases")
+    if isinstance(aliases, list):
+        for alias in aliases:
+            if isinstance(alias, str) and alias.startswith("MAL-") and alias not in names:
+                names.append(alias)
+    return names
+
+
+def _advisory_text(v) -> str:
+    if not isinstance(v, dict):
+        return ""
+    return (v.get("summary") or v.get("details") or v.get("description") or "")[:200]
+
+
 def _osv_severity(vuln: dict) -> Severity:
-    """Rank an OSV advisory: explicit label first, else computed CVSS, else MEDIUM."""
+    """Rank an OSV advisory: malware first, else label, else CVSS, else MEDIUM."""
+    if _is_malware(vuln):
+        return Severity.CRITICAL
     ds = (vuln.get("database_specific", {}) or {})
     label = str(ds.get("severity", "")).upper()
     label_map = {"CRITICAL": Severity.CRITICAL, "HIGH": Severity.HIGH,
@@ -587,6 +647,7 @@ def _osv_severity(vuln: dict) -> Severity:
                 return _score_to_severity(computed)
     # Known advisory with no severity rating (e.g. many PYSEC entries): treat as
     # MEDIUM -- real, but not auto-promoted above rated High/Critical findings.
+    # Malware is already CRITICAL above and does not take this path.
     return Severity.MEDIUM
 
 
@@ -821,6 +882,7 @@ def _run_osv(target: str, excludes=None, tools=None) -> dict:
                 "findings": [], "unread": []}
 
     findings = []
+    unread_ids = []
     for result in data.get("results", []):
         src = result.get("source", {}).get("path", "")
         try:
@@ -835,8 +897,19 @@ def _run_osv(target: str, excludes=None, tools=None) -> dict:
             if not vulns:
                 continue
             findings.append(_group_package(name, ver, vulns, rel))
+            if any(_advisory_has_no_readable_id(v) for v in vulns):
+                if name not in unread_ids:
+                    unread_ids.append(name)
+    id_detail = _unreadable_id_detail(unread_ids) if unread_ids else ""
     if _lookup_failed(r.returncode, data, r.stderr, target, excludes):
-        return {"ok": True, "status": "error", "detail": _lookup_detail(r.stderr),
+        detail = _lookup_detail(r.stderr)
+        if id_detail:
+            detail = detail + "; " + id_detail
+        return {"ok": True, "status": "error", "detail": detail,
+                "findings": findings, "unread": unread}
+    if id_detail:
+        return {"ok": True, "status": "error",
+                "detail": "osv-scanner; " + id_detail,
                 "findings": findings, "unread": unread}
     return {"ok": True, "status": "ok", "detail": "osv-scanner", "findings": findings,
             "unread": unread}
@@ -848,10 +921,24 @@ def _group_package(name: str, ver: str, vulns: list, rel: str) -> Finding:
     ids, fixed_all, cwes, refs = [], set(), set(), []
     top_summary = ""
     top_sev_val = -1
+    malware = False
+    mal_names, mal_summary = [], ""
     for v in vulns:
+        if not isinstance(v, dict):
+            sev = Severity.MEDIUM
+            if int(sev) > int(max_sev):
+                max_sev = sev
+            continue
         vid = v.get("id", "")
-        if vid:
+        if isinstance(vid, str) and vid:
             ids.append(vid)
+        if _is_malware(v):
+            malware = True
+            for mark in _malware_names(v):
+                if mark not in mal_names:
+                    mal_names.append(mark)
+            if not mal_summary:
+                mal_summary = _advisory_text(v)
         sev = _osv_severity(v)
         if int(sev) > int(max_sev):
             max_sev = sev
@@ -864,21 +951,30 @@ def _group_package(name: str, ver: str, vulns: list, rel: str) -> Finding:
         for c in (v.get("database_specific", {}) or {}).get("cwe_ids", []) or []:
             cwes.add(c)
         for r2 in v.get("references", [])[:2]:
-            if r2.get("url"):
+            if isinstance(r2, dict) and r2.get("url"):
                 refs.append(r2["url"])
     id_preview = ", ".join(ids[:8]) + (f" (+{len(ids) - 8} more)" if len(ids) > 8 else "")
+    if malware:
+        top_summary = mal_summary
+        if mal_names and not any(mark in id_preview for mark in mal_names):
+            id_preview = mal_names[0] + (", " + id_preview if id_preview else "")
     fixed = ", ".join(sorted(fixed_all)[:5])
     desc = (f"{name} {ver} has {len(vulns)} known advisor" + ("y" if len(vulns) == 1 else "ies")
             + f" (highest severity {max_sev.label}). "
             + (f"Most severe: {top_summary}. " if top_summary else "")
             + f"IDs: {id_preview}.")
+    title = (f"{name} {ver}: known malicious package" if malware else
+             f"{name} {ver}: {len(vulns)} known vulnerabilit" + ("y" if len(vulns) == 1 else "ies"))
+    fix = (f"Remove {name}. Do not only upgrade it. Treat each secret on a machine that installed it as leaked."
+           if malware else
+           (f"Upgrade {name} to {fixed} (or later)." if fixed else f"Update {name}; see the advisories."))
     return Finding(
         engine="sca", rule_id=(ids[0] if ids else f"OSV-{name}"),
-        title=f"{name} {ver}: {len(vulns)} known vulnerabilit" + ("y" if len(vulns) == 1 else "ies"),
+        title=title,
         severity=max_sev, confidence=Confidence.HIGH,
         file=rel, line=0, category="VULNERABLE_DEPENDENCY",
         description=desc, snippet=f"{name}@{ver}",
-        fix=(f"Upgrade {name} to {fixed} (or later)." if fixed else f"Update {name}; see the advisories."),
+        fix=fix,
         cwe=", ".join(sorted(cwes)[:4]),
         owasp="A06:2021 Vulnerable and Outdated Components",
         references=refs[:4] + ([f"https://osv.dev/vulnerability/{ids[0]}"] if ids else []),
@@ -897,11 +993,14 @@ def _osv_fixed_versions(v: dict) -> str:
 
 def _pip_audit_severity(v: dict) -> Severity:
     """
-    Rank a pip-audit advisory. pip-audit's default JSON does NOT carry a CVSS
-    vector or a severity label, so most advisories fall back to MEDIUM -- the same
-    unrated default the osv path uses, NOT an assumed HIGH. If an enriched output
-    ever carries a label or a CVSS vector, honor it.
+    Rank a pip-audit advisory. Malware is CRITICAL. pip-audit's default JSON does
+    NOT carry a CVSS vector or a severity label, so an advisory without a rating
+    falls back to MEDIUM -- the same unrated default the osv path uses, NOT an
+    assumed HIGH. If an enriched output ever carries a label or a CVSS vector,
+    honor it. Malware still wins over that label or score.
     """
+    if _is_malware(v):
+        return Severity.CRITICAL
     label = str(v.get("severity", "") or "").upper()
     label_map = {"CRITICAL": Severity.CRITICAL, "HIGH": Severity.HIGH,
                  "MODERATE": Severity.MEDIUM, "MEDIUM": Severity.MEDIUM,
@@ -971,27 +1070,56 @@ def _run_pip_audit(manifests: list, target: str, tools=None) -> dict:
             vulns = dep.get("vulns", []) or []
             if not vulns:
                 continue
-            ids = [v.get("id", "") for v in vulns if v.get("id")]
+            ids = [v.get("id") for v in vulns
+                   if isinstance(v, dict) and isinstance(v.get("id"), str) and v.get("id")]
             fixes = set()
             max_sev = Severity.INFO
+            malware = False
+            mal_names, mal_summary = [], ""
             for v in vulns:
-                for fv in v.get("fix_versions", []) or []:
-                    fixes.add(fv)
-                sev = _pip_audit_severity(v)
+                if isinstance(v, dict):
+                    for fv in v.get("fix_versions", []) or []:
+                        fixes.add(fv)
+                    sev = _pip_audit_severity(v)
+                else:
+                    sev = Severity.MEDIUM
+                if _is_malware(v):
+                    malware = True
+                    for mark in _malware_names(v):
+                        if mark not in mal_names:
+                            mal_names.append(mark)
+                    if not mal_summary:
+                        mal_summary = _advisory_text(v)
                 if int(sev) > int(max_sev):
                     max_sev = sev
+            if any(_advisory_has_no_readable_id(v) for v in vulns):
+                errored = True
+                detail_parts.append(_unreadable_id_detail([name]))
             if int(max_sev) < int(Severity.MEDIUM):
-                max_sev = Severity.MEDIUM  # unrated known advisory -> MEDIUM (never auto-HIGH)
+                # Unrated known advisory stays MEDIUM. Malware is already CRITICAL.
+                max_sev = Severity.MEDIUM
             fixed = ", ".join(sorted(fixes)[:5])
             id_preview = ", ".join(ids[:8]) + (f" (+{len(ids) - 8} more)" if len(ids) > 8 else "")
+            desc = f"{name} {ver} has {len(vulns)} known advisory record(s). IDs: {id_preview}."
+            title = f"{name} {ver}: {len(vulns)} known vulnerabilit" + ("y" if len(vulns) == 1 else "ies")
+            fix = (f"Upgrade {name} to {fixed} (or later)." if fixed else f"Update {name}; see the advisories.")
+            if malware:
+                if mal_names and not any(mark in id_preview for mark in mal_names):
+                    id_preview = mal_names[0] + (", " + id_preview if id_preview else "")
+                desc = (f"{name} {ver} has {len(vulns)} known advisory record(s). "
+                        + (f"Most severe: {mal_summary}. " if mal_summary else "")
+                        + f"IDs: {id_preview}.")
+                title = f"{name} {ver}: known malicious package"
+                fix = (f"Remove {name}. Do not only upgrade it. "
+                       "Treat each secret on a machine that installed it as leaked.")
             findings.append(Finding(
                 engine="sca", rule_id=(ids[0] if ids else "PYSEC"),
-                title=f"{name} {ver}: {len(vulns)} known vulnerabilit" + ("y" if len(vulns) == 1 else "ies"),
+                title=title,
                 severity=max_sev, confidence=Confidence.HIGH,
                 file=rel, line=0, category="VULNERABLE_DEPENDENCY",
-                description=f"{name} {ver} has {len(vulns)} known advisory record(s). IDs: {id_preview}.",
+                description=desc,
                 snippet=f"{name}=={ver}",
-                fix=(f"Upgrade {name} to {fixed} (or later)." if fixed else f"Update {name}; see the advisories."),
+                fix=fix,
                 owasp="A06:2021 Vulnerable and Outdated Components",
                 references=[f"https://osv.dev/vulnerability/{ids[0]}"] if ids else [],
             ))

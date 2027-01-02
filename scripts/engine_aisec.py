@@ -1226,6 +1226,62 @@ _SPACE_RUN = re.compile(r"\s*")
 _UNPRINTABLE = ("Cc", "Cf", "Cs", "Zl", "Zp")
 
 
+def _without_cut_escape(raw: str) -> str:
+    """Drop a cut escape at the end of a value that goes to the end of the text.
+
+    Space, tab, CR and LF after a cut escape do not hide it. The text is
+    judged without that trailing white space. When it ends in a cut escape,
+    the cut escape and the white space are dropped. Otherwise `raw` is
+    returned unchanged. The walk is linear in the length of `raw`.
+    """
+    n = len(raw)
+    if n == 0:
+        return raw
+    end = n
+    while end > 0 and raw[end - 1] in _JSON_WS:
+        end -= 1
+    if end == 0:
+        return raw
+    bs = 0
+    i = end
+    while i > 0 and raw[i - 1] == "\\":
+        bs += 1
+        i -= 1
+    if bs % 2 == 1:
+        return raw[:end - 1]
+    for extra in range(4):
+        width = 2 + extra
+        if end < width:
+            continue
+        at = end - width
+        if raw[at] != "\\" or raw[at + 1] != "u":
+            continue
+        before = 0
+        j = at
+        while j > 0 and raw[j - 1] == "\\":
+            before += 1
+            j -= 1
+        if before % 2 == 0:
+            return raw[:at]
+    return raw
+
+
+def _takes_json_rest(text: str, rel: str) -> bool:
+    """True when an unclosed value may take the rest of the text."""
+    name = report_path(rel).rsplit("/", 1)[-1].lower()
+    if name.endswith((".json", ".jsonc", ".json5")):
+        return True
+    i = 1 if text.startswith("\ufeff") else 0
+    n = len(text)
+    while i < n and text[i] in _JSON_WS:
+        i += 1
+    if i >= n:
+        return False
+    if text[i] in "{[":
+        return True
+    return text.startswith("//", i) or text.startswith("/*", i)
+
+
 def _json_unescape(raw: str) -> str:
     """The decoded value of a JSON string body. An invalid escape gives `raw` back."""
     at = raw.find("\\")
@@ -1314,12 +1370,13 @@ class _JsonBox:
 
 class _JsonRead:
     """The JSON strings of a text, and each key with its string value."""
-    __slots__ = ("strings", "pairs", "args")
+    __slots__ = ("strings", "pairs", "args", "open")
 
     def __init__(self):
         self.strings = []
         self.pairs = []         # (key, value)
         self.args = {}          # start of a command key -> _HookArgs
+        self.open = None        # (key, body start, rest) when a value has no closing quote
 
 
 def _skip_gap(text: str, at: int) -> int:
@@ -1372,6 +1429,16 @@ def _read_json_strings(text: str) -> _JsonRead:
         if ch == '"':
             s = _JSON_STRING.match(text, at)
             if s is None:
+                # A key still waits: keep the rest for the hook rules only.
+                if key is not None:
+                    rest = text[at + 1:]
+                    if rest:
+                        read.open = (key, at + 1, rest)
+                        box = stack[-1]
+                        if box.is_object:
+                            name = key.value
+                            if len(name) == 7 and _HOOK_KEY.fullmatch(name):
+                                box.commands.append(key.start)
                 break
             tok = _JsonString(at, s.end(), s.group(1))
             read.strings.append(tok)
@@ -1457,7 +1524,7 @@ def _json_closes(text: str, starts: list, one_line: bool) -> list:
     return out
 
 
-def _pattern_pairs(text: str, head, seen: set, one_line: bool):
+def _pattern_pairs(text: str, head, seen: set, one_line: bool, rest_ok: bool):
     """The second way: key and value pairs that a pattern finds at every place.
 
     Places in `seen` are left out. Yields (start, end, key, value, dangerous).
@@ -1481,7 +1548,7 @@ def _pattern_pairs(text: str, head, seen: set, one_line: bool):
         to_end = False
         if close < 0:
             # Across lines, a missing quote takes the rest of the text.
-            if one_line or body_at >= n:
+            if one_line or body_at >= n or not rest_ok:
                 continue
             close = n
             to_end = True
@@ -1492,6 +1559,10 @@ def _pattern_pairs(text: str, head, seen: set, one_line: bool):
         span = shared.get(close)
         if span is None:
             raw = text[body_at:close]
+            if to_end:
+                raw = _without_cut_escape(raw)
+                if not raw:
+                    continue
             value = _json_unescape(raw)
             hit = EXEC_IN_HOOK.search(value)
             shared[close] = [body_at, raw, value, hit is not None, None, -1, span_end]
@@ -1553,7 +1624,8 @@ class _Lines:
         return self.line
 
 
-def _hook_pairs(text: str, read: _JsonRead, keys, head, one_line_too: bool) -> list:
+def _hook_pairs(text: str, read: _JsonRead, keys, head, one_line_too: bool,
+               rest_ok: bool) -> list:
     """Each place of a wanted key with a string value, one time, in file order."""
     found = []
     seen = set()
@@ -1576,9 +1648,29 @@ def _hook_pairs(text: str, read: _JsonRead, keys, head, one_line_too: bool) -> l
                 cmd = args.joined(cmd)
                 decoded = True
         found.append((key.start, val.end, key.value, cmd, dangerous, decoded))
-    extra = list(_pattern_pairs(text, head, seen, False))
+    opened = read.open
+    if rest_ok and opened is not None:
+        key, _body, raw = opened
+        if keys.fullmatch(key.value) and key.start not in seen:
+            raw = _without_cut_escape(raw)
+            if raw:
+                seen.add(key.start)
+                cmd = _json_unescape(raw)
+                decoded = cmd != raw
+                dangerous = bool(EXEC_IN_HOOK.search(cmd))
+                args = read.args.get(key.start)
+                if args is not None:
+                    if not dangerous and args.makes_dangerous(cmd):
+                        dangerous = True
+                        cmd = args.joined(cmd)
+                        decoded = decoded or args.decoded
+                    elif decoded or args.decoded:
+                        cmd = args.joined(cmd)
+                        decoded = True
+                found.append((key.start, len(text), key.value, cmd, dangerous, decoded))
+    extra = list(_pattern_pairs(text, head, seen, False, rest_ok))
     if one_line_too:
-        extra.extend(_pattern_pairs(text, head, seen, True))
+        extra.extend(_pattern_pairs(text, head, seen, True, rest_ok))
     if extra:
         found.extend(extra)
         found.sort(key=lambda row: row[0])
@@ -1602,10 +1694,14 @@ def _scan_hooks(text: str, rel: str, read: _JsonRead = None) -> list:
                                 for s in read.strings)
             if not has_command:
                 has_command = any(_HOOK_KEY.fullmatch(k.value) for k, _v in read.pairs)
+            if (not has_command and read.open is not None
+                    and _takes_json_rest(text, rel)):
+                has_command = bool(_HOOK_KEY.fullmatch(read.open[0].value))
     else:
         has_event = has_command = False
     if has_event and has_command:
         hook_end_ok = _hook_range_is_safe(text)
+        rest_ok = _takes_json_rest(text, rel)
         # The first way reads the JSON strings. The second way is the pattern,
         # for text the first way does not read. A value can cross a line end,
         # so a `"command": "` at the end of one line can eat the real command
@@ -1613,7 +1709,7 @@ def _scan_hooks(text: str, rel: str, read: _JsonRead = None) -> list:
         # yields one finding.
         lines = _Lines(text)
         for start, end, _key, cmd, dangerous, decoded in _hook_pairs(
-                text, read, _HOOK_KEY, _HOOK_HEAD, True):
+                text, read, _HOOK_KEY, _HOOK_HEAD, True, rest_ok):
             ln = lines.of(start)
             end_ln = lines.of(end - 1) if hook_end_ok else 0
             if decoded:
@@ -1667,8 +1763,9 @@ def _scan_hooks(text: str, rel: str, read: _JsonRead = None) -> list:
         if read is None:
             read = _read_json_strings(text)
         lines = _Lines(text)
+        rest_ok = _takes_json_rest(text, rel)
         for start, end, phase, cmd, dangerous, decoded in _hook_pairs(
-                text, read, _NPM_KEYS, _NPM_HEAD, False):
+                text, read, _NPM_KEYS, _NPM_HEAD, False, rest_ok):
             if dangerous:
                 ln = lines.of(start)
                 end_ln = lines.of(end - 1)

@@ -256,7 +256,7 @@ def _atomic_write_text(path: str, content: str) -> None:
             pass
         raise
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 def _find_bundled_rules():
     """
     Locate the bundled offline Semgrep rules: PRAETOR_RULES_DIR when it holds them, else

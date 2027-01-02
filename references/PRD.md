@@ -4,7 +4,7 @@ The structured specification: who it is for, what it must do, what it must never
 do, and how each requirement is verified. Every requirement has an ID so it can
 be cited, tested against, and argued with.
 
-**Version 2.2.0.** Status keys: ✅ met · 🔨 committed, not built · 🔬 researched,
+**Version 2.2.1.** Status keys: ✅ met · 🔨 committed, not built · 🔬 researched,
 undecided · ❌ out of scope with a reason.
 
 ---
@@ -139,6 +139,7 @@ another engine than `secrets`: see `LIMITS.md`.
 | **DET-13** | Strings assembled from fragments across a chain | 🔨 |
 | **DET-14** | `.pth` and `.pyc` admission — files that execute at interpreter startup and are parsed by no SAST or SCA tool today | 🔨 |
 | **DET-15** | Command-position analysis: is a token where it would be passed to a program, or is it prose about it? | 🔨 |
+| **DET-16** | A dependency with a malware record (`MAL-`) is CRITICAL, whatever other advisories it has | ✅ |
 
 ⚠️ **DET-14 is still open for `.pyc`.** The model engine takes `.pth` as a
 PyTorch file. A `.pth` text file that Python runs at its start is not examined
@@ -234,6 +235,7 @@ Both were ticked because the FILE EXISTED.
 | **NFR-4** | Reports published atomically — never a torn read | ✅ |
 | **NFR-5** | Semantic versioning, enforced across every version source | ✅ |
 | **NFR-6** | A CHANGELOG entry per version, leading with what may break | ✅ |
+| **NFR-7** | Own engines in Rust for each kind of finding, so that a scan needs no other scanner | 🔨 |
 
 ⚠️ **NFR-2 exists because an unbounded pass once hung ~244s on one file** and
 produced no artifact and no exit code — so every check keyed on the exit code was

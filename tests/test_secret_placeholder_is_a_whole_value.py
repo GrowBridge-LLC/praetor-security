@@ -104,6 +104,8 @@ _WHOLE = _REFERENCES + [
     "$password", "$db_password", "$dbPassword", "$1", "{12}", "${1}",
     "${db.password}", "${db.my-password}", "{user.password}",
     "{{.Values.db.password}}",
+    "$(db-password)", "{{db-password}}", "{{0}}",
+    "$mysql_password", "$pw", "${module.db.0.password}",
 ]
 
 
@@ -129,6 +131,15 @@ _NOT_A_REFERENCE = [
     "${DB:-" + _REAL + "}",
     "$" + "pa" + "\u017f" + "\u017f" + "word",
     "$password" + "x",
+    "{db-password}",
+    "$" + "Password1",
+    "$db_password2",
+    "$(" + "1db)",
+    "{{" + "0a}}",
+    "${0.password}",
+    "mysql",
+    "dummy_mysql",
+    "pw",
 ]
 
 
@@ -159,7 +170,8 @@ def test_a_whole_placeholder_is_a_filtered_row(tmp_path, capsys, value):
 
 @pytest.mark.parametrize("value", ["{{ NAME }}", "<%= NAME %>", "${{ NAME }}",
                                    "${{ secrets.NAME }}", "<your password>",
-                                   "your password here", "Insert Key"])
+                                   "your password here", "Insert Key",
+                                   "{{ db-password }}"])
 def test_a_placeholder_with_spaces_is_known(value):
     assert engine_secrets.is_dummy(value)
 
@@ -247,6 +259,16 @@ def test_the_placeholder_check_is_linear():
     for value in ("a" * 200000 + "!", "${A}" * 50000 + "!", "pass" * 50000 + "9",
                   "$" + "A" * 200000 + "!", "{{" + " " * 200000,
                   "$" + "pass" * 50000 + "9", "$" + "a" * 200000,
-                  "$pass" * 40000 + "!", "$" + "a_" * 100000):
+                  "$pass" * 40000 + "!", "$" + "a_" * 100000,
+                  "$(" + "a-" * 50000, "{{" + "a-" * 50000,
+                  "${module." + "0." * 50000 + "password"):
         assert not engine_secrets.is_dummy(value)
     assert time.monotonic() - start < 5
+
+
+def test_a_new_placeholder_form_is_a_filtered_row(tmp_path, capsys):
+    rc, doc = _scan(tmp_path, capsys, _url("$(db-password)"))
+    rows = _of(doc, "filtered", _CONN)
+    assert rc == 0, doc
+    assert not _of(doc, "findings", _CONN), doc
+    assert len(rows) == 1, doc

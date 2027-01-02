@@ -9,7 +9,7 @@ When to use it: you want a first report of a folder on your machine.
 Commands:
 
 ```bash
-pipx install praetor-security==2.2.0
+pipx install praetor-security==2.2.1
 praetor --version
 ```
 
@@ -17,7 +17,7 @@ If pipx is absent, make a new virtual environment outside the project, then inst
 
 ```bash
 python3 -m venv ../praetor-venv
-../praetor-venv/bin/pip install praetor-security==2.2.0
+../praetor-venv/bin/pip install praetor-security==2.2.1
 ../praetor-venv/bin/praetor --version
 ```
 

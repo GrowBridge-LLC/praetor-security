@@ -1049,7 +1049,9 @@ _SKILL_UNTRUSTED_TREE = (
 )
 _SKILL_UNKNOWN_NOT_READ = (
     "Links and file types that PRAETOR does not know are not read, and no line "
-    "and no finding of the report names them. A count of 0 does not include them. "
+    "and no finding of the report names them. Exceptions: `sca` can name a linked "
+    "dependency file as not read, but it does not name each one, and `sast` can read a script without a suffix. "
+    "A count of 0 does not include them. "
     "Say this in your answer. Also read the status of each engine (JSON: `meta.engines`). "
     "Only `ok` means that the engine measured the target. Name each engine with another "
     "status, also `disabled` (for example `sca` when you left it out)."
